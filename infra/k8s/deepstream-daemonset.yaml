@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sentinel-deepstream
+  namespace: sentinel
+  labels:
+    app: sentinel-deepstream
+    layer: video-ingestion
+spec:
+  selector:
+    matchLabels:
+      app: sentinel-deepstream
+  template:
+    metadata:
+      labels:
+        app: sentinel-deepstream
+    spec:
+      nodeSelector:
+        hardware: nvidia-gpu
+      containers:
+      - name: deepstream-worker
+        image: nvcr.io/nvidia/deepstream:7.0-triton-multiarch
+        resources:
+          limits:
+            nvidia.com/gpu: 1
+            cpu: "4"
+            memory: 8Gi
+          requests:
+            nvidia.com/gpu: 1
+            cpu: "2"
+            memory: 4Gi
+        env:
+        - name: KAFKA_BOOTSTRAP_SERVERS
+          value: "sentinel-kafka.sentinel.svc.cluster.local:9092"
+        - name: OPENCV_FFMPEG_CAPTURE_OPTIONS
+          value: "rtsp_transport;tcp"
+        volumeMounts:
+        - name: config-volume
+          mountPath: /app/configs
+      volumes:
+      - name: config-volume
+        configMap:
+          name: deepstream-config
