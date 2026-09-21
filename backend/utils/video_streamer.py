@@ -16,9 +16,9 @@ os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
 
 # Global stream configuration (supports Live Webcam, Sentinel Grid RTSP, and Custom Streams)
 STREAM_CONFIG: Dict[str, str] = {
-    "mode": os.getenv("STREAM_MODE", "auto"),  # 'webcam', 'sentinel', 'custom', 'auto'
-    "sentinel_email": os.getenv("SENTINEL_EMAIL", "operator%40sentinel.corp"),
-    "sentinel_password": os.getenv("SENTINEL_PASSWORD", "secret"),
+    "mode": os.getenv("STREAM_MODE", "sentinel"),  # Default to live Sentinel Grid
+    "sentinel_email": os.getenv("SENTINEL_EMAIL", "parthsantoki5834%40gmail.com"),
+    "sentinel_password": os.getenv("SENTINEL_PASSWORD", "9D4P-2WNN-ZFG2"),
     "sentinel_ip": os.getenv("SENTINEL_IP", "103.250.160.189"),
     "sentinel_port": os.getenv("SENTINEL_RTSP_PORT", "8554"),
     "custom_rtsp_url": os.getenv("CUSTOM_RTSP_URL", ""),
@@ -248,16 +248,42 @@ async def generate_camera_mjpeg(
 
         if email and password and password != "secret":
             email_enc = email if "%40" in email else email.replace("@", "%40")
-            sentinel_url = f"rtsp://{email_enc}:{password}@{ip}:{port}/stream/{camera_id}"
+            clean_pw = password.strip()
+            # Automatically format 12-char alphanumeric password with dashes if missing
+            if len(clean_pw) == 12 and "-" not in clean_pw:
+                clean_pw = f"{clean_pw[0:4]}-{clean_pw[4:8]}-{clean_pw[8:12]}"
+
+            sentinel_url = f"rtsp://{email_enc}:{clean_pw}@{ip}:{port}/stream/{camera_id}"
             try:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
                 test_sentinel = cv2.VideoCapture(sentinel_url, cv2.CAP_FFMPEG)
                 if test_sentinel.isOpened():
+                    # Read frames until valid IDR keyframe arrives to avoid join decode artifacts
+                    for _ in range(15):
+                        ret, test_frame = test_sentinel.read()
+                        if ret and test_frame is not None and test_frame.std() > 15:
+                            break
                     cap = test_sentinel
                     is_live_camera = True
-                    source_type = "SENTINEL LIVE GRID (SURAT)"
+                    source_type = "LIVE SENTINEL GOV GRID"
                     logger.info(f"✅ Connected to Sentinel live RTSP for [{camera_id}]")
             except Exception as e:
                 logger.debug(f"Sentinel live RTSP error for {camera_id}: {e}")
+
+            # If RTSP was blocked or failed, attempt HLS fallback
+            if not is_live_camera:
+                try:
+                    hls_url = f"https://cctv.corp8.cloud/{camera_id}/index.m3u8"
+                    test_hls = cv2.VideoCapture(hls_url, cv2.CAP_FFMPEG)
+                    if test_hls.isOpened():
+                        ret, test_frame = test_hls.read()
+                        if ret and test_frame is not None:
+                            cap = test_hls
+                            is_live_camera = True
+                            source_type = "🛰️ SENTINEL GOV HLS FEED"
+                            logger.info(f"✅ Connected to Sentinel live HLS for [{camera_id}]")
+                except Exception as e:
+                    logger.debug(f"Sentinel live HLS error for {camera_id}: {e}")
 
     # 4. Fallback to HD Traffic Surveillance Video Loop
     if cap is None or not cap.isOpened():

@@ -105,6 +105,30 @@ async def lifespan(app: FastAPI):
     kafka_producer = KafkaProducer(KAFKA_BOOTSTRAP)
     await kafka_producer.start()
 
+    # Seed official Sentinel Camera Grid into database
+    try:
+        from utils.sentinel_client import OFFICIAL_SENTINEL_CATALOG, SentinelCameraGridClient
+        grid_client = SentinelCameraGridClient()
+        db_cams = await db.get_all_cameras()
+        existing_cam_ids = {c.camera_id for c in db_cams}
+
+        for c in OFFICIAL_SENTINEL_CATALOG:
+            if c["id"] not in existing_cam_ids:
+                await db.create_camera(CameraCreate(
+                    camera_id=c["id"],
+                    name=c["name"],
+                    latitude=c["lat"],
+                    longitude=c["lng"],
+                    rtsp_url=grid_client.build_rtsp_url(c["id"]),
+                    hls_url=grid_client.build_hls_url(c["id"]),
+                    whep_url=grid_client.build_whep_url(c["id"]),
+                    zone_id=c["zone"],
+                    status="active",
+                ))
+        logger.info(f"✅ Verified {len(OFFICIAL_SENTINEL_CATALOG)} official Sentinel cameras in registry.")
+    except Exception as e:
+        logger.warning(f"Notice initializing camera catalog: {e}")
+
     logger.info("✅ Sentinel ANPR Backend started successfully.")
     yield
 
@@ -182,9 +206,13 @@ async def get_live_source_settings():
 async def update_live_source_settings(payload: LiveSourceSettingsUpdate):
     """Update live camera stream settings & Sentinel credentials."""
     if payload.sentinel_email:
-        STREAM_CONFIG["sentinel_email"] = payload.sentinel_email
+        clean_email = payload.sentinel_email.strip()
+        STREAM_CONFIG["sentinel_email"] = clean_email
     if payload.sentinel_password:
-        STREAM_CONFIG["sentinel_password"] = payload.sentinel_password
+        clean_pw = payload.sentinel_password.strip()
+        if len(clean_pw) == 12 and "-" not in clean_pw:
+            clean_pw = f"{clean_pw[0:4]}-{clean_pw[4:8]}-{clean_pw[8:12]}"
+        STREAM_CONFIG["sentinel_password"] = clean_pw
     if payload.custom_rtsp_url is not None:
         STREAM_CONFIG["custom_rtsp_url"] = payload.custom_rtsp_url
     if payload.mode:

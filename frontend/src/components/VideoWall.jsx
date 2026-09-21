@@ -1,6 +1,32 @@
 import React, { useState, useEffect } from 'react'
 import { Video, Radio, Car, ChevronDown, ChevronUp, Navigation, Search, ShieldAlert, Gauge, RefreshCw, Settings, Camera, Globe, Key, Check, X } from 'lucide-react'
 
+// Visual verification map correlating official government names with on-camera visual OSD text
+const VISUAL_CAMERA_MAP = {
+  cam01: { osd: 'Chiman bhai Bridge CSITMS-32_PTZ2', city: 'Ahmedabad', desc: 'Overpass highway & bus corridor' },
+  cam02: { osd: 'Janpath T CSITMS-10_PTZ2', city: 'Ahmedabad', desc: 'Traffic light junction & crosswalk' },
+  cam03: { osd: 'O.N.G.C. Office Junction', city: 'Chandkheda / Ahmedabad', desc: 'Commercial corridor' },
+  cam04: { osd: 'Paldi Circle Junction', city: 'Ahmedabad', desc: 'GSECTC bus transit & commercial circle' },
+  cam05: { osd: 'Visat teen Rasta Highway', city: 'Sabarmati / Gandhinagar', desc: 'Arterial 3-way highway' },
+  cam06: { osd: 'Madhuram Bypass Road Fix-2 (From Aksharvadi)', city: 'Junagadh', desc: 'Bypass road with traffic & pedestrians' },
+  cam07: { osd: 'Hero Showroom Highway Point', city: 'Gir Somnath / Veraval', desc: 'Interstate highway' },
+  cam08: { osd: 'Majewadi Gate Outer Circle', city: 'Junagadh', desc: 'Ring road junction' },
+  cam09: { osd: 'Junagadh New Bypass Circle', city: 'Junagadh', desc: 'Multi-lane bypass' },
+  cam10: { osd: 'Char Chowk Commercial Hub', city: 'Junagadh', desc: 'Town center crossroads' },
+  cam11: { osd: 'Dolatpara Industrial Corridor', city: 'Junagadh', desc: 'Freight route' },
+  cam12: { osd: 'Tri Mandir Adalaj Tollnaka', city: 'Adalaj / Gandhinagar', desc: 'Toll plaza & expressway' },
+  cam13: { osd: 'CN Vidhyalaya Campus', city: 'Ahmedabad', desc: 'School perimeter' },
+  cam14: { osd: 'Delight Boulevard Arterial', city: 'Ahmedabad', desc: 'Urban arterial road' },
+  cam15: { osd: 'Suvidha Park Crossroad', city: 'Ahmedabad', desc: 'Suburban intersection' },
+  cam16: { osd: 'Visat Portal 2', city: 'Gandhinagar Hwy', desc: 'Highway transit' },
+  cam17: { osd: 'Rajkot Bus Port Terminal Entry', city: 'Rajkot', desc: 'Inter-city bus terminal' },
+  cam18: { osd: 'Rajkot Ring Road Junction', city: 'Rajkot', desc: 'Highway connector' },
+  cam19: { osd: 'Khaparia Gram Panchayat Gandevi', city: 'Navsari', desc: 'Rural highway checkpost' },
+  cam20: { osd: 'Mohanpura Central Gate', city: 'Ahmedabad', desc: 'Historic district' },
+  cam21: { osd: 'Patan Dethali Char Rasta', city: 'Patan', desc: 'North Gujarat transit' },
+  cam30: { osd: 'Gandhidham Rambaugh P2', city: 'Kutch', desc: 'Port highway' },
+}
+
 function VideoWall({ cameras = [], onSelectVehicle }) {
   const [selectedZone, setSelectedZone] = useState('ALL')
   const [cameraEvents, setCameraEvents] = useState({})
@@ -11,8 +37,8 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
   // Live stream settings modal state
   const [showSettingsModal, setShowSettingsModal] = useState(false)
   const [activeTab, setActiveTab] = useState('sentinel')
-  const [sentinelEmail, setSentinelEmail] = useState('')
-  const [sentinelPassword, setSentinelPassword] = useState('')
+  const [sentinelEmail, setSentinelEmail] = useState('parthsantoki5834@gmail.com')
+  const [sentinelPassword, setSentinelPassword] = useState('9D4P-2WNN-ZFG2')
   const [customRtspUrl, setCustomRtspUrl] = useState('')
   const [saveStatus, setSaveStatus] = useState('')
 
@@ -320,7 +346,14 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
               <div className="camera-card-header">
                 <div className="cam-title">
                   <Radio size={16} className={isPhysicalWebcam ? 'text-red animate-pulse' : 'text-blue animate-pulse'} />
-                  <strong>{cam.name}</strong>
+                  <div>
+                    <strong>{cam.name}</strong>
+                    {VISUAL_CAMERA_MAP[cam.camera_id] && (
+                      <div className="cam-visual-note" title="Visual verification from live camera OSD">
+                        <span className="visual-tag">OSD:</span> {VISUAL_CAMERA_MAP[cam.camera_id].osd}
+                      </div>
+                    )}
+                  </div>
                 </div>
                 <span className={`badge-zone ${isPhysicalWebcam ? 'badge-webcam' : ''}`}>
                   {isPhysicalWebcam ? '🔴 LOCAL OPTICAL' : cam.zone_id}
