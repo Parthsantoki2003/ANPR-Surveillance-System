@@ -27,7 +27,7 @@ const VISUAL_CAMERA_MAP = {
   cam30: { osd: 'Gandhidham Rambaugh P2', city: 'Kutch', desc: 'Port highway' },
 }
 
-function VideoWall({ cameras = [], onSelectVehicle }) {
+function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
   const [selectedZone, setSelectedZone] = useState('ALL')
   const [cameraEvents, setCameraEvents] = useState({})
   const [expandedCam, setExpandedCam] = useState(null)
@@ -41,6 +41,13 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
   const [sentinelPassword, setSentinelPassword] = useState('9D4P-2WNN-ZFG2')
   const [customRtspUrl, setCustomRtspUrl] = useState('')
   const [saveStatus, setSaveStatus] = useState('')
+
+  // Auto-request cameras on mount if not yet received
+  useEffect(() => {
+    if (cameras.length === 0 && onRefreshCameras) {
+      onRefreshCameras()
+    }
+  }, [cameras.length])
 
   // Load existing stream settings on mount
   useEffect(() => {
@@ -324,7 +331,33 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
         </div>
       )}
 
-      <div className="video-grid">
+      {filteredCameras.length === 0 ? (
+        <div className="empty-videowall-card">
+          <div className="empty-icon-radar">🛰️</div>
+          <h3>{cameras.length === 0 ? 'Connecting to Sentinel Camera Grid...' : `No cameras in zone "${selectedZone}"`}</h3>
+          <p>
+            {cameras.length === 0
+              ? 'Synchronizing 31 optical surveillance camera streams from Sentinel Grid (103.250.160.189:8554)...'
+              : 'Select "ALL" from the Zone filter in the top right to view all active cameras across Gujarat.'}
+          </p>
+          {cameras.length === 0 ? (
+            <button
+              className="btn-retry-cameras"
+              onClick={() => {
+                if (onRefreshCameras) onRefreshCameras()
+                handleManualRefresh()
+              }}
+            >
+              <RefreshCw size={15} className={isRefreshing ? 'animate-spin' : ''} /> Reload Camera Grid
+            </button>
+          ) : (
+            <button className="btn-retry-cameras" onClick={() => setSelectedZone('ALL')}>
+              Reset Zone to ALL
+            </button>
+          )}
+        </div>
+      ) : (
+        <div className="video-grid">
         {filteredCameras.map(cam => {
           const events = cameraEvents[cam.camera_id] || []
           const isExpanded = expandedCam === cam.camera_id
@@ -508,7 +541,8 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
             </div>
           )
         })}
-      </div>
+        </div>
+      )}
     </div>
   )
 }

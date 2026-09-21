@@ -29,50 +29,59 @@ function App() {
   const [sseConnected, setSseConnected] = useState(false)
   const eventSourceRef = useRef(null)
 
-  // 1. Fetch Cameras on mount
-  useEffect(() => {
-    const fetchCameras = async () => {
-      try {
-        const res = await fetch('/api/cameras')
-        if (res.ok) {
-          const data = await res.json()
+  // 1. Fetch Cameras with auto-retry
+  const fetchCameras = async () => {
+    try {
+      const res = await fetch('/api/cameras')
+      if (res.ok) {
+        const data = await res.json()
+        if (Array.isArray(data) && data.length > 0) {
           setCameras(data)
         }
-      } catch (err) {
-        console.error('Failed to load cameras:', err)
       }
+    } catch (err) {
+      console.error('Failed to load cameras:', err)
     }
+  }
 
-    // 2. Fetch Health check
-    const fetchHealth = async () => {
-      try {
-        const res = await fetch('/api/health')
-        if (res.ok) {
-          const data = await res.json()
-          setHealth(data)
-        }
-      } catch (err) {
-        setHealth({ status: 'degraded' })
+  // 2. Fetch Health check
+  const fetchHealth = async () => {
+    try {
+      const res = await fetch('/api/health')
+      if (res.ok) {
+        const data = await res.json()
+        setHealth(data)
       }
+    } catch (err) {
+      setHealth({ status: 'degraded' })
     }
+  }
 
-    // 3. Fetch Alert History
-    const fetchAlertHistory = async () => {
-      try {
-        const res = await fetch('/api/alerts/history')
-        if (res.ok) {
-          const data = await res.json()
-          setAlerts(data)
-        }
-      } catch (err) {
-        console.error('Failed to load alert history:', err)
+  // 3. Fetch Alert History
+  const fetchAlertHistory = async () => {
+    try {
+      const res = await fetch('/api/alerts/history')
+      if (res.ok) {
+        const data = await res.json()
+        setAlerts(data)
       }
+    } catch (err) {
+      console.error('Failed to load alert history:', err)
     }
+  }
 
+  useEffect(() => {
     fetchCameras()
     fetchHealth()
     fetchAlertHistory()
-  }, [])
+
+    // Auto-retry polling until cameras are populated, then keep synced every 15s
+    const pollInterval = setInterval(() => {
+      fetchCameras()
+    }, cameras.length === 0 ? 2500 : 15000)
+
+    return () => clearInterval(pollInterval)
+  }, [cameras.length])
 
   // 2. Connect to Live Server-Sent Events (SSE) Stream
   useEffect(() => {
@@ -269,6 +278,7 @@ function App() {
           <VideoWall
             cameras={cameras}
             onSelectVehicle={handleSelectVehicle}
+            onRefreshCameras={fetchCameras}
           />
         )}
 

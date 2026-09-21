@@ -1841,3 +1841,65 @@ body {
   font-weight: 700;
   text-transform: uppercase;
 }
+
+/* Empty VideoWall & Re-connecting Card */
+.empty-videowall-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 420px;
+  background: #0d1525;
+  border: 1px dashed rgba(59, 130, 246, 0.35);
+  border-radius: 12px;
+  padding: 40px 24px;
+  text-align: center;
+  margin: 20px 0;
+}
+
+.empty-icon-radar {
+  font-size: 48px;
+  margin-bottom: 16px;
+  animation: pulseRadar 2s infinite ease-in-out;
+}
+
+@keyframes pulseRadar {
+  0% { transform: scale(0.95); opacity: 0.8; }
+  50% { transform: scale(1.1); opacity: 1; }
+  100% { transform: scale(0.95); opacity: 0.8; }
+}
+
+.empty-videowall-card h3 {
+  font-size: 18px;
+  font-weight: 700;
+  color: #e2e8f0;
+  margin-bottom: 8px;
+}
+
+.empty-videowall-card p {
+  font-size: 13px;
+  color: #94a3b8;
+  max-width: 520px;
+  line-height: 1.6;
+  margin-bottom: 22px;
+}
+
+.btn-retry-cameras {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #3b82f6;
+  color: #ffffff;
+  border: none;
+  padding: 10px 20px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.btn-retry-cameras:hover {
+  background: #2563eb;
+  transform: translateY(-1px);
+}
