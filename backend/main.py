@@ -22,6 +22,7 @@ from models.schemas import (
     AlertResponse,
     VehicleRouteResponse,
     HealthResponse,
+    LiveSourceSettingsUpdate,
 )
 from utils.database import Database
 from utils.kafka_producer import KafkaProducer
@@ -178,17 +179,17 @@ async def get_live_source_settings():
     }
 
 @app.post("/api/settings/live-source", tags=["Settings"])
-async def update_live_source_settings(payload: dict):
+async def update_live_source_settings(payload: LiveSourceSettingsUpdate):
     """Update live camera stream settings & Sentinel credentials."""
-    if "sentinel_email" in payload and payload["sentinel_email"]:
-        STREAM_CONFIG["sentinel_email"] = payload["sentinel_email"]
-    if "sentinel_password" in payload and payload["sentinel_password"]:
-        STREAM_CONFIG["sentinel_password"] = payload["sentinel_password"]
-    if "custom_rtsp_url" in payload:
-        STREAM_CONFIG["custom_rtsp_url"] = payload["custom_rtsp_url"]
-    if "mode" in payload:
-        STREAM_CONFIG["mode"] = payload["mode"]
-    
+    if payload.sentinel_email:
+        STREAM_CONFIG["sentinel_email"] = payload.sentinel_email
+    if payload.sentinel_password:
+        STREAM_CONFIG["sentinel_password"] = payload.sentinel_password
+    if payload.custom_rtsp_url is not None:
+        STREAM_CONFIG["custom_rtsp_url"] = payload.custom_rtsp_url
+    if payload.mode:
+        STREAM_CONFIG["mode"] = payload.mode
+
     logger.info(f"Updated live stream settings: mode={STREAM_CONFIG.get('mode')}, email={STREAM_CONFIG.get('sentinel_email')}")
     return {
         "status": "updated",

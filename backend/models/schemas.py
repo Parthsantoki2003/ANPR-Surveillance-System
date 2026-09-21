@@ -113,3 +113,9 @@ class HealthResponse(BaseModel):
     status: str
     timestamp: str
     services: Dict[str, Any]
+
+class LiveSourceSettingsUpdate(BaseModel):
+    mode: Optional[str] = "auto"
+    sentinel_email: Optional[str] = None
+    sentinel_password: Optional[str] = None
+    custom_rtsp_url: Optional[str] = None
