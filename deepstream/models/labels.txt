@@ -1,0 +1,7 @@
+license_plate
+car
+truck
+bus
+motorcycle
+van
+auto

@@ -1,0 +1,60 @@
+# ==============================================================================
+# NVIDIA DeepStream 7.x Pipeline Configuration — Sentinel Camera Grid ANPR
+# ==============================================================================
+
+[application]
+enable-perf-measurement=1
+perf-measurement-interval-sec=5
+async-mode=0
+
+# Primary Video Source: Sentinel Live RTSP Stream (Forced TCP)
+[source0]
+enable=1
+type=4
+uri=rtsp://operator%40sentinel.corp:secret@103.250.160.189:8554/stream/cam01
+source-id=0
+rtsp-port=8554
+rtsp-connector=1
+drop-frame-interval=2
+latency=200
+
+# Secondary Video Source
+[source1]
+enable=1
+type=4
+uri=rtsp://operator%40sentinel.corp:secret@103.250.160.189:8554/stream/cam02
+source-id=1
+rtsp-port=8554
+rtsp-connector=1
+drop-frame-interval=2
+latency=200
+
+# Event Sink: Apache Kafka Message Broker
+[sink1]
+enable=1
+type=3
+kafka-topic=anpr-events
+kafka-brokers=kafka:9092
+sync=0
+
+# Primary Inference Engine: YOLOv9 TensorRT Engine
+[inference-engine-0]
+enable=1
+gpu-id=0
+batch-size=4
+model-engine-file=../models/yolov9s.engine
+labelfile-path=../models/labels.txt
+network-mode=2
+process-mode=1
+interval=0
+gie-unique-id=1
+
+# Multi-Object Tracker (NvTracker with NvDCF)
+[tracker]
+enable=1
+tracker-width=960
+tracker-height=544
+ll-lib-file=/opt/nvidia/deepstream/deepstream/lib/libnvds_nvmultiobjecttracker.so
+ll-config-file=config_tracker_NvDCF_perf.yml
+gpu-id=0
+enable-batch-process=1
