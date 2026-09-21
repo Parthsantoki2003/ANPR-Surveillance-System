@@ -1228,3 +1228,353 @@ body {
   text-align: center;
   padding: 6px 0;
 }
+
+/* ==============================================================================
+   AUTHENTIC INDIAN HSRP LICENSE PLATE & PASSED VEHICLES STYLING
+   ============================================================================== */
+
+.videowall-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.btn-refresh-grid {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  border-radius: 6px;
+  padding: 6px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn-refresh-grid:hover {
+  background: var(--bg-card);
+  color: var(--color-blue);
+  border-color: var(--color-blue);
+}
+
+/* Passed Plates Live Bar */
+.camera-live-plates-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: #0b111e;
+  border-bottom: 1px solid var(--border-color);
+  padding: 6px 10px;
+  overflow-x: auto;
+}
+
+.strip-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--text-muted);
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+}
+
+.live-dot-mini {
+  width: 6px;
+  height: 6px;
+  background: #22c55e;
+  border-radius: 50%;
+  animation: pulse 1.5s infinite;
+}
+
+.strip-plates {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+
+.strip-empty {
+  font-size: 10px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+/* Mini HSRP Badge */
+.hsrp-mini-badge {
+  display: inline-flex;
+  align-items: center;
+  background: #f8fafc;
+  color: #0f172a;
+  border: 1.5px solid #334155;
+  border-radius: 3px;
+  font-family: 'Consolas', 'Courier New', monospace;
+  font-weight: 800;
+  font-size: 11px;
+  line-height: 1;
+  overflow: hidden;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.hsrp-mini-badge:hover {
+  transform: translateY(-1px);
+  border-color: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.4);
+}
+
+.hsrp-mini-badge .hsrp-ind {
+  background: #1e3a8a;
+  color: #93c5fd;
+  font-size: 8px;
+  font-weight: 900;
+  padding: 2px 3px;
+  border-right: 1px solid #334155;
+  letter-spacing: 0.5px;
+}
+
+.hsrp-mini-badge .hsrp-num {
+  padding: 2px 5px;
+  letter-spacing: 0.8px;
+  color: #0f172a;
+}
+
+.hsrp-mini-badge.threat {
+  border-color: #ef4444;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.5);
+  animation: threatPulse 1.8s infinite;
+}
+
+.threat-marker {
+  font-size: 9px;
+  padding-right: 3px;
+}
+
+@keyframes threatPulse {
+  0%, 100% { box-shadow: 0 0 6px rgba(239, 68, 68, 0.4); }
+  50% { box-shadow: 0 0 14px rgba(239, 68, 68, 0.8); border-color: #f87171; }
+}
+
+/* Full HSRP Card in Drawer */
+.hsrp-card {
+  display: inline-flex;
+  align-items: center;
+  background: #ffffff;
+  color: #0f172a;
+  border: 2px solid #1e293b;
+  border-radius: 4px;
+  font-family: 'Consolas', 'Courier New', monospace;
+  font-weight: 800;
+  font-size: 14px;
+  letter-spacing: 1.5px;
+  overflow: hidden;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
+  flex-shrink: 0;
+}
+
+.hsrp-card .hsrp-flag {
+  background: #1e3a8a;
+  color: #60a5fa;
+  font-size: 9px;
+  font-weight: 900;
+  padding: 4px 6px;
+  border-right: 1.5px solid #1e293b;
+  letter-spacing: 1px;
+}
+
+.hsrp-card .hsrp-code {
+  padding: 4px 10px;
+  color: #090d16;
+}
+
+.hsrp-card.hsrp-threat {
+  border-color: #ef4444;
+  box-shadow: 0 0 12px rgba(239, 68, 68, 0.5);
+}
+
+.hsrp-card.hsrp-threat .hsrp-flag {
+  background: #991b1b;
+  color: #fca5a5;
+}
+
+/* Drawer Card Items */
+.drawer-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 10px 14px;
+  background: #090e18;
+  border-bottom: 1px solid var(--border-color);
+  gap: 12px;
+}
+
+.drawer-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.counter-pill {
+  background: #1e293b;
+  color: var(--color-blue);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+}
+
+.drawer-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: #131d2e;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 3px 8px;
+}
+
+.drawer-search-box .search-icon {
+  color: var(--text-muted);
+}
+
+.input-drawer-search {
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-size: 11px;
+  outline: none;
+  width: 130px;
+}
+
+.drawer-list {
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.drawer-item-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #111a2c;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 8px 12px;
+  gap: 12px;
+  transition: all 0.15s;
+}
+
+.drawer-item-card:hover {
+  background: #162238;
+  border-color: #38bdf8;
+}
+
+.drawer-item-card.item-threat {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.vehicle-specs {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.specs-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vehicle-model {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.threat-tag {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  color: #ef4444;
+  background: rgba(239, 68, 68, 0.15);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  padding: 1px 6px;
+  border-radius: 3px;
+}
+
+.specs-bottom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.spec-item {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.spec-bullet {
+  color: var(--text-muted);
+}
+
+.conf-val {
+  color: #22c55e;
+  font-weight: 600;
+}
+
+.time-val {
+  color: var(--text-muted);
+}
+
+.btn-track-vehicle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  background: #0284c7;
+  color: #ffffff;
+  border: none;
+  border-radius: 4px;
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s;
+  white-space: nowrap;
+}
+
+.btn-track-vehicle:hover {
+  background: #0369a1;
+  transform: translateY(-1px);
+}
+
+/* Map popup enhancements */
+.vehicle-row.threat-row {
+  border-left: 2px solid #ef4444;
+  background: rgba(239, 68, 68, 0.1);
+}
+
+.row-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.speed-mini {
+  font-size: 9px;
+  color: #38bdf8;
+  font-weight: 600;
+}

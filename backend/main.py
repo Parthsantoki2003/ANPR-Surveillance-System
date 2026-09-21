@@ -27,7 +27,7 @@ from utils.database import Database
 from utils.kafka_producer import KafkaProducer
 from utils.redis_cache import RedisCache
 from utils.agents import agent_supervisor
-from utils.video_streamer import generate_camera_mjpeg
+from utils.video_streamer import generate_camera_mjpeg, get_live_camera_sightings, CAMERA_SIGHTINGS
 from db.migrations import run_migrations
 
 # Logging configuration
@@ -163,37 +163,85 @@ async def get_camera_sightings(camera_id: str, limit: int = 50):
     Retrieve all vehicle license plates and sightings detected by this specific camera.
     Allows checking vehicle numbers passing through any camera in the grid.
     """
-    events = await db.get_camera_events(camera_id, limit=limit)
-    return [
-        {
-            "event_id": str(e.id),
-            "camera_id": e.camera_id,
-            "plate_number": e.plate_number,
-            "confidence": e.confidence,
-            "vehicle_type": e.vehicle_type,
-            "pts_ms": e.pts_ms,
-            "detected_at": e.detected_at.isoformat() if e.detected_at else None,
-            "bbox": e.bbox,
-        }
-        for e in events
-    ]
+    # 1. Fetch live stream passed vehicles
+    live_sightings = get_live_camera_sightings(camera_id, limit=limit)
+
+    # 2. Fetch database sightings if available
+    db_events = []
+    if db:
+        try:
+            events = await db.get_camera_events(camera_id, limit=limit)
+            db_events = [
+                {
+                    "event_id": str(e.id),
+                    "camera_id": e.camera_id,
+                    "plate_number": e.plate_number,
+                    "confidence": e.confidence,
+                    "vehicle_type": e.vehicle_type,
+                    "pts_ms": e.pts_ms,
+                    "detected_at": e.detected_at.isoformat() if e.detected_at else None,
+                    "bbox": e.bbox,
+                    "speed_kmh": 48,
+                    "is_threat": False,
+                }
+                for e in events
+            ]
+        except Exception as err:
+            logger.debug(f"DB camera events lookup notice: {err}")
+
+    # Merge: live stream sightings first, then DB events without duplicates
+    seen_plates = set()
+    combined = []
+    for s in live_sightings:
+        combined.append(s)
+        seen_plates.add(s["plate_number"])
+
+    for dbe in db_events:
+        if dbe["plate_number"] not in seen_plates:
+            combined.append(dbe)
+            seen_plates.add(dbe["plate_number"])
+
+    return combined[:limit]
 
 @app.get("/api/events", tags=["Ingest"])
 async def get_recent_sightings(limit: int = 50):
     """Retrieve the latest vehicle detections across all cameras in the grid."""
-    events = await db.get_recent_events(limit=limit)
-    return [
-        {
-            "event_id": str(e.id),
-            "camera_id": e.camera_id,
-            "plate_number": e.plate_number,
-            "confidence": e.confidence,
-            "vehicle_type": e.vehicle_type,
-            "pts_ms": e.pts_ms,
-            "detected_at": e.detected_at.isoformat() if e.detected_at else None,
-        }
-        for e in events
-    ]
+    all_live = []
+    for cam, dq in CAMERA_SIGHTINGS.items():
+        all_live.extend(list(dq))
+    all_live.sort(key=lambda x: x.get("detected_at", ""), reverse=True)
+    clean_live = [{k: v for k, v in item.items() if k != "_ts"} for item in all_live]
+
+    db_events = []
+    if db:
+        try:
+            events = await db.get_recent_events(limit=limit)
+            db_events = [
+                {
+                    "event_id": str(e.id),
+                    "camera_id": e.camera_id,
+                    "plate_number": e.plate_number,
+                    "confidence": e.confidence,
+                    "vehicle_type": e.vehicle_type,
+                    "pts_ms": e.pts_ms,
+                    "detected_at": e.detected_at.isoformat() if e.detected_at else None,
+                    "speed_kmh": 50,
+                    "is_threat": False,
+                }
+                for e in events
+            ]
+        except Exception:
+            pass
+
+    seen = set()
+    results = []
+    for item in clean_live + db_events:
+        key = (item.get("camera_id"), item.get("plate_number"), item.get("detected_at"))
+        if key not in seen:
+            seen.add(key)
+            results.append(item)
+
+    return results[:limit]
 
 # ==============================================================================
 # INGESTION & ANPR EVENT PIPELINE

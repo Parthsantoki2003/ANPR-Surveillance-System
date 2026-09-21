@@ -54,6 +54,10 @@ frontend/dist/
 postgres_data/
 redis_data/
 elasticsearch_data/
+*.db
+*.sqlite
+*.sqlite3
+backend/assets/intersection.mp4
 
 # OS generated
 .DS_Store

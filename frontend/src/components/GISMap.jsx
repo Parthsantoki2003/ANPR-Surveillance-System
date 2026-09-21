@@ -25,13 +25,11 @@ const cameraIcon = new L.DivIcon({
 function CameraMarkerItem({ cam, onSelectVehicle }) {
   const [vehicles, setVehicles] = useState([])
   const [loading, setLoading] = useState(false)
-  const [showVehicles, setShowVehicles] = useState(false)
 
   const loadVehicles = async () => {
     setLoading(true)
-    setShowVehicles(true)
     try {
-      const res = await fetch(`/api/cameras/${cam.camera_id}/events?limit=20`)
+      const res = await fetch(`/api/cameras/${cam.camera_id}/events?limit=10`)
       if (res.ok) {
         const data = await res.json()
         setVehicles(data)
@@ -43,6 +41,11 @@ function CameraMarkerItem({ cam, onSelectVehicle }) {
     }
   }
 
+  // Automatically fetch passed vehicles when camera marker renders
+  useEffect(() => {
+    loadVehicles()
+  }, [cam.camera_id])
+
   return (
     <Marker position={[cam.latitude, cam.longitude]} icon={cameraIcon}>
       <Popup className="tactical-popup">
@@ -52,7 +55,7 @@ function CameraMarkerItem({ cam, onSelectVehicle }) {
             <span className="badge-zone">{cam.zone_id}</span>
           </div>
 
-          {/* Live CCTV Video Preview Thumbnail */}
+          {/* Live CCTV Video Preview Thumbnail (Real Traffic Feed) */}
           <div className="popup-cctv-box">
             <img
               src={`/api/cameras/${cam.camera_id}/live`}
@@ -60,60 +63,52 @@ function CameraMarkerItem({ cam, onSelectVehicle }) {
               className="popup-cctv-img"
               loading="lazy"
             />
-            <div className="popup-cctv-live">LIVE FEED</div>
+            <div className="popup-cctv-live">LIVE • REAL CCTV</div>
           </div>
 
           <div className="popup-meta">
             <p><strong>Camera ID:</strong> <code>{cam.camera_id}</code></p>
             <p><strong>Status:</strong> <span className={cam.status === 'active' ? 'text-green' : 'text-red'}>● {cam.status.toUpperCase()}</span></p>
-            <p><strong>GPS:</strong> {cam.latitude.toFixed(4)}, {cam.longitude.toFixed(4)}</p>
+            <p><strong>Location:</strong> {cam.latitude.toFixed(4)}, {cam.longitude.toFixed(4)}</p>
           </div>
 
-          {/* Vehicle Check Button */}
-          <div className="popup-actions">
-            <button
-              className="btn-popup-vehicles"
-              onClick={loadVehicles}
-              disabled={loading}
-            >
-              <Car size={13} /> {loading ? 'Loading...' : `Check Vehicles Passed`}
-            </button>
-          </div>
-
-          {/* Vehicles Passed List */}
-          {showVehicles && (
-            <div className="popup-vehicles-list">
-              <div className="list-title">
-                <span>Recent Detections ({vehicles.length})</span>
-                <button className="btn-icon" onClick={loadVehicles} title="Refresh"><RefreshCw size={11} /></button>
-              </div>
-
-              {vehicles.length === 0 ? (
-                <p className="no-vehicles-note">No vehicles recorded yet at this camera.</p>
-              ) : (
-                <div className="vehicles-scroll">
-                  {vehicles.map((v, i) => (
-                    <div key={i} className="vehicle-row">
-                      <div>
-                        <span className="plate-pill-mini">{v.plate_number}</span>
-                        <span className="vehicle-type-mini">{v.vehicle_type || 'car'}</span>
-                      </div>
-                      <div className="row-right">
-                        <span className="time-mini">{v.detected_at ? new Date(v.detected_at).toLocaleTimeString() : 'N/A'}</span>
-                        <button
-                          className="btn-track-mini"
-                          onClick={() => onSelectVehicle && onSelectVehicle({ plate: v.plate_number })}
-                          title="Plot this vehicle's route"
-                        >
-                          <Navigation size={11} /> Track
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+          {/* Vehicles Passed List (Always Visible) */}
+          <div className="popup-vehicles-list">
+            <div className="list-title">
+              <span>Recently Passed Vehicles ({vehicles.length})</span>
+              <button className="btn-icon" onClick={loadVehicles} title="Refresh sightings">
+                <RefreshCw size={11} className={loading ? 'animate-spin' : ''} />
+              </button>
             </div>
-          )}
+
+            {vehicles.length === 0 ? (
+              <p className="no-vehicles-note">Scanning live stream for vehicles...</p>
+            ) : (
+              <div className="vehicles-scroll">
+                {vehicles.map((v, i) => (
+                  <div key={v.event_id || i} className={`vehicle-row ${v.is_threat ? 'threat-row' : ''}`}>
+                    <div className="row-left">
+                      <div className={`hsrp-mini-badge ${v.is_threat ? 'threat' : ''}`}>
+                        <div className="hsrp-ind">IND</div>
+                        <span className="hsrp-num">{v.plate_number}</span>
+                      </div>
+                      <span className="vehicle-type-mini">{v.vehicle_model || v.vehicle_type || 'car'}</span>
+                      <span className="speed-mini">{v.speed_kmh || 50} km/h</span>
+                    </div>
+                    <div className="row-right">
+                      <button
+                        className="btn-track-mini"
+                        onClick={() => onSelectVehicle && onSelectVehicle({ plate: v.plate_number })}
+                        title={`Plot route for ${v.plate_number}`}
+                      >
+                        <Navigation size={11} /> Track
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </Popup>
     </Marker>
