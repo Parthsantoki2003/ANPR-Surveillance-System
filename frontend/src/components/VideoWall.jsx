@@ -71,6 +71,9 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
 
   const handleSaveSettings = async (mode) => {
     setSaveStatus('Connecting...')
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), 6000)
+
     try {
       const payload = {
         mode,
@@ -82,7 +85,10 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       })
+      clearTimeout(timeoutId)
+
       if (res.ok) {
         setSaveStatus('✅ Connected successfully!')
         setTimeout(() => {
@@ -91,10 +97,15 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
           handleManualRefresh()
         }, 1200)
       } else {
-        setSaveStatus('Failed to update')
+        setSaveStatus('⚠️ Backend returned error (' + res.status + ')')
       }
     } catch (e) {
-      setSaveStatus('Error saving settings')
+      clearTimeout(timeoutId)
+      if (e.name === 'AbortError') {
+        setSaveStatus('⚠️ Connection timed out. Ensure backend is running on port 8000.')
+      } else {
+        setSaveStatus('⚠️ Cannot reach backend. Is server running on port 8000?')
+      }
     }
   }
 
