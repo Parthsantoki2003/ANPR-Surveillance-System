@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { Video, Radio, Car, ChevronDown, ChevronUp, Navigation, Search, ShieldAlert, Gauge, RefreshCw } from 'lucide-react'
+import { Video, Radio, Car, ChevronDown, ChevronUp, Navigation, Search, ShieldAlert, Gauge, RefreshCw, Settings, Camera, Globe, Key, Check, X } from 'lucide-react'
 
 function VideoWall({ cameras = [], onSelectVehicle }) {
   const [selectedZone, setSelectedZone] = useState('ALL')
@@ -7,6 +7,25 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
   const [expandedCam, setExpandedCam] = useState(null)
   const [filterSearch, setFilterSearch] = useState('')
   const [isRefreshing, setIsRefreshing] = useState(false)
+
+  // Live stream settings modal state
+  const [showSettingsModal, setShowSettingsModal] = useState(false)
+  const [activeTab, setActiveTab] = useState('sentinel')
+  const [sentinelEmail, setSentinelEmail] = useState('')
+  const [sentinelPassword, setSentinelPassword] = useState('')
+  const [customRtspUrl, setCustomRtspUrl] = useState('')
+  const [saveStatus, setSaveStatus] = useState('')
+
+  // Load existing stream settings on mount
+  useEffect(() => {
+    fetch('/api/settings/live-source')
+      .then(res => res.json())
+      .then(data => {
+        if (data.sentinel_email) setSentinelEmail(data.sentinel_email)
+        if (data.custom_rtsp_url) setCustomRtspUrl(data.custom_rtsp_url)
+      })
+      .catch(err => console.error(err))
+  }, [])
 
   const zones = ['ALL', ...new Set(cameras.map(c => c.zone_id).filter(Boolean))]
   const filteredCameras = selectedZone === 'ALL'
@@ -50,6 +69,35 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
     setTimeout(() => setIsRefreshing(false), 400)
   }
 
+  const handleSaveSettings = async (mode) => {
+    setSaveStatus('Connecting...')
+    try {
+      const payload = {
+        mode,
+        sentinel_email: sentinelEmail,
+        sentinel_password: sentinelPassword,
+        custom_rtsp_url: customRtspUrl,
+      }
+      const res = await fetch('/api/settings/live-source', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      if (res.ok) {
+        setSaveStatus('✅ Connected successfully!')
+        setTimeout(() => {
+          setSaveStatus('')
+          setShowSettingsModal(false)
+          handleManualRefresh()
+        }, 1200)
+      } else {
+        setSaveStatus('Failed to update')
+      }
+    } catch (e) {
+      setSaveStatus('Error saving settings')
+    }
+  }
+
   const formatRelativeTime = (isoString) => {
     if (!isoString) return 'Just now'
     try {
@@ -69,11 +117,20 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
       <div className="videowall-header">
         <div className="header-left">
           <h2><Video size={22} className="text-blue" /> Live Surveillance Feeds</h2>
-          <span className="subtitle">Real HD CCTV video feeds with live vehicle tracking & plate recognition</span>
+          <span className="subtitle">Real-time CCTV optical streams with deep learning YOLOv8 + EasyOCR plate extraction</span>
         </div>
 
-        {/* Zone Selector & Refresh */}
+        {/* Live Source Switcher & Zone Filters */}
         <div className="videowall-actions">
+          <button
+            className="btn-live-source-settings"
+            onClick={() => setShowSettingsModal(true)}
+            title="Configure Sentinel Grid credentials or custom live camera"
+          >
+            <Settings size={14} />
+            <span>Live Feed Source</span>
+          </button>
+
           <div className="zone-filters">
             <span>Zone:</span>
             {zones.map(z => (
@@ -97,10 +154,144 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
         </div>
       </div>
 
+      {/* Live Feed Source & Credentials Settings Modal */}
+      {showSettingsModal && (
+        <div className="modal-overlay" onClick={() => setShowSettingsModal(false)}>
+          <div className="modal-card" onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title-group">
+                <Camera size={18} className="text-blue" />
+                <h3>Live Camera Feed Configuration</h3>
+              </div>
+              <button className="btn-close-modal" onClick={() => setShowSettingsModal(false)}>
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="modal-tabs">
+              <button
+                className={`modal-tab ${activeTab === 'sentinel' ? 'active' : ''}`}
+                onClick={() => setActiveTab('sentinel')}
+              >
+                <Globe size={14} /> Sentinel Grid (Surat)
+              </button>
+              <button
+                className={`modal-tab ${activeTab === 'webcam' ? 'active' : ''}`}
+                onClick={() => setActiveTab('webcam')}
+              >
+                <Camera size={14} /> Physical Live Webcam
+              </button>
+              <button
+                className={`modal-tab ${activeTab === 'custom' ? 'active' : ''}`}
+                onClick={() => setActiveTab('custom')}
+              >
+                <Radio size={14} /> Custom RTSP Stream
+              </button>
+            </div>
+
+            <div className="modal-body">
+              {activeTab === 'sentinel' && (
+                <div className="tab-pane">
+                  <p className="tab-desc">
+                    Connect directly to the physical <strong>Sentinel Live Camera Grid</strong> in Surat over authenticated RTSP (TCP port 8554).
+                  </p>
+
+                  <div className="form-group">
+                    <label>Registered Hackathon Email</label>
+                    <input
+                      type="email"
+                      placeholder="e.g. operator@sentinel.corp"
+                      value={sentinelEmail}
+                      onChange={e => setSentinelEmail(e.target.value)}
+                      className="form-input"
+                    />
+                  </div>
+
+                  <div className="form-group">
+                    <label>Access Password (XXXX-XXXX-XXXX)</label>
+                    <input
+                      type="password"
+                      placeholder="Enter Sentinel access key"
+                      value={sentinelPassword}
+                      onChange={e => setSentinelPassword(e.target.value)}
+                      className="form-input"
+                    />
+                    <small className="help-text">Obtained from Sentinel Grid portal (cctv.corp8.cloud).</small>
+                  </div>
+
+                  <button
+                    className="btn-modal-action"
+                    onClick={() => handleSaveSettings('sentinel')}
+                  >
+                    <Key size={14} /> Connect to Sentinel Live Grid
+                  </button>
+                </div>
+              )}
+
+              {activeTab === 'webcam' && (
+                <div className="tab-pane">
+                  <p className="tab-desc">
+                    Stream directly from your <strong>Laptop / PC Live Camera</strong>. Point your camera at a car, toy car, or vehicle license plate on a phone screen, and watch real-time <strong>YOLOv8 + EasyOCR</strong> detect it live!
+                  </p>
+
+                  <div className="webcam-info-box">
+                    <div className="info-icon">📹</div>
+                    <div>
+                      <strong>Camera 0: Physical Live Optical Sensor</strong>
+                      <p>Active and streaming via OpenCV DirectShow.</p>
+                    </div>
+                  </div>
+
+                  <button
+                    className="btn-modal-action btn-webcam-action"
+                    onClick={() => handleSaveSettings('webcam')}
+                  >
+                    <Camera size={14} /> Activate Live Webcam Mode
+                  </button>
+                </div>
+              )}
+
+              {activeTab === 'custom' && (
+                <div className="tab-pane">
+                  <p className="tab-desc">
+                    Stream ANY live camera or IP camera using RTSP over TCP.
+                  </p>
+
+                  <div className="form-group">
+                    <label>Live RTSP / HTTP Stream URL</label>
+                    <input
+                      type="text"
+                      placeholder="rtsp://user:pass@192.168.1.50:554/live/ch0"
+                      value={customRtspUrl}
+                      onChange={e => setCustomRtspUrl(e.target.value)}
+                      className="form-input"
+                    />
+                  </div>
+
+                  <button
+                    className="btn-modal-action"
+                    onClick={() => handleSaveSettings('custom')}
+                  >
+                    <Check size={14} /> Connect Custom Stream
+                  </button>
+                </div>
+              )}
+
+              {saveStatus && (
+                <div className="save-status-msg">
+                  <span>{saveStatus}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="video-grid">
         {filteredCameras.map(cam => {
           const events = cameraEvents[cam.camera_id] || []
           const isExpanded = expandedCam === cam.camera_id
+          const isPhysicalWebcam = cam.camera_id === 'cam-live'
 
           const filteredEvents = filterSearch.trim()
             ? events.filter(e =>
@@ -111,16 +302,21 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
             : events
 
           return (
-            <div key={cam.id || cam.camera_id} className={`camera-card ${isExpanded ? 'is-card-expanded' : ''}`}>
+            <div
+              key={cam.id || cam.camera_id}
+              className={`camera-card ${isExpanded ? 'is-card-expanded' : ''} ${isPhysicalWebcam ? 'webcam-card' : ''}`}
+            >
               <div className="camera-card-header">
                 <div className="cam-title">
-                  <Radio size={16} className="text-blue animate-pulse" />
+                  <Radio size={16} className={isPhysicalWebcam ? 'text-red animate-pulse' : 'text-blue animate-pulse'} />
                   <strong>{cam.name}</strong>
                 </div>
-                <span className="badge-zone">{cam.zone_id}</span>
+                <span className={`badge-zone ${isPhysicalWebcam ? 'badge-webcam' : ''}`}>
+                  {isPhysicalWebcam ? '🔴 LOCAL OPTICAL' : cam.zone_id}
+                </span>
               </div>
 
-              {/* Real CCTV Video Viewport (MJPEG Stream of Real Traffic Footage) */}
+              {/* Real Video Viewport (YOLOv8 + EasyOCR Live Output) */}
               <div className="video-viewport">
                 <img
                   src={`/api/cameras/${cam.camera_id}/live`}
@@ -129,10 +325,11 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
                   loading="lazy"
                 />
                 <div className="live-overlay">
-                  <span className="live-dot"></span> LIVE • REAL CCTV FEED
+                  <span className={`live-dot ${isPhysicalWebcam ? 'dot-red' : ''}`}></span>
+                  {isPhysicalWebcam ? 'LIVE • PHYSICAL WEBCAM' : 'LIVE • REAL CCTV FEED'}
                 </div>
                 <div className="hud-corner top-right">
-                  <span>1080p • H.264</span>
+                  <span>YOLOv8 • EasyOCR</span>
                 </div>
               </div>
 
@@ -140,11 +337,11 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
               <div className="camera-live-plates-strip">
                 <div className="strip-title">
                   <span className="live-dot-mini"></span>
-                  <span>PASSED PLATES:</span>
+                  <span>DETECTED PLATES:</span>
                 </div>
                 <div className="strip-plates">
                   {events.length === 0 ? (
-                    <span className="strip-empty">Scanning live traffic...</span>
+                    <span className="strip-empty">Running neural detection...</span>
                   ) : (
                     events.slice(0, 3).map((evt, idx) => (
                       <div
@@ -166,7 +363,7 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
               <div className="camera-card-footer">
                 <div className="cam-meta">
                   <span className="meta-item">ID: <code>{cam.camera_id}</code></span>
-                  <span className="meta-item text-green">● Active Stream</span>
+                  <span className="meta-item text-green">● Active (YOLOv8)</span>
                 </div>
 
                 <button
@@ -175,7 +372,7 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
                   title="Check all vehicles passing this camera"
                 >
                   <Car size={13} />
-                  <span>Passed Vehicles ({events.length})</span>
+                  <span>Detected Vehicles ({events.length})</span>
                   {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                 </button>
               </div>
@@ -186,7 +383,7 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
                   <div className="drawer-header">
                     <div className="drawer-title-group">
                       <Car size={15} className="text-blue" />
-                      <strong>Vehicles Passed Camera {cam.camera_id.toUpperCase()}</strong>
+                      <strong>Vehicles Detected at Camera {cam.camera_id.toUpperCase()}</strong>
                       <span className="counter-pill">{events.length} detected</span>
                     </div>
 
@@ -204,8 +401,8 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
 
                   {filteredEvents.length === 0 ? (
                     <div className="drawer-empty">
-                      <span>No matching vehicles found.</span>
-                      <small>Vehicles detected on stream will appear here in real-time.</small>
+                      <span>No matching vehicles detected.</span>
+                      <small>Vehicles recognized by YOLOv8 will appear here in real-time.</small>
                     </div>
                   ) : (
                     <div className="drawer-list">
@@ -238,7 +435,7 @@ function VideoWall({ cameras = [], onSelectVehicle }) {
                               </span>
                               <span className="spec-bullet">•</span>
                               <span className="spec-item conf-val">
-                                {Math.round((evt.confidence || 0.98) * 100)}% OCR
+                                {Math.round((evt.confidence || 0.98) * 100)}% Conf
                               </span>
                               <span className="spec-bullet">•</span>
                               <span className="spec-item time-val">

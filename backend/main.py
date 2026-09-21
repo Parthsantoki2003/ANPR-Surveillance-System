@@ -27,7 +27,7 @@ from utils.database import Database
 from utils.kafka_producer import KafkaProducer
 from utils.redis_cache import RedisCache
 from utils.agents import agent_supervisor
-from utils.video_streamer import generate_camera_mjpeg, get_live_camera_sightings, CAMERA_SIGHTINGS
+from utils.video_streamer import generate_camera_mjpeg, get_live_camera_sightings, CAMERA_SIGHTINGS, STREAM_CONFIG
 from db.migrations import run_migrations
 
 # Logging configuration
@@ -139,8 +139,56 @@ async def register_camera(camera: CameraCreate):
 
 @app.get("/api/cameras", response_model=List[CameraResponse], tags=["Cameras"])
 async def list_cameras():
-    """List all registered cameras in the grid."""
-    return await db.get_all_cameras()
+    """List all registered cameras in the grid, ensuring physical webcam is available."""
+    cams = await db.get_all_cameras()
+    has_live = any(c.camera_id == "cam-live" for c in cams)
+    if not has_live:
+        try:
+            live_cam = await db.create_camera(CameraCreate(
+                camera_id="cam-live",
+                name="🔴 Physical Live Optical Sensor (Webcam)",
+                latitude=21.1702,
+                longitude=72.8311,
+                rtsp_url="webcam",
+                zone_id="zone-local",
+                status="active",
+            ))
+            cams.insert(0, live_cam)
+        except Exception:
+            pass
+    return cams
+
+@app.get("/api/settings/live-source", tags=["Settings"])
+async def get_live_source_settings():
+    """Returns current live camera configuration & credentials status."""
+    masked_pw = ("*" * len(STREAM_CONFIG.get("sentinel_password", ""))) if STREAM_CONFIG.get("sentinel_password") else ""
+    return {
+        "mode": STREAM_CONFIG.get("mode", "auto"),
+        "sentinel_email": STREAM_CONFIG.get("sentinel_email", ""),
+        "sentinel_password_configured": bool(STREAM_CONFIG.get("sentinel_password") and STREAM_CONFIG.get("sentinel_password") != "secret"),
+        "sentinel_password_masked": masked_pw,
+        "sentinel_ip": STREAM_CONFIG.get("sentinel_ip", "103.250.160.189"),
+        "sentinel_port": STREAM_CONFIG.get("sentinel_port", "8554"),
+        "custom_rtsp_url": STREAM_CONFIG.get("custom_rtsp_url", ""),
+    }
+
+@app.post("/api/settings/live-source", tags=["Settings"])
+async def update_live_source_settings(payload: dict):
+    """Update live camera stream settings & Sentinel credentials."""
+    if "sentinel_email" in payload and payload["sentinel_email"]:
+        STREAM_CONFIG["sentinel_email"] = payload["sentinel_email"]
+    if "sentinel_password" in payload and payload["sentinel_password"]:
+        STREAM_CONFIG["sentinel_password"] = payload["sentinel_password"]
+    if "custom_rtsp_url" in payload:
+        STREAM_CONFIG["custom_rtsp_url"] = payload["custom_rtsp_url"]
+    if "mode" in payload:
+        STREAM_CONFIG["mode"] = payload["mode"]
+    
+    logger.info(f"Updated live stream settings: mode={STREAM_CONFIG.get('mode')}, email={STREAM_CONFIG.get('sentinel_email')}")
+    return {
+        "status": "updated",
+        "config": {k: v for k, v in STREAM_CONFIG.items() if k != "sentinel_password"}
+    }
 
 @app.get("/api/cameras/{camera_id}/live", tags=["Cameras"])
 async def stream_camera_live(camera_id: str):
