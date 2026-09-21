@@ -1,0 +1,310 @@
+import os
+import json
+import asyncio
+import logging
+from datetime import datetime, timezone
+from typing import List, Optional, AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+
+from models.database import Base
+from models.schemas import (
+    CameraCreate,
+    CameraResponse,
+    PlateEventCreate,
+    PlateEventResponse,
+    WatchlistEntry,
+    WatchlistResponse,
+    AlertResponse,
+    VehicleRouteResponse,
+    HealthResponse,
+)
+from utils.database import Database
+from utils.kafka_producer import KafkaProducer
+from utils.redis_cache import RedisCache
+from utils.agents import agent_supervisor
+from db.migrations import run_migrations
+
+# Logging configuration
+logging.basicConfig(
+    level=getattr(logging, os.getenv("LOG_LEVEL", "INFO")),
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger("sentinel.api")
+
+# Global dependencies
+db: Optional[Database] = None
+kafka_producer: Optional[KafkaProducer] = None
+redis_cache: Optional[RedisCache] = None
+alert_queue: asyncio.Queue = asyncio.Queue()
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql+asyncpg://sentinel_user:sentinel_pass@localhost:5432/sentinel"
+)
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global db, kafka_producer, redis_cache
+    logger.info("🛰️ Initializing Sentinel ANPR Backend...")
+
+    # Database setup
+    is_sqlite = DATABASE_URL.startswith("sqlite")
+    engine_kwargs = {"echo": False}
+    if not is_sqlite:
+        engine_kwargs.update({"pool_size": 10, "max_overflow": 5})
+
+    engine = create_async_engine(DATABASE_URL, **engine_kwargs)
+    SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    db = Database(SessionLocal)
+
+    # Run table creation & migrations
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with SessionLocal() as session:
+            await run_migrations(session)
+    except Exception as e:
+        logger.warning(f"Database bootstrap notice: {e}")
+
+    # Initialize Redis
+    redis_cache = RedisCache(REDIS_URL)
+    await redis_cache.connect()
+
+    # Pre-populate Redis from DB watchlist
+    try:
+        existing_watchlist = await db.get_watchlist()
+        for item in existing_watchlist:
+            await redis_cache.add_to_set("watchlist", item.plate_number)
+        logger.info(f"Loaded {len(existing_watchlist)} plates into hot Redis watchlist cache.")
+    except Exception as e:
+        logger.warning(f"Notice loading initial watchlist to Redis: {e}")
+
+    # Initialize Kafka
+    kafka_producer = KafkaProducer(KAFKA_BOOTSTRAP)
+    await kafka_producer.start()
+
+    logger.info("✅ Sentinel ANPR Backend started successfully.")
+    yield
+
+    # Teardown
+    logger.info("Shutting down Sentinel backend...")
+    if kafka_producer:
+        await kafka_producer.close()
+    if redis_cache:
+        await redis_cache.close()
+    await engine.dispose()
+    logger.info("Shutdown complete.")
+
+# Initialize FastAPI app
+app = FastAPI(
+    title="Sentinel ANPR & Vehicle Tracking API",
+    description="Real-time multi-camera license plate recognition, tracking, and threat alerting.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+# CORS middleware for React frontend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ==============================================================================
+# CAMERA ENDPOINTS
+# ==============================================================================
+
+@app.post("/api/cameras", response_model=CameraResponse, tags=["Cameras"])
+async def register_camera(camera: CameraCreate):
+    """Register or update a surveillance camera stream endpoint."""
+    return await db.create_camera(camera)
+
+@app.get("/api/cameras", response_model=List[CameraResponse], tags=["Cameras"])
+async def list_cameras():
+    """List all registered cameras in the grid."""
+    return await db.get_all_cameras()
+
+# ==============================================================================
+# INGESTION & ANPR EVENT PIPELINE
+# ==============================================================================
+
+@app.post("/api/ingest", tags=["Ingest"])
+async def ingest_plate_event(event: PlateEventCreate, background_tasks: BackgroundTasks):
+    """
+    Main entrypoint for video pipeline detections (OpenCV / DeepStream).
+    Persists sighting, updates vehicle route timeline, pushes to Kafka,
+    and invokes LangGraph agent supervisor in background.
+    """
+    detected_at = datetime.now(timezone.utc)
+    
+    # 1. Store event in DB
+    db_event = await db.create_anpr_event(event)
+
+    # 2. Update vehicle route history
+    await db.record_vehicle_sighting(
+        plate_number=event.plate_number,
+        camera_id=event.camera_id,
+        pts_ms=event.pts_ms,
+        detected_at=detected_at,
+    )
+
+    # 3. Publish to Kafka event stream
+    payload = {
+        "event_id": str(db_event.id),
+        "camera_id": event.camera_id,
+        "plate_number": event.plate_number,
+        "confidence": event.confidence,
+        "vehicle_type": event.vehicle_type,
+        "pts_ms": event.pts_ms,
+        "detected_at": detected_at.isoformat(),
+    }
+    await kafka_producer.publish(topic="anpr-events", value=payload)
+
+    # 4. Invoke Agent Supervisor asynchronously
+    background_tasks.add_task(
+        agent_supervisor,
+        event_id=str(db_event.id),
+        camera_id=event.camera_id,
+        plate_number=event.plate_number,
+        pts_ms=event.pts_ms,
+        confidence=event.confidence,
+        vehicle_type=event.vehicle_type,
+        db=db,
+        redis_cache=redis_cache,
+        alert_queue=alert_queue,
+    )
+
+    return {
+        "status": "accepted",
+        "event_id": str(db_event.id),
+        "plate_number": event.plate_number,
+        "timestamp": detected_at.isoformat(),
+    }
+
+# ==============================================================================
+# REAL-TIME ALERTS & SSE STREAMING
+# ==============================================================================
+
+@app.get("/api/alerts", tags=["Alerts"])
+async def stream_alerts():
+    """
+    Server-Sent Events (SSE) live push stream for the frontend dashboard.
+    Emits instant alert JSON whenever a watchlist hit or threat is scored.
+    """
+    async def sse_generator() -> AsyncGenerator[str, None]:
+        while True:
+            try:
+                # Wait up to 15s for next alert or send heartbeat keepalive
+                alert_data = await asyncio.wait_for(alert_queue.get(), timeout=15.0)
+                yield f"data: {json.dumps(alert_data)}\n\n"
+            except asyncio.TimeoutError:
+                yield ": heartbeat\n\n"
+            except Exception as e:
+                logger.error(f"SSE stream error: {e}")
+                break
+
+    return StreamingResponse(
+        sse_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        }
+    )
+
+@app.get("/api/alerts/history", response_model=List[AlertResponse], tags=["Alerts"])
+async def get_alert_history(limit: int = 50):
+    """Retrieve historical alerts stored in the database."""
+    return await db.get_recent_alerts(limit=limit)
+
+# ==============================================================================
+# VEHICLE TRACKING & ROUTE GIS
+# ==============================================================================
+
+@app.get("/api/vehicle/{plate}", response_model=VehicleRouteResponse, tags=["Tracking"])
+async def get_vehicle_route(plate: str):
+    """Retrieve full geospatial sighting history and coordinates for a license plate."""
+    route = await db.get_vehicle_route(plate)
+    if not route:
+        raise HTTPException(status_code=404, detail=f"Vehicle '{plate}' not found in sighting registry")
+    return route
+
+# ==============================================================================
+# WATCHLIST MANAGEMENT
+# ==============================================================================
+
+@app.get("/api/watchlist", response_model=List[WatchlistResponse], tags=["Watchlist"])
+async def list_watchlist():
+    """List all license plates currently in the active watchlist."""
+    return await db.get_watchlist()
+
+@app.post("/api/watchlist", response_model=WatchlistResponse, tags=["Watchlist"])
+async def add_to_watchlist(entry: WatchlistEntry):
+    """Add a license plate to the watchlist and synchronize with Redis hot cache."""
+    saved = await db.add_watchlist_entry(entry)
+    await redis_cache.add_to_set("watchlist", entry.plate_number)
+    logger.info(f"Target plate [{entry.plate_number}] added to watchlist with severity {entry.severity}")
+    return saved
+
+@app.delete("/api/watchlist/{plate}", tags=["Watchlist"])
+async def remove_from_watchlist(plate: str):
+    """Remove a license plate from the watchlist and clear from Redis hot cache."""
+    removed = await db.remove_watchlist_entry(plate)
+    await redis_cache.remove_from_set("watchlist", plate)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Plate '{plate}' not found in watchlist")
+    return {"status": "removed", "plate": plate}
+
+# ==============================================================================
+# EXPORT & COMPLIANCE (HACKATHON CRITERION 01)
+# ==============================================================================
+
+@app.get("/api/export", tags=["Export"])
+async def export_anpr_csv(limit: int = 1000):
+    """
+    Export sighting records as a standardized CSV report.
+    Adheres strictly to Hackathon Evaluation Criterion 01.
+    """
+    csv_data = await db.export_events_csv(limit=limit)
+    filename = f"anpr_export_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response(
+        content=csv_data,
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
+
+# ==============================================================================
+# SYSTEM HEALTH & DIAGNOSTICS
+# ==============================================================================
+
+@app.get("/api/health", response_model=HealthResponse, tags=["System"])
+async def health_check():
+    """System health check verifying database, cache, and streaming brokers."""
+    db_healthy = await db.health_check()
+    redis_healthy = await redis_cache.ping()
+    kafka_healthy = kafka_producer.is_healthy()
+
+    overall_status = "healthy" if db_healthy else "degraded"
+    return HealthResponse(
+        status=overall_status,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        services={
+            "database": db_healthy,
+            "redis": redis_healthy,
+            "kafka": kafka_healthy,
+        }
+    )
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
