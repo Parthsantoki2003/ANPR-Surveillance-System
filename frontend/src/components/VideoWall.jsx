@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react'
-import { Video, Radio, Car, ChevronDown, ChevronUp, Navigation, Search, ShieldAlert, Gauge, RefreshCw, Settings, Camera, Globe, Key, Check, X } from 'lucide-react'
+import { Video, Radio, Car, ChevronDown, ChevronUp, Navigation, Search, ShieldAlert, Gauge, RefreshCw, Settings, Camera, Globe, Key, Check, X, Play, Square, Eye, EyeOff } from 'lucide-react'
 
 // Visual verification map correlating official government names with on-camera visual OSD text
 const VISUAL_CAMERA_MAP = {
@@ -42,6 +42,30 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
   const [customRtspUrl, setCustomRtspUrl] = useState('')
   const [saveStatus, setSaveStatus] = useState('')
 
+  // On-demand streaming: only cameras explicitly opened will stream live video
+  // Defaults to 'cam06' (Junagadh Madhuram Bypass with clear daylight car detection)
+  const [activeStreams, setActiveStreams] = useState(new Set(['cam06']))
+  const [multiStreamEnabled, setMultiStreamEnabled] = useState(false)
+
+  const toggleStream = (cameraId, e) => {
+    if (e) e.stopPropagation()
+    setActiveStreams(prev => {
+      if (multiStreamEnabled) {
+        const next = new Set(prev)
+        if (next.has(cameraId)) next.delete(cameraId)
+        else next.add(cameraId)
+        return next
+      } else {
+        // Single focused stream mode: if clicked active, stop it; otherwise open ONLY this one
+        if (prev.has(cameraId)) return new Set()
+        return new Set([cameraId])
+      }
+    })
+  }
+
+  const stopAllStreams = () => {
+    setActiveStreams(new Set())
+  }
   // Auto-request cameras on mount if not yet received
   useEffect(() => {
     if (cameras.length === 0 && onRefreshCameras) {
@@ -166,6 +190,32 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
 
         {/* Live Source Switcher & Zone Filters */}
         <div className="videowall-actions">
+          {/* Active Feeds Telemetry */}
+          <div className="chip-streaming-status">
+            <Radio size={12} className={activeStreams.size > 0 ? "text-green animate-pulse" : "text-muted"} />
+            <span>Streaming: <strong>{activeStreams.size}</strong> active</span>
+          </div>
+
+          <button
+            className={`btn-stream-mode-toggle ${multiStreamEnabled ? 'active' : ''}`}
+            onClick={() => setMultiStreamEnabled(!multiStreamEnabled)}
+            title={multiStreamEnabled ? "Currently multi-stream. Click to switch to Single Focus mode." : "Currently single focus mode (only clicked camera streams). Click to allow multi-camera streaming."}
+          >
+            {multiStreamEnabled ? <Eye size={13} /> : <EyeOff size={13} />}
+            <span>{multiStreamEnabled ? 'Multi-Stream' : 'Single Focus'}</span>
+          </button>
+
+          {activeStreams.size > 0 && (
+            <button
+              className="btn-stop-all-feeds"
+              onClick={stopAllStreams}
+              title="Stop all active video streams to conserve bandwidth"
+            >
+              <Square size={11} fill="currentColor" />
+              <span>Stop All</span>
+            </button>
+          )}
+
           <button
             className="btn-live-source-settings"
             onClick={() => setShowSettingsModal(true)}
@@ -371,14 +421,16 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
               )
             : events
 
+          const isStreaming = activeStreams.has(cam.camera_id)
+
           return (
             <div
               key={cam.id || cam.camera_id}
-              className={`camera-card ${isExpanded ? 'is-card-expanded' : ''} ${isPhysicalWebcam ? 'webcam-card' : ''}`}
+              className={`camera-card ${isExpanded ? 'is-card-expanded' : ''} ${isPhysicalWebcam ? 'webcam-card' : ''} ${isStreaming ? 'streaming-live' : 'streaming-standby'}`}
             >
               <div className="camera-card-header">
                 <div className="cam-title">
-                  <Radio size={16} className={isPhysicalWebcam ? 'text-red animate-pulse' : 'text-blue animate-pulse'} />
+                  <Radio size={16} className={isPhysicalWebcam ? 'text-red animate-pulse' : (isStreaming ? 'text-green animate-pulse' : 'text-blue')} />
                   <div>
                     <strong>{cam.name}</strong>
                     {VISUAL_CAMERA_MAP[cam.camera_id] && (
@@ -388,27 +440,65 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
                     )}
                   </div>
                 </div>
-                <span className={`badge-zone ${isPhysicalWebcam ? 'badge-webcam' : ''}`}>
-                  {isPhysicalWebcam ? '🔴 LOCAL OPTICAL' : cam.zone_id}
-                </span>
+                <div className="card-header-tags">
+                  <span className={`badge-zone ${isPhysicalWebcam ? 'badge-webcam' : ''}`}>
+                    {isPhysicalWebcam ? '🔴 LOCAL OPTICAL' : cam.zone_id}
+                  </span>
+                  {isStreaming && <span className="badge-live-tag">🔴 ON AIR</span>}
+                </div>
               </div>
 
-              {/* Real Video Viewport (YOLOv8 + EasyOCR Live Output) */}
-              <div className="video-viewport">
-                <img
-                  src={`/api/cameras/${cam.camera_id}/live`}
-                  alt={cam.name}
-                  className="cctv-live-feed-img"
-                  loading="lazy"
-                />
-                <div className="live-overlay">
-                  <span className={`live-dot ${isPhysicalWebcam ? 'dot-red' : ''}`}></span>
-                  {isPhysicalWebcam ? 'LIVE • PHYSICAL WEBCAM' : 'LIVE • REAL CCTV FEED'}
+              {/* Real Video Viewport: Only stream live video if camera is opened */}
+              {isStreaming ? (
+                <div className="video-viewport viewport-active">
+                  <img
+                    src={`/api/cameras/${cam.camera_id}/live`}
+                    alt={cam.name}
+                    className="cctv-live-feed-img"
+                  />
+                  <div className="live-overlay">
+                    <span className={`live-dot ${isPhysicalWebcam ? 'dot-red' : ''}`}></span>
+                    {isPhysicalWebcam ? 'LIVE • PHYSICAL WEBCAM' : 'LIVE • REAL CCTV FEED'}
+                  </div>
+                  <div className="hud-corner top-right">
+                    <span>YOLOv8 • EasyOCR</span>
+                  </div>
+                  <button
+                    className="btn-feed-ctrl btn-feed-stop"
+                    onClick={(e) => toggleStream(cam.camera_id, e)}
+                    title="Stop streaming this camera"
+                  >
+                    <Square size={11} fill="currentColor" /> Stop Feed
+                  </button>
                 </div>
-                <div className="hud-corner top-right">
-                  <span>YOLOv8 • EasyOCR</span>
+              ) : (
+                <div
+                  className="video-viewport viewport-standby"
+                  onClick={(e) => toggleStream(cam.camera_id, e)}
+                  title={`Click to open live feed for ${cam.name}`}
+                >
+                  <div className="standby-overlay-grid"></div>
+                  <div className="standby-content">
+                    <div className="standby-icon-wrap">
+                      <Camera size={26} className="standby-cam-icon" />
+                    </div>
+                    <span className="standby-label">STANDBY // READY</span>
+                    <button
+                      className="btn-feed-ctrl btn-feed-start"
+                      onClick={(e) => toggleStream(cam.camera_id, e)}
+                    >
+                      <Play size={12} fill="currentColor" /> Open Live Feed
+                    </button>
+                    <span className="standby-meta">Click to stream live</span>
+                  </div>
+                  <div className="hud-corner top-left">
+                    <span>STANDBY</span>
+                  </div>
+                  <div className="hud-corner top-right">
+                    <span>YOLOv8 Ready</span>
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* Recently Passed License Plates Live Bar */}
               <div className="camera-live-plates-strip">
