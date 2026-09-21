@@ -57,6 +57,8 @@ elasticsearch_data/
 *.db
 *.sqlite
 *.sqlite3
+*.log
+backend.log
 backend/assets/intersection.mp4
 
 # OS generated

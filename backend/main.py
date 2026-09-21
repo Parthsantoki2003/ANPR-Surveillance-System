@@ -31,9 +31,14 @@ from utils.video_streamer import generate_camera_mjpeg, get_live_camera_sighting
 from db.migrations import run_migrations
 
 # Logging configuration
+LOG_FILE = "backend.log"
 logging.basicConfig(
     level=getattr(logging, os.getenv("LOG_LEVEL", "INFO")),
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler(LOG_FILE, mode="a", encoding="utf-8"),
+    ]
 )
 logger = logging.getLogger("sentinel.api")
 
@@ -462,6 +467,23 @@ async def health_check():
             "kafka": kafka_healthy,
         }
     )
+
+@app.get("/api/logs", tags=["System"])
+async def get_backend_logs(lines: int = 100):
+    """Retrieve recent backend server logs."""
+    log_path = os.path.abspath("backend.log")
+    if not os.path.exists(log_path):
+        return {"logs": ["No log file created yet."], "total_lines": 0}
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+            all_lines = f.readlines()
+            return {
+                "logs": [l.rstrip("\r\n") for l in all_lines[-lines:]],
+                "total_lines": len(all_lines),
+                "log_file": log_path,
+            }
+    except Exception as e:
+        return {"error": str(e)}
 
 if __name__ == "__main__":
     import uvicorn
