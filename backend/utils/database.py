@@ -91,6 +91,25 @@ class Database:
             await session.refresh(db_event)
             return db_event
 
+    async def get_camera_events(self, camera_id: str, limit: int = 50) -> List[ANPREvent]:
+        """Retrieve all vehicle license plates detected by a specific camera"""
+        async with self.session_maker() as session:
+            stmt = (
+                select(ANPREvent)
+                .where(ANPREvent.camera_id == camera_id)
+                .order_by(desc(ANPREvent.detected_at))
+                .limit(limit)
+            )
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+    async def get_recent_events(self, limit: int = 100) -> List[ANPREvent]:
+        """Retrieve latest vehicle detections across the entire grid"""
+        async with self.session_maker() as session:
+            stmt = select(ANPREvent).order_by(desc(ANPREvent.detected_at)).limit(limit)
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
     async def add_watchlist_entry(self, entry: WatchlistEntry) -> WatchlistResponse:
         """Add or update plate in watchlist"""
         async with self.session_maker() as session:

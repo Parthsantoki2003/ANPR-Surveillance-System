@@ -948,3 +948,283 @@ body {
 .animate-pulse {
   animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
+
+/* ==============================================================================
+   LIVE CCTV FEED & VEHICLE INSPECTOR ENHANCEMENTS
+   ============================================================================== */
+
+.cctv-live-feed-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.btn-cam-events {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  background: #0284c7;
+  color: #ffffff;
+  border: none;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.btn-cam-events.active {
+  background: #0369a1;
+}
+
+.cam-events-drawer {
+  background: #0c1220;
+  border-top: 1px solid var(--border-color);
+  padding: 10px 14px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.drawer-header {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--color-blue);
+  margin-bottom: 8px;
+}
+
+.drawer-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 10px 0;
+  text-align: center;
+}
+
+.drawer-empty small {
+  display: block;
+  font-size: 10px;
+  margin-top: 4px;
+}
+
+.drawer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.drawer-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #162032;
+  border: 1px solid var(--border-color);
+  padding: 6px 10px;
+  border-radius: 4px;
+}
+
+.drawer-item-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.drawer-item-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.type-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  background: #1e293b;
+  color: var(--text-secondary);
+  border-radius: 3px;
+  text-transform: capitalize;
+}
+
+.conf-badge {
+  font-size: 10px;
+  color: var(--color-green);
+  font-weight: 600;
+}
+
+.time-text {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.btn-mini-track {
+  padding: 3px 6px;
+  background: #0284c7;
+  color: #ffffff;
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+}
+
+/* Map Popup Enhancements */
+.popup-enhanced {
+  min-width: 250px;
+  max-width: 290px;
+}
+
+.popup-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.popup-cctv-box {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16/9;
+  background: #000;
+  border-radius: 4px;
+  overflow: hidden;
+  margin-bottom: 8px;
+  border: 1px solid var(--border-color);
+}
+
+.popup-cctv-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.popup-cctv-live {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  background: rgba(239, 68, 68, 0.85);
+  color: #fff;
+  font-size: 8px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 2px;
+}
+
+.popup-meta p {
+  font-size: 11px;
+  margin: 2px 0;
+  color: var(--text-secondary);
+}
+
+.popup-actions {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-color);
+}
+
+.btn-popup-vehicles {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px;
+  background: #0284c7;
+  color: #ffffff;
+  border: none;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.popup-vehicles-list {
+  margin-top: 8px;
+  background: #0b1120;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 6px;
+}
+
+.list-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--color-blue);
+  margin-bottom: 6px;
+  text-transform: uppercase;
+}
+
+.btn-icon {
+  background: transparent;
+  color: var(--text-secondary);
+  border: none;
+  cursor: pointer;
+}
+
+.vehicles-scroll {
+  max-height: 140px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vehicle-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #162032;
+  padding: 4px 6px;
+  border-radius: 3px;
+}
+
+.row-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.plate-pill-mini {
+  background: #0d1527;
+  border: 1px solid var(--color-blue);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  margin-right: 4px;
+}
+
+.vehicle-type-mini {
+  font-size: 9px;
+  color: var(--text-muted);
+  text-transform: capitalize;
+}
+
+.time-mini {
+  font-size: 9px;
+  color: var(--text-muted);
+}
+
+.btn-track-mini {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 9px;
+  font-weight: 700;
+  background: #0284c7;
+  color: #fff;
+  border: none;
+  padding: 2px 5px;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.no-vehicles-note {
+  font-size: 10px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 6px 0;
+}

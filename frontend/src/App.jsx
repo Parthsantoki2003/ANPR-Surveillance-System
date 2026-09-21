@@ -260,12 +260,16 @@ function App() {
           <GISMap
             cameras={cameras}
             selectedVehicle={selectedVehicle}
+            onSelectVehicle={handleSelectVehicle}
             onClearVehicle={() => setSelectedVehicle(null)}
           />
         )}
 
         {activeTab === 'video' && (
-          <VideoWall cameras={cameras} />
+          <VideoWall
+            cameras={cameras}
+            onSelectVehicle={handleSelectVehicle}
+          />
         )}
 
         {activeTab === 'alerts' && (

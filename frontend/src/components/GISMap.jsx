@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { MapContainer, TileLayer, Marker, Popup, Polyline, CircleMarker } from 'react-leaflet'
 import L from 'leaflet'
-import { Navigation, Camera, AlertTriangle, X } from 'lucide-react'
+import { Navigation, Camera, AlertTriangle, X, Car, RefreshCw } from 'lucide-react'
 
 // Fix default Leaflet icon paths in bundler environments
 delete L.Icon.Default.prototype._getIconUrl
@@ -14,15 +14,113 @@ L.Icon.Default.mergeOptions({
 // Custom camera marker icon (tactical dark theme)
 const cameraIcon = new L.DivIcon({
   className: 'custom-cam-marker',
-  html: `<div style="background-color: #0284c7; border: 2px solid #ffffff; width: 26px; height: 26px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 10px rgba(2, 132, 199, 0.8);">
-          <span style="font-size: 13px;">📹</span>
+  html: `<div style="background-color: #0284c7; border: 2px solid #ffffff; width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 12px rgba(2, 132, 199, 0.9); cursor: pointer;">
+          <span style="font-size: 14px;">📹</span>
          </div>`,
-  iconSize: [26, 26],
-  iconAnchor: [13, 13],
-  popupAnchor: [0, -13],
+  iconSize: [28, 28],
+  iconAnchor: [14, 14],
+  popupAnchor: [0, -14],
 })
 
-function GISMap({ cameras = [], selectedVehicle, onClearVehicle }) {
+function CameraMarkerItem({ cam, onSelectVehicle }) {
+  const [vehicles, setVehicles] = useState([])
+  const [loading, setLoading] = useState(false)
+  const [showVehicles, setShowVehicles] = useState(false)
+
+  const loadVehicles = async () => {
+    setLoading(true)
+    setShowVehicles(true)
+    try {
+      const res = await fetch(`/api/cameras/${cam.camera_id}/events?limit=20`)
+      if (res.ok) {
+        const data = await res.json()
+        setVehicles(data)
+      }
+    } catch (e) {
+      console.error(e)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <Marker position={[cam.latitude, cam.longitude]} icon={cameraIcon}>
+      <Popup className="tactical-popup">
+        <div className="popup-content popup-enhanced">
+          <div className="popup-header">
+            <h4>📹 {cam.name}</h4>
+            <span className="badge-zone">{cam.zone_id}</span>
+          </div>
+
+          {/* Live CCTV Video Preview Thumbnail */}
+          <div className="popup-cctv-box">
+            <img
+              src={`/api/cameras/${cam.camera_id}/live`}
+              alt={cam.name}
+              className="popup-cctv-img"
+              loading="lazy"
+            />
+            <div className="popup-cctv-live">LIVE FEED</div>
+          </div>
+
+          <div className="popup-meta">
+            <p><strong>Camera ID:</strong> <code>{cam.camera_id}</code></p>
+            <p><strong>Status:</strong> <span className={cam.status === 'active' ? 'text-green' : 'text-red'}>● {cam.status.toUpperCase()}</span></p>
+            <p><strong>GPS:</strong> {cam.latitude.toFixed(4)}, {cam.longitude.toFixed(4)}</p>
+          </div>
+
+          {/* Vehicle Check Button */}
+          <div className="popup-actions">
+            <button
+              className="btn-popup-vehicles"
+              onClick={loadVehicles}
+              disabled={loading}
+            >
+              <Car size={13} /> {loading ? 'Loading...' : `Check Vehicles Passed`}
+            </button>
+          </div>
+
+          {/* Vehicles Passed List */}
+          {showVehicles && (
+            <div className="popup-vehicles-list">
+              <div className="list-title">
+                <span>Recent Detections ({vehicles.length})</span>
+                <button className="btn-icon" onClick={loadVehicles} title="Refresh"><RefreshCw size={11} /></button>
+              </div>
+
+              {vehicles.length === 0 ? (
+                <p className="no-vehicles-note">No vehicles recorded yet at this camera.</p>
+              ) : (
+                <div className="vehicles-scroll">
+                  {vehicles.map((v, i) => (
+                    <div key={i} className="vehicle-row">
+                      <div>
+                        <span className="plate-pill-mini">{v.plate_number}</span>
+                        <span className="vehicle-type-mini">{v.vehicle_type || 'car'}</span>
+                      </div>
+                      <div className="row-right">
+                        <span className="time-mini">{v.detected_at ? new Date(v.detected_at).toLocaleTimeString() : 'N/A'}</span>
+                        <button
+                          className="btn-track-mini"
+                          onClick={() => onSelectVehicle && onSelectVehicle({ plate: v.plate_number })}
+                          title="Plot this vehicle's route"
+                        >
+                          <Navigation size={11} /> Track
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </Popup>
+    </Marker>
+  )
+}
+
+function GISMap({ cameras = [], selectedVehicle, onSelectVehicle, onClearVehicle }) {
   const [route, setRoute] = useState(null)
   const [loading, setLoading] = useState(false)
 
@@ -67,7 +165,7 @@ function GISMap({ cameras = [], selectedVehicle, onClearVehicle }) {
             <Navigation className="icon-pulse" size={18} />
             <span>
               Tracking Route: <strong>{selectedVehicle.plate}</strong>
-              {route && ` • ${route.sighting_count} Sighting Hops`}
+              {route && ` • ${route.sighting_count} Sighting Hops Across Grid`}
             </span>
           </div>
           <button className="btn-close-route" onClick={onClearVehicle}>
@@ -87,23 +185,13 @@ function GISMap({ cameras = [], selectedVehicle, onClearVehicle }) {
           url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
 
-        {/* Camera Markers */}
+        {/* Interactive Camera Markers with Sightings Inspector */}
         {cameras.map((cam) => (
-          <Marker
+          <CameraMarkerItem
             key={cam.id || cam.camera_id}
-            position={[cam.latitude, cam.longitude]}
-            icon={cameraIcon}
-          >
-            <Popup className="tactical-popup">
-              <div className="popup-content">
-                <h4>📹 {cam.name}</h4>
-                <p><strong>ID:</strong> {cam.camera_id}</p>
-                <p><strong>Zone:</strong> <span className="badge-zone">{cam.zone_id}</span></p>
-                <p><strong>Status:</strong> <span className={cam.status === 'active' ? 'text-green' : 'text-red'}>{cam.status.toUpperCase()}</span></p>
-                <p><strong>Coordinates:</strong> {cam.latitude.toFixed(4)}, {cam.longitude.toFixed(4)}</p>
-              </div>
-            </Popup>
-          </Marker>
+            cam={cam}
+            onSelectVehicle={onSelectVehicle}
+          />
         ))}
 
         {/* Vehicle Trajectory Polyline */}
@@ -114,7 +202,7 @@ function GISMap({ cameras = [], selectedVehicle, onClearVehicle }) {
               pathOptions={{
                 color: '#38bdf8',
                 weight: 5,
-                opacity: 0.85,
+                opacity: 0.9,
                 dashArray: '10, 8',
               }}
             />
@@ -130,7 +218,7 @@ function GISMap({ cameras = [], selectedVehicle, onClearVehicle }) {
                 <CircleMarker
                   key={`hop-${idx}`}
                   center={coord}
-                  radius={isFirst || isLast ? 10 : 6}
+                  radius={isFirst || isLast ? 11 : 7}
                   pathOptions={{
                     color: '#ffffff',
                     fillColor: pinColor,
@@ -145,7 +233,7 @@ function GISMap({ cameras = [], selectedVehicle, onClearVehicle }) {
                       </h4>
                       <p><strong>Camera:</strong> {hopSeq?.name || hopSeq?.camera_id || 'Unknown'}</p>
                       <p><strong>Timestamp:</strong> {hopSeq?.detected_at ? new Date(hopSeq.detected_at).toLocaleTimeString() : 'N/A'}</p>
-                      <p><strong>PTS:</strong> {hopSeq?.pts_ms || 0} ms</p>
+                      <p><strong>PTS Offset:</strong> {hopSeq?.pts_ms || 0} ms</p>
                     </div>
                   </Popup>
                 </CircleMarker>

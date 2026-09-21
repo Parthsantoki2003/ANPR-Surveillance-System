@@ -27,6 +27,7 @@ from utils.database import Database
 from utils.kafka_producer import KafkaProducer
 from utils.redis_cache import RedisCache
 from utils.agents import agent_supervisor
+from utils.video_streamer import generate_camera_mjpeg
 from db.migrations import run_migrations
 
 # Logging configuration
@@ -54,24 +55,32 @@ async def lifespan(app: FastAPI):
     global db, kafka_producer, redis_cache
     logger.info("🛰️ Initializing Sentinel ANPR Backend...")
 
-    # Database setup
-    is_sqlite = DATABASE_URL.startswith("sqlite")
+    # Database setup with local fallback if PostgreSQL container is offline
+    target_url = DATABASE_URL
+    is_sqlite = target_url.startswith("sqlite")
     engine_kwargs = {"echo": False}
     if not is_sqlite:
         engine_kwargs.update({"pool_size": 10, "max_overflow": 5})
 
-    engine = create_async_engine(DATABASE_URL, **engine_kwargs)
+    try:
+        engine = create_async_engine(target_url, **engine_kwargs)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    except Exception as e:
+        logger.warning(f"⚠️ Primary database ({target_url}) unreachable ({e}). Falling back to local SQLite.")
+        target_url = "sqlite+aiosqlite:///./sentinel.db"
+        engine = create_async_engine(target_url, echo=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
     SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     db = Database(SessionLocal)
 
-    # Run table creation & migrations
     try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
         async with SessionLocal() as session:
             await run_migrations(session)
     except Exception as e:
-        logger.warning(f"Database bootstrap notice: {e}")
+        logger.debug(f"Migration notice: {e}")
 
     # Initialize Redis
     redis_cache = RedisCache(REDIS_URL)
@@ -132,6 +141,59 @@ async def register_camera(camera: CameraCreate):
 async def list_cameras():
     """List all registered cameras in the grid."""
     return await db.get_all_cameras()
+
+@app.get("/api/cameras/{camera_id}/live", tags=["Cameras"])
+async def stream_camera_live(camera_id: str):
+    """
+    Live tactical CCTV MJPEG video stream for camera.
+    Streams real RTSP/HLS feed via OpenCV or live animated surveillance canvas.
+    Works natively in standard HTML <img> tags in any browser!
+    """
+    camera = await db.get_camera_by_id(camera_id)
+    stream_url = camera.rtsp_url if camera else None
+    camera_name = camera.name if camera else camera_id
+    return StreamingResponse(
+        generate_camera_mjpeg(camera_id, camera_name=camera_name, stream_url=stream_url),
+        media_type="multipart/x-mixed-replace; boundary=frame"
+    )
+
+@app.get("/api/cameras/{camera_id}/events", tags=["Cameras"])
+async def get_camera_sightings(camera_id: str, limit: int = 50):
+    """
+    Retrieve all vehicle license plates and sightings detected by this specific camera.
+    Allows checking vehicle numbers passing through any camera in the grid.
+    """
+    events = await db.get_camera_events(camera_id, limit=limit)
+    return [
+        {
+            "event_id": str(e.id),
+            "camera_id": e.camera_id,
+            "plate_number": e.plate_number,
+            "confidence": e.confidence,
+            "vehicle_type": e.vehicle_type,
+            "pts_ms": e.pts_ms,
+            "detected_at": e.detected_at.isoformat() if e.detected_at else None,
+            "bbox": e.bbox,
+        }
+        for e in events
+    ]
+
+@app.get("/api/events", tags=["Ingest"])
+async def get_recent_sightings(limit: int = 50):
+    """Retrieve the latest vehicle detections across all cameras in the grid."""
+    events = await db.get_recent_events(limit=limit)
+    return [
+        {
+            "event_id": str(e.id),
+            "camera_id": e.camera_id,
+            "plate_number": e.plate_number,
+            "confidence": e.confidence,
+            "vehicle_type": e.vehicle_type,
+            "pts_ms": e.pts_ms,
+            "detected_at": e.detected_at.isoformat() if e.detected_at else None,
+        }
+        for e in events
+    ]
 
 # ==============================================================================
 # INGESTION & ANPR EVENT PIPELINE
