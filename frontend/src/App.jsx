@@ -292,6 +292,7 @@ function App() {
         {activeTab === 'map' && (
           <GISMap
             cameras={cameras}
+            events={events}
             selectedVehicle={selectedVehicle}
             onSelectVehicle={handleSelectVehicle}
             onClearVehicle={() => setSelectedVehicle(null)}
