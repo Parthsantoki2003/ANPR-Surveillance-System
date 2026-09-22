@@ -99,7 +99,7 @@ function WatchlistManager() {
               <input
                 type="text"
                 className="input-field"
-                placeholder="e.g. GJ05ST9999"
+                placeholder="e.g. GJ01BB2735"
                 value={plate}
                 onChange={(e) => setPlate(e.target.value.toUpperCase())}
                 required

@@ -101,19 +101,27 @@ class SentinelCameraGridClient:
 
     async def fetch_camera_catalog(self) -> List[Dict[str, Any]]:
         """
-        Fetch dynamic camera catalog from https://cctv.corp8.cloud/cameras.json.
-        Gracefully falls back to the Surat camera grid catalog if offline.
+        Fetch dynamic camera catalog from https://cctv.corp8.cloud/cameras.json or /api/ingest.
+        Per guide: Always start from the catalogue rather than hard-coding — the camera set can change.
         """
-        try:
-            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
-                resp = await client.get(self.catalog_url)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if isinstance(data, list) and len(data) > 0:
-                        logger.info(f"✅ Loaded {len(data)} cameras from Sentinel catalog API.")
-                        return data
-        except Exception as e:
-            logger.info(f"Sentinel live catalog probe: {e}. Utilizing Surat Grid default registry.")
+        urls = [
+            self.catalog_url,
+            "https://cctv.corp8.cloud/cameras.json",
+            f"{self.hls_host}/api/ingest",
+        ]
+        for url in urls:
+            try:
+                async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+                    resp = await client.get(url)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, list) and len(data) > 0:
+                            logger.info(f"✅ Loaded {len(data)} cameras from Sentinel catalog API ({url}).")
+                            return data
+            except Exception as e:
+                logger.debug(f"Sentinel live catalog probe ({url}): {e}")
+
+        logger.info("Sentinel catalog API offline/unreachable. Utilizing Surat Grid default registry.")
 
         # Return standardized catalog list
         return [

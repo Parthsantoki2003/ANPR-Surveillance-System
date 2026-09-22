@@ -28,7 +28,17 @@ from utils.database import Database
 from utils.kafka_producer import KafkaProducer
 from utils.redis_cache import RedisCache
 from utils.agents import agent_supervisor
-from utils.video_streamer import generate_camera_mjpeg, get_live_camera_sightings, CAMERA_SIGHTINGS, STREAM_CONFIG
+from utils.video_streamer import (
+    generate_camera_mjpeg,
+    get_live_camera_sightings,
+    CAMERA_SIGHTINGS,
+    STREAM_CONFIG,
+    set_streamer_dependencies,
+    update_streamer_watchlist,
+    get_vehicle_model,
+    get_plate_model,
+    get_ocr_reader,
+)
 from db.migrations import run_migrations
 
 # Logging configuration
@@ -97,13 +107,22 @@ async def lifespan(app: FastAPI):
         existing_watchlist = await db.get_watchlist()
         for item in existing_watchlist:
             await redis_cache.add_to_set("watchlist", item.plate_number)
-        logger.info(f"Loaded {len(existing_watchlist)} plates into hot Redis watchlist cache.")
+            update_streamer_watchlist(item.plate_number, True)
+        logger.info(f"Loaded {len(existing_watchlist)} plates into hot Redis and streamer watchlist cache.")
     except Exception as e:
         logger.warning(f"Notice loading initial watchlist to Redis: {e}")
 
     # Initialize Kafka
     kafka_producer = KafkaProducer(KAFKA_BOOTSTRAP)
     await kafka_producer.start()
+
+    # Preload Deep Learning AI models on startup
+    try:
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: (get_vehicle_model(), get_plate_model(), get_ocr_reader()))
+        logger.info("🧠 Preloaded YOLOv8 + License Plate Detector + EasyOCR models into hot RAM.")
+    except Exception as e:
+        logger.warning(f"AI model preload notice: {e}")
 
     # Seed official Sentinel Camera Grid into database
     try:
@@ -128,6 +147,9 @@ async def lifespan(app: FastAPI):
         logger.info(f"✅ Verified {len(OFFICIAL_SENTINEL_CATALOG)} official Sentinel cameras in registry.")
     except Exception as e:
         logger.warning(f"Notice initializing camera catalog: {e}")
+
+    # Wire video streamer with persistent database and live alert queue
+    set_streamer_dependencies(db, alert_queue)
 
     logger.info("✅ Sentinel ANPR Backend started successfully.")
     yield
@@ -187,6 +209,32 @@ async def list_cameras():
         except Exception:
             pass
     return cams
+
+@app.patch("/api/cameras/{camera_id}/location", tags=["Cameras"])
+async def update_camera_location(camera_id: str, payload: dict):
+    """Update camera GPS coordinates (e.g. from browser geolocation for physical webcam)."""
+    lat = payload.get("latitude")
+    lng = payload.get("longitude")
+    if lat is None or lng is None:
+        raise HTTPException(status_code=400, detail="Latitude and longitude required")
+
+    cam = await db.get_camera_by_id(camera_id)
+    if not cam:
+        raise HTTPException(status_code=404, detail=f"Camera '{camera_id}' not found")
+
+    updated = await db.create_camera(CameraCreate(
+        camera_id=cam.camera_id,
+        name=cam.name,
+        latitude=float(lat),
+        longitude=float(lng),
+        rtsp_url=cam.rtsp_url,
+        hls_url=cam.hls_url,
+        whep_url=cam.whep_url,
+        zone_id=cam.zone_id,
+        status=cam.status,
+    ))
+    logger.info(f"📍 Updated GPS location for [{camera_id}]: lat={lat}, lng={lng}")
+    return updated
 
 @app.get("/api/settings/live-source", tags=["Settings"])
 async def get_live_source_settings():
@@ -426,10 +474,66 @@ async def get_alert_history(limit: int = 50):
 @app.get("/api/vehicle/{plate}", response_model=VehicleRouteResponse, tags=["Tracking"])
 async def get_vehicle_route(plate: str):
     """Retrieve full geospatial sighting history and coordinates for a license plate."""
-    route = await db.get_vehicle_route(plate)
-    if not route:
-        raise HTTPException(status_code=404, detail=f"Vehicle '{plate}' not found in sighting registry")
-    return route
+    clean_plate = plate.strip().upper()
+    route = await db.get_vehicle_route(clean_plate)
+    if route and route.coordinates and len(route.coordinates) > 0:
+        return route
+
+    # Dynamic fallback: query live camera sightings across the grid
+    matched_sightings = []
+    for cam_id, dq in CAMERA_SIGHTINGS.items():
+        for s in dq:
+            if s.get("plate_number") == clean_plate:
+                matched_sightings.append(s)
+
+    if matched_sightings:
+        # Sort chronologically
+        matched_sightings.sort(key=lambda x: x.get("detected_at", ""))
+        all_cams = {c.camera_id: c for c in await db.get_all_cameras()}
+        seq = []
+        coords = []
+        for s in matched_sightings:
+            cam_id = s.get("camera_id")
+            cam = all_cams.get(cam_id)
+            lat = cam.latitude if cam else 21.1702
+            lng = cam.longitude if cam else 72.8311
+            name = cam.name if cam else cam_id
+            det_time = s.get("detected_at")
+            seq.append({
+                "camera_id": cam_id,
+                "name": name,
+                "latitude": lat,
+                "longitude": lng,
+                "detected_at": det_time,
+                "pts_ms": s.get("pts_ms", 0),
+            })
+            coords.append([lat, lng])
+
+        # Also persist to DB so subsequent lookups are fast
+        try:
+            for s in matched_sightings:
+                await db.record_vehicle_sighting(
+                    plate_number=clean_plate,
+                    camera_id=s.get("camera_id"),
+                    pts_ms=s.get("pts_ms", 0),
+                    detected_at=datetime.fromisoformat(s["detected_at"]) if s.get("detected_at") else datetime.now(timezone.utc)
+                )
+        except Exception:
+            pass
+
+        first_ts = datetime.fromisoformat(matched_sightings[0]["detected_at"]) if matched_sightings[0].get("detected_at") else datetime.now(timezone.utc)
+        last_ts = datetime.fromisoformat(matched_sightings[-1]["detected_at"]) if matched_sightings[-1].get("detected_at") else datetime.now(timezone.utc)
+
+        return VehicleRouteResponse(
+            plate_number=clean_plate,
+            sighting_count=len(seq),
+            first_sighting=first_ts,
+            last_sighting=last_ts,
+            coordinates=coords,
+            camera_sequence=seq,
+        )
+
+    raise HTTPException(status_code=404, detail=f"Vehicle '{plate}' not found in sighting registry")
 
 # ==============================================================================
 # WATCHLIST MANAGEMENT
@@ -445,6 +549,7 @@ async def add_to_watchlist(entry: WatchlistEntry):
     """Add a license plate to the watchlist and synchronize with Redis hot cache."""
     saved = await db.add_watchlist_entry(entry)
     await redis_cache.add_to_set("watchlist", entry.plate_number)
+    update_streamer_watchlist(entry.plate_number, True)
     logger.info(f"Target plate [{entry.plate_number}] added to watchlist with severity {entry.severity}")
     return saved
 
@@ -453,6 +558,7 @@ async def remove_from_watchlist(plate: str):
     """Remove a license plate from the watchlist and clear from Redis hot cache."""
     removed = await db.remove_watchlist_entry(plate)
     await redis_cache.remove_from_set("watchlist", plate)
+    update_streamer_watchlist(plate, False)
     if not removed:
         raise HTTPException(status_code=404, detail=f"Plate '{plate}' not found in watchlist")
     return {"status": "removed", "plate": plate}

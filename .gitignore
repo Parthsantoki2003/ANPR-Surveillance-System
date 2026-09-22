@@ -64,3 +64,15 @@ backend/assets/intersection.mp4
 # OS generated
 .DS_Store
 Thumbs.db
+
+# Backups & Temporary Scratch / Test Artifacts
+scratch/
+*.bak
+*.bin
+tempCodeRunnerFile.*
+mjpeg_*.jpg
+real_gov_*.jpg
+scratch_plate.jpg
+test_stream_frame.jpg
+App_utf8.css
+

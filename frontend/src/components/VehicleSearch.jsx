@@ -1,11 +1,36 @@
-import React, { useState } from 'react'
-import { Search, MapPin, Calendar, Activity, Navigation, AlertCircle } from 'lucide-react'
+import React, { useState, useEffect } from 'react'
+import { Search, MapPin, Calendar, Activity, Navigation, AlertCircle, Radio, Car } from 'lucide-react'
 
 function VehicleSearch({ onSearch }) {
   const [queryPlate, setQueryPlate] = useState('')
   const [vehicleData, setVehicleData] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  const [realPlates, setRealPlates] = useState([])
+
+  // Dynamically query real plates detected across the grid
+  const fetchRecentDetections = async () => {
+    try {
+      const res = await fetch('/api/events?limit=30')
+      if (res.ok) {
+        const data = await res.json()
+        if (Array.isArray(data)) {
+          const unique = Array.from(
+            new Set(data.map(d => d.plate_number).filter(Boolean))
+          ).slice(0, 8)
+          setRealPlates(unique)
+        }
+      }
+    } catch (e) {
+      // ignore
+    }
+  }
+
+  useEffect(() => {
+    fetchRecentDetections()
+    const interval = setInterval(fetchRecentDetections, 5000)
+    return () => clearInterval(interval)
+  }, [])
 
   const handleSearch = async (e) => {
     if (e) e.preventDefault()
@@ -48,13 +73,13 @@ function VehicleSearch({ onSearch }) {
     <div className="search-container">
       <div className="search-box-card">
         <h2><Search size={22} className="text-blue" /> Search Vehicle by Plate</h2>
-        <p className="subtitle">Search license plates across Surat Grid cameras to reconstruct routes and transit history.</p>
+        <p className="subtitle">Search verified license plates across Gujarat CCTV Surveillance Grid to reconstruct routes and transit history.</p>
 
         <form onSubmit={handleSearch} className="search-form">
           <input
             type="text"
             className="search-input"
-            placeholder="Enter license plate (e.g. GJ05ST9999, MH12AB9999)"
+            placeholder="Enter license plate (e.g. GJ10OI2375, GJ11CH3274)"
             value={queryPlate}
             onChange={(e) => setQueryPlate(e.target.value.toUpperCase())}
           />
@@ -64,12 +89,19 @@ function VehicleSearch({ onSearch }) {
         </form>
 
         <div className="quick-tags">
-          <span>Quick Demo Targets:</span>
-          {['GJ05ST9999', 'GJ05CD1234', 'MH12AB9999', 'DL01EF3003'].map(p => (
-            <button key={p} className="btn-quick-tag" onClick={() => quickSearch(p)}>
-              {p}
-            </button>
-          ))}
+          <span style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+            <Radio size={12} className="text-green animate-pulse" />
+            Live Grid Detections:
+          </span>
+          {realPlates.length === 0 ? (
+            <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>Scanning live CCTV streams for vehicles...</span>
+          ) : (
+            realPlates.map(p => (
+              <button key={p} className="btn-quick-tag" onClick={() => quickSearch(p)}>
+                <Car size={11} /> {p}
+              </button>
+            ))
+          )}
         </div>
       </div>
 

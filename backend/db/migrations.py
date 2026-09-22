@@ -9,8 +9,13 @@ logger = logging.getLogger(__name__)
 async def run_migrations(session: AsyncSession):
     """
     Executes database schema migrations from schema.sql.
-    Handles individual statements and skips non-critical extension errors.
+    Only runs PostgreSQL DDL statements when connected to PostgreSQL.
     """
+    dialect = session.bind.dialect.name if session.bind else ""
+    if dialect == "sqlite":
+        logger.info("ℹ️ Using local SQLite database (PostgreSQL schema.sql skipped).")
+        return
+
     schema_path = Path(__file__).parent / "schema.sql"
     if not schema_path.exists():
         logger.warning(f"Schema file not found at {schema_path}")
@@ -26,7 +31,7 @@ async def run_migrations(session: AsyncSession):
         try:
             await session.execute(text(statement))
         except Exception as e:
-            # If PostGIS or extension creation fails (e.g. unprivileged user or SQLite), log and continue
+            # If PostGIS or extension creation fails, log and continue
             logger.warning(f"Migration statement notice: {e}")
             await session.rollback()
             continue

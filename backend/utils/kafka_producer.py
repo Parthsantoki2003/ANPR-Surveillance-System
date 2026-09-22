@@ -18,16 +18,17 @@ class KafkaProducer:
             from kafka import KafkaProducer as _KafkaProducer
             # Running in executor to prevent event loop blocking on initial handshake
             loop = asyncio.get_event_loop()
-            self.producer = await loop.run_in_executor(
-                None,
-                lambda: _KafkaProducer(
+            def _connect():
+                return _KafkaProducer(
                     bootstrap_servers=self.bootstrap_servers,
                     value_serializer=lambda v: json.dumps(v).encode("utf-8"),
                     acks="all",
-                    retries=3,
-                    request_timeout_ms=3000,
+                    retries=1,
+                    request_timeout_ms=1500,
+                    api_version_auto_timeout_ms=1500,
+                    max_block_ms=1500,
                 )
-            )
+            self.producer = await asyncio.wait_for(loop.run_in_executor(None, _connect), timeout=2.0)
             self.is_connected = True
             logger.info(f"✅ Kafka producer connected to {self.bootstrap_servers}")
         except Exception as e:
