@@ -69,7 +69,7 @@ const classifyBoxStyle = (w, h, canvasW, canvasH, seed) => {
   return { style: 'HATCHBACK', type: 'hatchback', color: '#2dd4bf' }
 }
 
-function RealTimeAICanvasPlayer({ cameraId, cameraName, showAI, events = [], className }) {
+export function RealTimeAICanvasPlayer({ cameraId, cameraName, showAI, events = [], className }) {
   const videoRef = useRef(null)
   const canvasRef = useRef(null)
   const offscreenRef = useRef(null)

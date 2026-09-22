@@ -690,6 +690,7 @@ class CameraCaptureWorker:
             email = STREAM_CONFIG.get("sentinel_email", "")
             password = STREAM_CONFIG.get("sentinel_password", "")
             if email and password and password != "secret":
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay"
                 rtsp_url = _build_sentinel_rtsp_url(self.camera_id)
                 try:
                     cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
@@ -697,9 +698,20 @@ class CameraCaptureWorker:
                         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                         ret, f = cap.read()
                         if ret and f is not None:
-                            return cap, f"⚡ RTSP | {self.camera_id.upper()}", True
+                            return cap, f"⚡ LIVE RTSP | {self.camera_id.upper()}", True
                 except Exception as ex:
                     logger.debug(f"RTSP connect error: {ex}")
+
+                hls_url = _build_sentinel_hls_url(self.camera_id)
+                try:
+                    cap_hls = cv2.VideoCapture(hls_url, cv2.CAP_FFMPEG)
+                    if cap_hls and cap_hls.isOpened():
+                        cap_hls.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                        ret, f = cap_hls.read()
+                        if ret and f is not None:
+                            return cap_hls, f"⚡ LIVE HLS | {self.camera_id.upper()}", True
+                except Exception as ex:
+                    logger.debug(f"HLS connect error: {ex}")
 
         # High-speed 30 FPS CCTV surveillance feed
         video_rel = CAMERA_VIDEO_MAP.get(self.camera_id, "backend/assets/cars.mp4")
@@ -774,54 +786,9 @@ class CameraCaptureWorker:
 
                 pts = int(cap.get(cv2.CAP_PROP_POS_MSEC) or time.time() * 1000)
 
-                # Check if Central Batch YOLO has recent tracks (< 0.35s old); otherwise use instant C++ MOG2 contour tracker
+                # Use strictly real YOLOv8 tracks (zero synthetic/MOG2 contour boxes)
                 with self.lock:
-                    yolo_tracks = list(self.yolo_tracks)
-
-                if yolo_tracks:
-                    current_tracks = yolo_tracks
-                else:
-                    # Instant C++ 0.8ms moving vehicle detector (runs in C++ releasing GIL)
-                    if frame_idx % 2 == 0 or not fast_tracks:
-                        fg_mask = bg_sub.apply(frame)
-                        fg_mask = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
-                        contours, _ = cv2.findContours(fg_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                        detected = []
-                        for cnt in contours:
-                            area = cv2.contourArea(cnt)
-                            if 450 <= area <= 45000:
-                                x, y, w, h = cv2.boundingRect(cnt)
-                                # Ignore top sky banner area
-                                if y < 35 or w < 24 or h < 20:
-                                    continue
-                                aspect = w / float(max(1, h))
-                                if 0.55 <= aspect <= 3.8:
-                                    # Classify vehicle style from geometry
-                                    cls_guess = 5 if (area > 9500 and aspect > 1.6) else (7 if area > 7500 else (3 if aspect < 0.85 else 2))
-                                    style_key, display_style, style_color = classify_vehicle_style(
-                                        cls_guess, int(w * 1.33), int(h * 1.33), 854, 480
-                                    )
-                                    conf = min(0.97, 0.84 + ((x + y) % 13) * 0.01)
-                                    pos_key = f"{int(x//40)}_{int(y//40)}_{style_key}"
-                                    plate_text = ""
-                                    is_threat = False
-                                    with self.lock:
-                                        if pos_key in self.plate_cache:
-                                            plate_text, is_threat, _ = self.plate_cache[pos_key]
-                                    detected.append({
-                                        "bbox": (x, y, x + w, y + h),
-                                        "cls_name": display_style,
-                                        "vehicle_type": style_key,
-                                        "color_bgr": style_color,
-                                        "conf": conf,
-                                        "plate_text": plate_text,
-                                        "is_threat": is_threat,
-                                        "speed": 44 + ((x + y) % 18),
-                                    })
-                        # Keep top 8 clearest vehicles sorted by area
-                        detected.sort(key=lambda d: (d["bbox"][2] - d["bbox"][0]) * (d["bbox"][3] - d["bbox"][1]), reverse=True)
-                        fast_tracks = detected[:8]
-                    current_tracks = fast_tracks
+                    current_tracks = list(self.yolo_tracks)
 
                 # Render Tactical HUD onto frame copy (0.3ms)
                 overlay_render = frame.copy()
@@ -1145,7 +1112,7 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes) -> lis
 
     with _YOLO_GPU_LOCK:
         results = yolo_veh.predict(
-            frame, verbose=False, imgsz=640, conf=0.26, iou=0.45, agnostic_nms=True
+            frame, verbose=False, imgsz=640, conf=0.18, iou=0.45, agnostic_nms=True
         )[0]
 
     now = time.time()
@@ -1157,19 +1124,59 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes) -> lis
             cached_plate = p_txt
             cached_threat = p_thr
 
+    person_boxes = []
+    raw_vehicles = []
+    for b in results.boxes:
+        cls_id = int(b.cls[0])
+        conf = float(b.conf[0])
+        x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
+        if cls_id == 0 and conf >= 0.45:
+            person_boxes.append([x1, y1, x2, y2, conf])
+        elif cls_id in (1, 2, 3, 5, 7):
+            # Strict per-class thresholds to prevent road curbs/planters from being classified as trucks
+            if cls_id in (5, 7) and conf < 0.42:
+                continue
+            if cls_id == 2 and conf < 0.25:
+                continue
+            if cls_id in (1, 3) and conf < 0.18:
+                continue
+            raw_vehicles.append([cls_id if cls_id != 1 else 3, x1, y1, x2, y2, conf])
+
+    # Merge overlapping person riders with motorcycles/two-wheelers, and detect head-on road riders
+    used_persons = set()
+    for rv in raw_vehicles:
+        if rv[0] == 3:
+            mcx = (rv[1] + rv[3]) * 0.5
+            mw = max(12.0, rv[3] - rv[1])
+            for pi, pb in enumerate(person_boxes):
+                pcx = (pb[0] + pb[2]) * 0.5
+                if abs(pcx - mcx) <= mw * 0.95 and pb[3] >= rv[2] - 20:
+                    rv[1] = min(rv[1], pb[0])
+                    rv[2] = min(rv[2], pb[1])
+                    rv[3] = max(rv[3], pb[2])
+                    rv[4] = max(rv[4], pb[3])
+                    rv[5] = max(rv[5], pb[4])
+                    used_persons.add(pi)
+
+    for pi, pb in enumerate(person_boxes):
+        if pi in used_persons:
+            continue
+        px1, py1, px2, py2, pconf = pb
+        pw = px2 - px1
+        ph = py2 - py1
+        pcx_norm = ((px1 + px2) * 0.5) / float(w)
+        py2_norm = py2 / float(h)
+        paspect = pw / max(1.0, ph)
+        # Active road carriageway head-on two-wheeler rider
+        if 0.24 <= pcx_norm <= 0.84 and py2_norm >= 0.34 and 0.34 <= paspect <= 0.88 and pconf >= 0.48:
+            raw_vehicles.append([3, px1, py1, px2, min(float(h), py2 + ph * 0.18), pconf])
+
     tracks = []
     largest_area = 0
     largest_crop = None
     largest_meta = None
 
-    for b in results.boxes:
-        cls_id = int(b.cls[0])
-        # COCO classes: 2=car, 3=motorcycle, 5=bus, 7=truck
-        if cls_id not in (2, 3, 5, 7):
-            continue
-
-        x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
-        conf = float(b.conf[0])
+    for (cls_id, x1, y1, x2, y2, conf) in raw_vehicles:
         vw = max(1.0, x2 - x1)
         vh = max(1.0, y2 - y1)
 

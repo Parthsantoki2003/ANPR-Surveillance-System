@@ -3,6 +3,7 @@ import { MapContainer, TileLayer, Marker, Popup, Polyline, CircleMarker, useMap 
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
 import { Navigation, Camera, AlertTriangle, X, Car, Radio, MapPin, ShieldAlert } from 'lucide-react'
+import { RealTimeAICanvasPlayer } from './VideoWall'
 
 // Fix default Leaflet icon paths in bundler environments
 delete L.Icon.Default.prototype._getIconUrl
@@ -63,33 +64,84 @@ const createVehicleLiveIcon = (plate, isThreat) => {
   })
 }
 
-// Controller component to smoothly fly/pan and fit bounds when tracking coordinates update
-function MapViewController({ coordinates }) {
+// Controller component to force Leaflet size recalculation and smoothly fly/pan when tracking coordinates update
+function MapViewController({ coordinates, cameras, provider, cartoKey }) {
   const map = useMap()
+  const initializedBoundsRef = React.useRef(false)
+
   useEffect(() => {
-    if (coordinates && coordinates.length > 0) {
-      if (coordinates.length === 1) {
-        map.flyTo(coordinates[0], 13, { duration: 1.2 })
-      } else {
-        const bounds = L.latLngBounds(coordinates)
-        map.flyToBounds(bounds, { padding: [60, 60], duration: 1.5 })
+    if (!map) return
+    const invalidate = () => {
+      try {
+        map.invalidateSize({ animate: false })
+      } catch (e) {
+        // ignore
       }
     }
-  }, [coordinates, map])
+
+    invalidate()
+    const t1 = setTimeout(invalidate, 60)
+    const t2 = setTimeout(invalidate, 220)
+    const t3 = setTimeout(invalidate, 600)
+
+    let ro = null
+    const container = map.getContainer()
+    if (container && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => invalidate())
+      ro.observe(container)
+    }
+
+    return () => {
+      clearTimeout(t1)
+      clearTimeout(t2)
+      clearTimeout(t3)
+      if (ro) ro.disconnect()
+    }
+  }, [map, provider, cartoKey])
+
+  useEffect(() => {
+    if (!map) return
+    map.invalidateSize({ animate: false })
+
+    if (coordinates && coordinates.length > 0) {
+      if (coordinates.length === 1) {
+        map.flyTo(coordinates[0], 13, { duration: 1.1 })
+      } else {
+        const bounds = L.latLngBounds(coordinates)
+        map.flyToBounds(bounds, { padding: [60, 60], duration: 1.3 })
+      }
+    } else if (!initializedBoundsRef.current && cameras && cameras.length > 0) {
+      const validCoords = cameras
+        .filter(c => Number.isFinite(Number(c.latitude)) && Number.isFinite(Number(c.longitude)))
+        .map(c => [Number(c.latitude), Number(c.longitude)])
+      if (validCoords.length > 1) {
+        initializedBoundsRef.current = true
+        const bounds = L.latLngBounds(validCoords)
+        map.fitBounds(bounds, { padding: [45, 45], maxZoom: 10 })
+      }
+    }
+  }, [coordinates, cameras, map])
+
   return null
 }
 
 function CameraMarkerItem({ cam, onSelectVehicle }) {
   const [vehicles, setVehicles] = useState([])
   const [loading, setLoading] = useState(false)
+  const [popupOpen, setPopupOpen] = useState(false)
+
+  const lat = Number(cam.latitude)
+  const lng = Number(cam.longitude)
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null
 
   const loadVehicles = async () => {
+    setPopupOpen(true)
     setLoading(true)
     try {
-      const res = await fetch(`/api/cameras/${cam.camera_id}/events?limit=10`)
+      const res = await fetch(`http://127.0.0.1:8000/api/cameras/${cam.camera_id}/events?limit=10`)
       if (res.ok) {
         const data = await res.json()
-        setVehicles(data)
+        setVehicles(Array.isArray(data) ? data : [])
       }
     } catch (e) {
       // ignore
@@ -100,28 +152,35 @@ function CameraMarkerItem({ cam, onSelectVehicle }) {
 
   return (
     <Marker
-      position={[cam.latitude, cam.longitude]}
+      position={[lat, lng]}
       icon={cameraIcon}
-      eventHandlers={{ click: loadVehicles }}
+      eventHandlers={{
+        click: loadVehicles,
+        popupopen: () => setPopupOpen(true),
+        popupclose: () => setPopupOpen(false),
+      }}
     >
-      <Popup className="tactical-popup">
+      <Popup className="tactical-popup" minWidth={280} maxWidth={310}>
         <div className="popup-content">
           <h4>📷 {cam.name}</h4>
 
-          <div className="popup-cctv-preview">
-            <img
-              src={`/api/cameras/${cam.camera_id}/live`}
-              alt={cam.name}
-              className="popup-cctv-img"
-              loading="lazy"
-            />
-            <div className="popup-cctv-live">LIVE • NEURAL ANPR</div>
+          <div className="popup-cctv-preview" style={{ width: '276px', height: '156px' }}>
+            {popupOpen ? (
+              <RealTimeAICanvasPlayer
+                cameraId={cam.camera_id}
+                cameraName={cam.name}
+                showAI={true}
+                events={vehicles}
+                className="popup-cctv-img"
+              />
+            ) : null}
+            <div className="popup-cctv-live">LIVE WEBRTC • YOLOv8 CUDA</div>
           </div>
 
           <div className="popup-meta">
             <p><strong>Camera ID:</strong> <code>{cam.camera_id}</code></p>
-            <p><strong>Status:</strong> <span className="text-green">● ONLINE (RTSP)</span></p>
-            <p><strong>GPS Location:</strong> {cam.latitude.toFixed(4)}, {cam.longitude.toFixed(4)}</p>
+            <p><strong>Status:</strong> <span className="text-green">● ONLINE (LIVE STREAM)</span></p>
+            <p><strong>GPS Location:</strong> {lat.toFixed(4)}, {lng.toFixed(4)}</p>
           </div>
 
           {/* Vehicles Passed List */}
@@ -130,13 +189,13 @@ function CameraMarkerItem({ cam, onSelectVehicle }) {
             {loading ? (
               <p className="text-muted" style={{ fontSize: '11px' }}>Querying optical sensor log...</p>
             ) : vehicles.length === 0 ? (
-              <p className="text-muted" style={{ fontSize: '11px' }}>Awaiting vehicle passage on stream</p>
+              <p className="text-muted" style={{ fontSize: '11px' }}>Live YOLOv8 classifier monitoring stream</p>
             ) : (
               <div className="popup-vehicles-list">
                 {vehicles.slice(0, 4).map((v, i) => (
                   <div key={i} className={`popup-vehicle-item ${v.is_threat ? 'item-threat' : ''}`}>
                     <span className="plate-num">{v.plate_number}</span>
-                    <span className="vehicle-type">{v.vehicle_type || 'car'}</span>
+                    <span className="vehicle-type">{(v.vehicle_type || 'car').toUpperCase()}</span>
                     {onSelectVehicle && (
                       <button
                         className="btn-track-mini"
@@ -157,21 +216,27 @@ function CameraMarkerItem({ cam, onSelectVehicle }) {
   )
 }
 
-function GISMap({ cameras = [], selectedVehicle, onSelectVehicle, onClearVehicle, watchlist = [] }) {
+function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, onClearVehicle, watchlist = [] }) {
   const [route, setRoute] = useState(null)
   const [cartoKey, setCartoKey] = useState(() => {
-    return import.meta.env.VITE_CARTO_API_KEY || localStorage.getItem('carto_api_key') || ''
+    return (
+      import.meta.env.VITE_CARTO_API_KEY ||
+      import.meta.env.CARTO_API_KEY ||
+      localStorage.getItem('carto_api_key') ||
+      ''
+    )
   })
+  const [useCleanCartoUrl, setUseCleanCartoUrl] = useState(false)
   const [showKeyModal, setShowKeyModal] = useState(false)
   const [tempKey, setTempKey] = useState(cartoKey)
   const [provider, setProvider] = useState('carto_dark') // carto_dark, carto_light, esri_dark, osm
 
-  // Center on Gujarat Surveillance Grid (Ahmedabad / Junagadh region)
-  const defaultCenter = [22.2587, 71.1924]
+  // Center on Gujarat Surveillance Grid (Ahmedabad / Gandhinagar / Junagadh / Rajkot region)
+  const defaultCenter = [22.3039, 71.6000]
 
   useEffect(() => {
     if (selectedVehicle?.plate) {
-      fetch(`/api/vehicle/${encodeURIComponent(selectedVehicle.plate)}`)
+      fetch(`http://127.0.0.1:8000/api/vehicle/${encodeURIComponent(selectedVehicle.plate)}`)
         .then(res => res.ok ? res.json() : null)
         .then(data => {
           if (data && data.coordinates && data.coordinates.length > 0) {
@@ -189,7 +254,12 @@ function GISMap({ cameras = [], selectedVehicle, onSelectVehicle, onClearVehicle
   const saveCartoKey = () => {
     const trimmed = tempKey.trim()
     setCartoKey(trimmed)
-    localStorage.setItem('carto_api_key', trimmed)
+    setUseCleanCartoUrl(false)
+    if (trimmed) {
+      localStorage.setItem('carto_api_key', trimmed)
+    } else {
+      localStorage.removeItem('carto_api_key')
+    }
     setShowKeyModal(false)
   }
 
@@ -202,34 +272,89 @@ function GISMap({ cameras = [], selectedVehicle, onSelectVehicle, onClearVehicle
     (watchlist && watchlist.some(w => w.plate_number === selectedVehicle?.plate))
   )
 
+  // Map camera_id -> coordinates for plotting live vehicle events on the map
+  const camLookup = React.useMemo(() => {
+    const m = {}
+    cameras.forEach(c => {
+      if (c.camera_id && Number.isFinite(Number(c.latitude)) && Number.isFinite(Number(c.longitude))) {
+        m[c.camera_id] = [Number(c.latitude), Number(c.longitude), c.name]
+      }
+    })
+    return m
+  }, [cameras])
+
+  // Latest unique live vehicle sightings across cameras
+  const liveMapSightings = React.useMemo(() => {
+    if (!Array.isArray(events) || events.length === 0) return []
+    const seen = new Set()
+    const out = []
+    for (const ev of events) {
+      if (!ev.plate_number || seen.has(ev.plate_number)) continue
+      const cInfo = camLookup[ev.camera_id]
+      if (!cInfo) continue
+      seen.add(ev.plate_number)
+      // Slight deterministic offset per vehicle so multiple vehicles at the same camera are all visible
+      const hash = ev.plate_number.split('').reduce((a, b) => a + b.charCodeAt(0), 0)
+      const dLat = ((hash % 7) - 3) * 0.0045
+      const dLng = (((hash >> 3) % 7) - 3) * 0.0045
+      out.push({
+        plate: ev.plate_number,
+        vehicle_type: (ev.vehicle_type || 'car').toUpperCase(),
+        is_threat: Boolean(ev.is_threat),
+        camera_id: ev.camera_id,
+        camera_name: cInfo[2] || ev.camera_id,
+        position: [cInfo[0] + dLat, cInfo[1] + dLng],
+        detected_at: ev.detected_at,
+      })
+      if (out.length >= 12) break
+    }
+    return out
+  }, [events, camLookup])
+
   const getTileConfig = () => {
-    const kParam = cartoKey ? `?api_key=${encodeURIComponent(cartoKey)}` : ''
+    // If user pasted a full custom tile URL template containing {z}/{x}/{y}
+    if (cartoKey && cartoKey.startsWith('http') && cartoKey.includes('{z}')) {
+      return {
+        url: cartoKey,
+        subdomains: 'abcd',
+        attribution: '&copy; OpenStreetMap &copy; CARTO',
+      }
+    }
+
+    const shouldAppendKey = cartoKey && !useCleanCartoUrl && cartoKey.length < 128
+    const kParam = shouldAppendKey ? `?api_key=${encodeURIComponent(cartoKey)}` : ''
+
     switch (provider) {
       case 'carto_light':
         return {
           url: `https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png${kParam}`,
-          attribution: '&copy; OpenStreetMap &copy; CARTO'
+          subdomains: 'abcd',
+          attribution: '&copy; OpenStreetMap &copy; CARTO',
         }
       case 'esri_dark':
         return {
           url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-          attribution: '&copy; Esri &mdash; Esri, DeLorme, NAVTEQ'
+          subdomains: 'abc',
+          attribution: '&copy; Esri &mdash; Esri, DeLorme, NAVTEQ',
         }
       case 'osm':
         return {
-          url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-          attribution: '&copy; OpenStreetMap contributors'
+          url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+          subdomains: 'abc',
+          attribution: '&copy; OpenStreetMap contributors',
         }
       case 'carto_dark':
       default:
         return {
           url: `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png${kParam}`,
-          attribution: '&copy; OpenStreetMap &copy; CARTO'
+          subdomains: 'abcd',
+          attribution: '&copy; OpenStreetMap &copy; CARTO',
         }
     }
   }
 
   const tileConfig = getTileConfig()
+  const isDarkBasemap = provider === 'carto_dark' || provider === 'esri_dark'
 
   return (
     <div className="gis-map-wrapper">
@@ -266,7 +391,7 @@ function GISMap({ cameras = [], selectedVehicle, onSelectVehicle, onClearVehicle
           className={`btn-carto-key ${cartoKey ? 'key-active' : ''}`}
           onClick={() => { setTempKey(cartoKey); setShowKeyModal(true) }}
         >
-          🔑 {cartoKey ? `CARTO Key: ${cartoKey.slice(0, 8)}…` : 'Set CARTO API Key'}
+          🔑 {cartoKey ? `CARTO Key Active (${cartoKey.slice(0, 8)}…)` : 'Set CARTO API Key'}
         </button>
       </div>
 
@@ -297,13 +422,13 @@ function GISMap({ cameras = [], selectedVehicle, onSelectVehicle, onClearVehicle
                   <button
                     className="btn-zone"
                     style={{ background: '#7f1d1d', color: '#fca5a5', borderColor: '#ef4444' }}
-                    onClick={() => { setTempKey(''); setCartoKey(''); localStorage.removeItem('carto_api_key'); setShowKeyModal(false) }}
+                    onClick={() => { setTempKey(''); setCartoKey(''); setUseCleanCartoUrl(false); localStorage.removeItem('carto_api_key'); setShowKeyModal(false) }}
                   >
                     Clear Key
                   </button>
                 )}
                 <button className="btn-zone active" onClick={saveCartoKey}>
-                  Save & Apply Key
+                  Save &amp; Apply Key
                 </button>
               </div>
             </div>
@@ -333,17 +458,39 @@ function GISMap({ cameras = [], selectedVehicle, onSelectVehicle, onClearVehicle
         zoom={8}
         scrollWheelZoom={true}
         className="leaflet-map"
-        style={{ width: '100%', height: '100%', minHeight: '500px' }}
+        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%' }}
       >
-        {/* Dynamic map auto-centering when tracking target updates */}
-        <MapViewController coordinates={coordinates} />
-
-        {/* Tactical CartoDB / Provider Basemap Tiles */}
-        <TileLayer
-          key={tileConfig.url}
-          attribution={tileConfig.attribution}
-          url={tileConfig.url}
+        {/* Dynamic map size invalidation & auto-centering */}
+        <MapViewController
+          coordinates={coordinates}
+          cameras={cameras}
+          provider={provider}
+          cartoKey={cartoKey}
         />
+
+        {/* Resilient Base Layer 1: Always-on OpenStreetMap layer (dark-filtered in dark modes) so map NEVER goes blank */}
+        <TileLayer
+          url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+          attribution="&copy; OpenStreetMap contributors"
+          className={isDarkBasemap ? 'leaflet-tile-dark-fallback' : ''}
+        />
+
+        {/* Primary Tactical CartoDB / Provider Basemap Tiles */}
+        {provider !== 'osm' && (
+          <TileLayer
+            key={tileConfig.url}
+            url={tileConfig.url}
+            subdomains={tileConfig.subdomains || 'abcd'}
+            attribution={tileConfig.attribution}
+            eventHandlers={{
+              tileerror: () => {
+                if (cartoKey && !useCleanCartoUrl) {
+                  setUseCleanCartoUrl(true)
+                }
+              },
+            }}
+          />
+        )}
 
         {/* Camera Markers */}
         {cameras.map(cam => (
@@ -352,6 +499,34 @@ function GISMap({ cameras = [], selectedVehicle, onSelectVehicle, onClearVehicle
             cam={cam}
             onSelectVehicle={onSelectVehicle}
           />
+        ))}
+
+        {/* Live Detected Vehicle Radar Markers across Gujarat Grid */}
+        {!hasRoute && liveMapSightings.map((item) => (
+          <Marker
+            key={`live-veh-${item.plate}`}
+            position={item.position}
+            icon={createVehicleLiveIcon(`${item.plate} [${item.vehicle_type}]`, item.is_threat)}
+            zIndexOffset={800}
+          >
+            <Popup className="tactical-popup">
+              <div className="popup-content">
+                <h4>🚗 LIVE DETECTION: {item.plate}</h4>
+                <p><strong>Classification:</strong> {item.vehicle_type}</p>
+                <p><strong>Sensor Node:</strong> {item.camera_name}</p>
+                <p><strong>Status:</strong> <span className={item.is_threat ? 'text-red' : 'text-green'}>{item.is_threat ? '🚨 WATCHLIST THREAT' : '● VERIFIED'}</span></p>
+                {onSelectVehicle && (
+                  <button
+                    className="btn-track-mini"
+                    style={{ marginTop: '6px', width: '100%' }}
+                    onClick={() => onSelectVehicle({ plate: item.plate })}
+                  >
+                    Track Full Route on Map
+                  </button>
+                )}
+              </div>
+            </Popup>
+          </Marker>
         ))}
 
         {/* Route Polyline & Hop Markers */}

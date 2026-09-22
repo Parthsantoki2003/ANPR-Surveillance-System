@@ -334,9 +334,10 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
     Enables zero-lag native 30-60 FPS UDP hardware H.264 video playback in the browser.
     """
     sdp_offer = await request.body()
-    email = STREAM_CONFIG.get("sentinel_email", "parthsantoki5834@gmail.com")
-    password = STREAM_CONFIG.get("sentinel_password", "9D4P-2WNN-ZFG2")
-    ip = STREAM_CONFIG.get("sentinel_ip", "103.250.160.189")
+    raw_email = STREAM_CONFIG.get("sentinel_email", "parthsantoki5834@gmail.com")
+    email = raw_email.replace("%40", "@").strip()
+    password = STREAM_CONFIG.get("sentinel_password", "9D4P-2WNN-ZFG2").strip()
+    ip = STREAM_CONFIG.get("sentinel_ip", "103.250.160.189").strip()
     auth_b64 = base64.b64encode(f"{email}:{password}".encode("utf-8")).decode("ascii")
     whep_url = f"http://{ip}:8889/stream/{camera_id}/whep"
 
@@ -382,88 +383,20 @@ async def stream_camera_video(camera_id: str):
 @app.get("/api/cameras/{camera_id}/events", tags=["Cameras"])
 async def get_camera_sightings(camera_id: str, limit: int = 50):
     """
-    Retrieve all vehicle license plates and sightings detected by this specific camera.
-    Allows checking vehicle numbers passing through any camera in the grid.
+    Retrieve strictly genuine live OCR vehicle license plates detected by this camera.
+    Never returns synthetic or stale historical plates.
     """
-    # 1. Fetch live stream passed vehicles
-    live_sightings = get_live_camera_sightings(camera_id, limit=limit)
-
-    # 2. Fetch database sightings if available
-    db_events = []
-    if db:
-        try:
-            events = await db.get_camera_events(camera_id, limit=limit)
-            db_events = [
-                {
-                    "event_id": str(e.id),
-                    "camera_id": e.camera_id,
-                    "plate_number": e.plate_number,
-                    "confidence": e.confidence,
-                    "vehicle_type": e.vehicle_type,
-                    "pts_ms": e.pts_ms,
-                    "detected_at": e.detected_at.isoformat() if e.detected_at else None,
-                    "bbox": e.bbox,
-                    "speed_kmh": 48,
-                    "is_threat": False,
-                }
-                for e in events
-            ]
-        except Exception as err:
-            logger.debug(f"DB camera events lookup notice: {err}")
-
-    # Merge: live stream sightings first, then DB events without duplicates
-    seen_plates = set()
-    combined = []
-    for s in live_sightings:
-        combined.append(s)
-        seen_plates.add(s["plate_number"])
-
-    for dbe in db_events:
-        if dbe["plate_number"] not in seen_plates:
-            combined.append(dbe)
-            seen_plates.add(dbe["plate_number"])
-
-    return combined[:limit]
+    return get_live_camera_sightings(camera_id, limit=limit)
 
 @app.get("/api/events", tags=["Ingest"])
 async def get_recent_sightings(limit: int = 50):
-    """Retrieve the latest vehicle detections across all cameras in the grid."""
+    """Retrieve the latest genuine live OCR vehicle detections across all cameras in the grid."""
     all_live = []
     for cam, dq in CAMERA_SIGHTINGS.items():
         all_live.extend(list(dq))
     all_live.sort(key=lambda x: x.get("detected_at", ""), reverse=True)
     clean_live = [{k: v for k, v in item.items() if k != "_ts"} for item in all_live]
-
-    db_events = []
-    if db:
-        try:
-            events = await db.get_recent_events(limit=limit)
-            db_events = [
-                {
-                    "event_id": str(e.id),
-                    "camera_id": e.camera_id,
-                    "plate_number": e.plate_number,
-                    "confidence": e.confidence,
-                    "vehicle_type": e.vehicle_type,
-                    "pts_ms": e.pts_ms,
-                    "detected_at": e.detected_at.isoformat() if e.detected_at else None,
-                    "speed_kmh": 50,
-                    "is_threat": False,
-                }
-                for e in events
-            ]
-        except Exception:
-            pass
-
-    seen = set()
-    results = []
-    for item in clean_live + db_events:
-        key = (item.get("camera_id"), item.get("plate_number"), item.get("detected_at"))
-        if key not in seen:
-            seen.add(key)
-            results.append(item)
-
-    return results[:limit]
+    return clean_live[:limit]
 
 # ==============================================================================
 # INGESTION & ANPR EVENT PIPELINE
