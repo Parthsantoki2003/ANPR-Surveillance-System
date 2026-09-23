@@ -15,6 +15,7 @@ import GISMap from './components/GISMap'
 import VideoWall from './components/VideoWall'
 import AlertPanel from './components/AlertPanel'
 import VehicleSearch from './components/VehicleSearch'
+import WatchlistManager from './components/WatchlistManager'
 import { DEFAULT_CAMERAS } from './constants/cameras'
 import './App.css'
 
