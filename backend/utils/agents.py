@@ -53,22 +53,53 @@ async def plate_extraction_agent(state: AgentState) -> AgentState:
     # Validate plate against Indian standard pattern or length
     is_valid = bool(INDIAN_PLATE_REGEX.match(cleaned)) or (len(cleaned) in range(8, 12) and cleaned[:2].isalpha())
 
-    # Optional LLM semantic fallback if OpenAI API key is configured
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if not is_valid and openai_key and len(cleaned) >= 5:
-        try:
-            from langchain_openai import ChatOpenAI
-            from langchain_core.messages import HumanMessage
-            llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
-            resp = await llm.ainvoke([
-                HumanMessage(content=f"Normalize this noisy Indian license plate to standard uppercase alphanumeric format or reply INVALID: {raw_plate}")
-            ])
-            llm_text = resp.content.strip().upper()
-            if "INVALID" not in llm_text and len(llm_text) >= 8:
-                cleaned = re.sub(r"[^A-Za-z0-9]", "", llm_text)
-                is_valid = True
-        except Exception as e:
-            logger.debug(f"LLM plate validation notice: {e}")
+    # Primary LLM semantic fallback using Groq LPU (openai/gpt-oss-120b) or OpenAI
+    groq_key = os.getenv("GROQ_API_KEY", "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").strip()
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not is_valid and len(cleaned) >= 5:
+        if groq_key:
+            try:
+                import httpx
+                async with httpx.AsyncClient(timeout=4.0) as client:
+                    resp = await client.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {groq_key}"},
+                        json={
+                            "model": "openai/gpt-oss-120b",
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"Normalize this noisy vehicle license plate to standard uppercase "
+                                        f"alphanumeric format (Indian HSRP or 7-char UK/EU) or reply INVALID: {raw_plate}"
+                                    ),
+                                }
+                            ],
+                            "temperature": 0.0,
+                            "max_tokens": 20,
+                        },
+                    )
+                    if resp.status_code == 200:
+                        llm_text = resp.json()["choices"][0]["message"]["content"].strip().upper()
+                        if "INVALID" not in llm_text and len(llm_text) >= 6:
+                            cleaned = re.sub(r"[^A-Za-z0-9]", "", llm_text)
+                            is_valid = True
+            except Exception as e:
+                logger.debug(f"Groq LLM plate validation notice: {e}")
+        elif openai_key:
+            try:
+                from langchain_openai import ChatOpenAI
+                from langchain_core.messages import HumanMessage
+                llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+                resp = await llm.ainvoke([
+                    HumanMessage(content=f"Normalize this noisy Indian license plate to standard uppercase alphanumeric format or reply INVALID: {raw_plate}")
+                ])
+                llm_text = resp.content.strip().upper()
+                if "INVALID" not in llm_text and len(llm_text) >= 8:
+                    cleaned = re.sub(r"[^A-Za-z0-9]", "", llm_text)
+                    is_valid = True
+            except Exception as e:
+                logger.debug(f"LLM plate validation notice: {e}")
 
     state["plate_number"] = cleaned if is_valid else raw_plate
     state["is_valid_plate"] = is_valid

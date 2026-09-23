@@ -54,6 +54,8 @@ from utils.video_streamer import (
     stop_all_camera_feeds,
     resume_camera_feeds,
     set_single_feed_mode,
+    get_groq_api_key,
+    set_groq_api_key,
 )
 from db.migrations import run_migrations
 
@@ -262,8 +264,9 @@ async def update_camera_location(camera_id: str, payload: dict):
 
 @app.get("/api/settings/live-source", tags=["Settings"])
 async def get_live_source_settings():
-    """Returns current live camera configuration & credentials status."""
+    """Returns current live camera configuration, credentials status, and Groq Vision AI settings."""
     masked_pw = ("*" * len(STREAM_CONFIG.get("sentinel_password", ""))) if STREAM_CONFIG.get("sentinel_password") else ""
+    g_key = get_groq_api_key()
     return {
         "mode": STREAM_CONFIG.get("mode", "auto"),
         "sentinel_email": STREAM_CONFIG.get("sentinel_email", ""),
@@ -272,11 +275,14 @@ async def get_live_source_settings():
         "sentinel_ip": STREAM_CONFIG.get("sentinel_ip", "103.250.160.189"),
         "sentinel_port": STREAM_CONFIG.get("sentinel_port", "8554"),
         "custom_rtsp_url": STREAM_CONFIG.get("custom_rtsp_url", ""),
+        "groq_api_key": g_key,
+        "groq_enabled": bool(g_key),
+        "groq_model": "qwen/qwen3.8-27b",
     }
 
 @app.post("/api/settings/live-source", tags=["Settings"])
-async def update_live_source_settings(payload: LiveSourceSettingsUpdate):
-    """Update live camera stream settings & Sentinel credentials."""
+async def update_live_source_settings(payload: LiveSourceSettingsUpdate, groq_api_key: Optional[str] = None):
+    """Update live camera stream settings, Sentinel credentials, and Groq Vision API key."""
     if payload.sentinel_email:
         clean_email = payload.sentinel_email.strip()
         STREAM_CONFIG["sentinel_email"] = clean_email
@@ -289,10 +295,13 @@ async def update_live_source_settings(payload: LiveSourceSettingsUpdate):
         STREAM_CONFIG["custom_rtsp_url"] = payload.custom_rtsp_url
     if payload.mode:
         STREAM_CONFIG["mode"] = payload.mode
+    if groq_api_key is not None:
+        set_groq_api_key(groq_api_key)
 
-    logger.info(f"Updated live stream settings: mode={STREAM_CONFIG.get('mode')}, email={STREAM_CONFIG.get('sentinel_email')}")
+    logger.info(f"Updated live stream settings: mode={STREAM_CONFIG.get('mode')}, email={STREAM_CONFIG.get('sentinel_email')}, groq_enabled={bool(get_groq_api_key())}")
     return {
         "status": "updated",
+        "groq_enabled": bool(get_groq_api_key()),
         "config": {k: v for k, v in STREAM_CONFIG.items() if k != "sentinel_password"}
     }
 
@@ -781,17 +790,21 @@ async def export_anpr_csv(limit: int = 1000):
 
 @app.get("/api/settings/live-source", tags=["Settings"])
 async def get_live_source_settings():
-    """Retrieve current camera stream source configuration."""
+    """Retrieve current camera stream source and Groq Vision AI configuration."""
     raw_email = STREAM_CONFIG.get("sentinel_email", "")
     clean_email = raw_email.replace("%40", "@")
+    g_key = get_groq_api_key()
     return {
         "mode": STREAM_CONFIG.get("mode", "sentinel"),
         "sentinel_email": clean_email,
         "custom_rtsp_url": STREAM_CONFIG.get("custom_rtsp_url", ""),
+        "groq_api_key": g_key,
+        "groq_enabled": bool(g_key),
+        "groq_model": "qwen/qwen3.8-27b",
     }
 
 @app.post("/api/settings/live-source", tags=["Settings"])
-async def update_live_source_settings(settings: LiveSourceSettingsUpdate):
+async def update_live_source_settings(settings: LiveSourceSettingsUpdate, groq_api_key: Optional[str] = None):
     """Update camera stream source configuration dynamically."""
     if settings.mode:
         STREAM_CONFIG["mode"] = settings.mode
@@ -802,13 +815,16 @@ async def update_live_source_settings(settings: LiveSourceSettingsUpdate):
         STREAM_CONFIG["sentinel_password"] = settings.sentinel_password.strip()
     if settings.custom_rtsp_url is not None:
         STREAM_CONFIG["custom_rtsp_url"] = settings.custom_rtsp_url.strip()
+    if groq_api_key is not None:
+        set_groq_api_key(groq_api_key)
 
-    logger.info(f"⚙️ Stream settings updated: mode={STREAM_CONFIG.get('mode')}, email={STREAM_CONFIG.get('sentinel_email')}")
+    logger.info(f"⚙️ Stream settings updated: mode={STREAM_CONFIG.get('mode')}, email={STREAM_CONFIG.get('sentinel_email')}, groq_enabled={bool(get_groq_api_key())}")
     clean_email = STREAM_CONFIG.get("sentinel_email", "").replace("%40", "@")
     return {
         "status": "updated",
         "mode": STREAM_CONFIG.get("mode"),
         "sentinel_email": clean_email,
+        "groq_enabled": bool(get_groq_api_key()),
     }
 
 # ==============================================================================

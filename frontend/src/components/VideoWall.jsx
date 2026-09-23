@@ -847,6 +847,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [sentinelEmail, setSentinelEmail] = useState('parthsantoki5834@gmail.com')
   const [sentinelPassword, setSentinelPassword] = useState('9D4P-2WNN-ZFG2')
   const [customRtspUrl, setCustomRtspUrl] = useState('')
+  const [groqApiKey, setGroqApiKey] = useState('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')
   const [saveStatus, setSaveStatus] = useState('')
   const [activeStreams, setActiveStreams] = useState(new Set())
   const [multiStreamEnabled, setMultiStreamEnabled] = useState(true)
@@ -880,10 +881,24 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [selectedCaptureCam, setSelectedCaptureCam] = useState('all')
   const [capturesOnlyPlates, setCapturesOnlyPlates] = useState(false)
 
+  const normalizeCaptureCamForSource = (camId, srcMode) => {
+    if (!camId || camId === 'all') return 'all'
+    if (srcMode === 'custom') {
+      const m = String(camId).match(/^cam(\d+)$/i)
+      if (m) {
+        const num = parseInt(m[1], 10)
+        const slot = ((num - 1) % 10) + 1
+        return `cam${String(slot).padStart(2, '0')}`
+      }
+    }
+    return camId
+  }
+
   const fetchCapturedFrames = async (camFilter = selectedCaptureCam, srcMode = captureSourceMode) => {
     try {
+      const normalizedCam = normalizeCaptureCamForSource(camFilter || 'all', srcMode || 'live')
       const res = await fetch(
-        `/api/captures?source=${encodeURIComponent(srcMode || 'live')}&camera_id=${encodeURIComponent(camFilter || 'all')}&limit=90`
+        `/api/captures?source=${encodeURIComponent(srcMode || 'live')}&camera_id=${encodeURIComponent(normalizedCam)}&limit=90`
       )
       if (res.ok) {
         const data = await res.json()
@@ -911,7 +926,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
       const res = await fetch('/api/custom-feeds')
       if (res.ok) {
         const data = await res.json()
-        setCustomVideoMode(Boolean(data.enabled))
+        const isCustom = Boolean(data.enabled)
+        setCustomVideoMode(isCustom)
+        setCaptureSourceMode(isCustom ? 'custom' : 'live')
         setDefaultCustomVideo(data.default_video || '')
         setCameraCustomVideos(data.camera_videos || {})
         if (data.project_folder) setProjectFolderPath(data.project_folder)
@@ -943,7 +960,12 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
       })
       if (res.ok) {
         const data = await res.json()
-        setCustomVideoMode(Boolean(data.enabled))
+        const isCustom = Boolean(data.enabled)
+        const nextSrcMode = isCustom ? 'custom' : 'live'
+        setCustomVideoMode(isCustom)
+        setCaptureSourceMode(nextSrcMode)
+        setSelectedCaptureCam('all')
+        fetchCapturedFrames('all', nextSrcMode)
         setDefaultCustomVideo(data.default_video || '')
         setCameraCustomVideos(data.camera_videos || {})
         if (Array.isArray(data.videos)) setProjectVideos(data.videos)
@@ -1299,17 +1321,17 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   }
 
   const handleSaveSettings = async (mode) => {
-    setSaveStatus('Connecting...')
+    setSaveStatus('Saving & Connecting...')
     const cleanEmail = sentinelEmail.replace('%40', '@').trim()
     try {
-      const res = await fetch('/api/settings/live-source', {
+      const res = await fetch(`/api/settings/live-source?groq_api_key=${encodeURIComponent(groqApiKey.trim())}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode, sentinel_email: cleanEmail, sentinel_password: sentinelPassword, custom_rtsp_url: customRtspUrl }),
       })
       if (res.ok) {
         setSentinelEmail(cleanEmail)
-        setSaveStatus('Connected!')
+        setSaveStatus('Connected & Groq Vision Active!')
         setActiveStreams(new Set(filteredCameras.map(c => c.camera_id)))
         setTimeout(() => { setSaveStatus(''); setShowSettingsModal(false) }, 800)
       } else {
@@ -1453,17 +1475,22 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 
               <button
                 onClick={() => {
-                  fetchCapturedFrames(inspectedCamId || selectedCaptureCam)
-                  if (inspectedCamId) setSelectedCaptureCam(inspectedCamId)
+                  const targetSrc = customVideoMode ? 'custom' : captureSourceMode
+                  const targetCam = normalizeCaptureCamForSource(inspectedCamId || selectedCaptureCam || 'all', targetSrc)
+                  setCaptureSourceMode(targetSrc)
+                  setSelectedCaptureCam(targetCam)
+                  fetchCapturedFrames(targetCam, targetSrc)
                   setShowCapturesModal(true)
                 }}
                 className="cmd-btn cmd-btn--emerald-subtle"
-                title="Browse 30 separate camera folders (cam01..cam30) containing captured vehicle appearances & 4x super-resolved plates"
+                title="Browse camera folders containing captured vehicle appearances & 4x super-resolved plates"
               >
                 <Camera size={13} />
-                <span>30-Cam Captures</span>
+                <span>{customVideoMode ? 'Custom Cam Captures' : '30-Cam Captures'}</span>
                 <span className="cmd-badge cmd-badge--emerald">
-                  {capturedFolders.reduce((s, f) => s + (f.total_captures || 0), 0)}
+                  {customVideoMode
+                    ? (customTotalCount || capturedFolders.reduce((s, f) => s + (f.total_captures || 0), 0))
+                    : (liveTotalCount || capturedFolders.reduce((s, f) => s + (f.total_captures || 0), 0))}
                 </span>
               </button>
 
@@ -2194,21 +2221,42 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
         <div className="modal-overlay" onClick={() => setShowSettingsModal(false)}>
           <div className="modal-card" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <span className="modal-title">Camera Feed Source</span>
+              <span className="modal-title">Camera Feed Source &amp; Groq Vision AI</span>
               <button className="btn-icon-ghost" onClick={() => setShowSettingsModal(false)}>
                 <X size={16} />
               </button>
             </div>
             <div className="modal-tabs">
-              {['sentinel', 'webcam', 'custom'].map(t => (
+              {['groq', 'sentinel', 'webcam', 'custom'].map(t => (
                 <button key={t} className={`modal-tab ${activeTab === t ? 'active' : ''}`} onClick={() => setActiveTab(t)}>
-                  {t === 'sentinel' ? <><Globe size={12} /> Sentinel Grid</> :
+                  {t === 'groq' ? <><Sparkles size={12} /> Groq Vision AI</> :
+                   t === 'sentinel' ? <><Globe size={12} /> Sentinel Grid</> :
                    t === 'webcam' ? <><Camera size={12} /> Webcam</> :
                    <><Radio size={12} /> Custom RTSP</>}
                 </button>
               ))}
             </div>
             <div className="modal-body">
+              {activeTab === 'groq' && (
+                <div className="tab-pane">
+                  <p className="tab-desc">
+                    Groq LPU Vision (<code>qwen/qwen3.8-27b</code>) + LangGraph Agent (<code>openai/gpt-oss-120b</code>) reads low-quality, angled, and motion-blurred number plates on both Custom Video Feeds and Live Camera Feeds.
+                  </p>
+                  <div className="form-group">
+                    <label>Groq API Key (<code>GROQ_API_KEY</code>)</label>
+                    <input
+                      type="text"
+                      placeholder="gsk_..."
+                      value={groqApiKey}
+                      onChange={e => setGroqApiKey(e.target.value)}
+                      className="form-input"
+                    />
+                  </div>
+                  <button className="btn-modal-action" onClick={() => handleSaveSettings('sentinel')}>
+                    <Check size={13} /> Save Groq Vision Key
+                  </button>
+                </div>
+              )}
               {activeTab === 'sentinel' && (
                 <div className="tab-pane">
                   <p className="tab-desc">Connect to the Sentinel Live Camera Grid via authenticated RTSP/WebRTC gateway.</p>
@@ -2227,7 +2275,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
               )}
               {activeTab === 'webcam' && (
                 <div className="tab-pane">
-                  <p className="tab-desc">Stream from your local webcam. YOLOv8 + EasyOCR will detect license plates in real time.</p>
+                  <p className="tab-desc">Stream from your local webcam. YOLOv8 + EasyOCR + Groq Vision will detect license plates in real time.</p>
                   <button className="btn-modal-action" onClick={() => handleSaveSettings('webcam')}>
                     <Camera size={13} /> Activate Webcam
                   </button>

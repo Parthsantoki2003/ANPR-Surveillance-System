@@ -2038,6 +2038,16 @@ def _extract_genuine_plate_bg(
             if is_plate_threat(best_plate) or (is_std_hit and best_conf >= 0.86):
                 break
 
+        # Groq LPU Vision (qwen/qwen3.8-27b) fallback when EasyOCR missed or had low confidence (< 0.68)
+        if (not best_plate or best_conf < 0.68) and get_groq_api_key():
+            groq_plate, groq_conf = _extract_plate_via_groq_vision(veh_crop, best_roi_crop)
+            if groq_plate:
+                voted_p, voted_cf = _record_temporal_plate_vote(
+                    camera_id, norm_cx, norm_cy, groq_plate, groq_conf
+                )
+                best_plate = voted_p or groq_plate
+                best_conf = max(groq_conf, voted_cf)
+
         is_threat = False
         if best_plate:
             wl_hit = match_watchlist_plate(best_plate)
@@ -2123,18 +2133,24 @@ def _save_vehicle_capture_to_camera_folder(
 
         with _CAPTURE_LOCK:
             cam_tracks = _CAMERA_CAPTURE_TRACKER.get(tracker_key, [])
-            cam_tracks = [t for t in cam_tracks if (now_ts - t["ts"]) <= 12.0]
+            cam_tracks = [t for t in cam_tracks if (now_ts - t["ts"]) <= 10.0]
 
             existing_trk = None
-            best_dist = 0.085
+            best_dist = 0.065
             for t in cam_tracks:
-                if decoded_plate and t.get("plate") == decoded_plate:
+                # 1. Exact decoded plate match within 10s = same vehicle
+                if decoded_plate and t.get("plate") and t.get("plate") == decoded_plate:
                     existing_trk = t
                     break
-                dist = math.hypot(norm_cx - t["cx"], norm_cy - t["cy"])
-                if dist < best_dist:
-                    best_dist = dist
-                    existing_trk = t
+                # 2. Spatial proximity match ONLY within 2.2s (after 2.2s in highway traffic, it is a new vehicle in the same lane!)
+                if (now_ts - t["ts"]) <= 2.2:
+                    # If the existing track already has a DIFFERENT decoded plate, do NOT merge them!
+                    if decoded_plate and t.get("plate") and t.get("plate") != decoded_plate:
+                        continue
+                    dist = math.hypot(norm_cx - t["cx"], norm_cy - t["cy"])
+                    if dist < best_dist:
+                        best_dist = dist
+                        existing_trk = t
 
             old_filepath = None
             if existing_trk is not None:
@@ -2142,9 +2158,9 @@ def _save_vehicle_capture_to_camera_folder(
                 had_plate = bool(existing_trk.get("plate"))
                 if had_plate and not decoded_plate:
                     return
-                if had_plate and existing_trk.get("plate") == decoded_plate and sharpness <= existing_trk.get("sharpness", 0) * 1.12:
+                if had_plate and existing_trk.get("plate") == decoded_plate and sharpness <= existing_trk.get("sharpness", 0) * 1.08:
                     return
-                if not had_plate and not decoded_plate and sharpness <= existing_trk.get("sharpness", 0) * 1.15:
+                if not had_plate and not decoded_plate and sharpness <= existing_trk.get("sharpness", 0) * 1.08:
                     return
                 old_filepath = existing_trk.get("filepath")
                 existing_trk["cx"] = norm_cx
@@ -2164,7 +2180,7 @@ def _save_vehicle_capture_to_camera_folder(
                 }
                 cam_tracks.insert(0, existing_trk)
 
-            _CAMERA_CAPTURE_TRACKER[tracker_key] = cam_tracks[:32]
+            _CAMERA_CAPTURE_TRACKER[tracker_key] = cam_tracks[:40]
 
         # Build high-clarity forensic composite image (520px wide with Lanczos4 + unsharp sharpening)
         card_w = 520
@@ -2405,6 +2421,149 @@ def classify_vehicle_perspective(cls_id: int, vw: float, vh: float, y2: float, f
             return "hatchback", "HATCHBACK", "#2dd4bf"
 
     return "sedan", "SEDAN", "#38bdf8"
+
+
+# ==============================================================================
+# GROQ LPU VISION ANPR ENGINE (qwen/qwen3.8-27b) + BACKGROUND OCR WORKER
+# ==============================================================================
+_GROQ_API_KEY: str = os.getenv(
+    "GROQ_API_KEY",
+    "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",
+).strip()
+_GROQ_LAST_CALL_TS: float = 0.0
+_GROQ_CALL_LOCK = threading.Lock()
+
+
+def get_groq_api_key() -> str:
+    return _GROQ_API_KEY or os.getenv("GROQ_API_KEY", "").strip()
+
+
+def set_groq_api_key(api_key: str) -> None:
+    global _GROQ_API_KEY
+    _GROQ_API_KEY = (api_key or "").strip()
+    os.environ["GROQ_API_KEY"] = _GROQ_API_KEY
+
+
+def _extract_plate_via_groq_vision(
+    veh_crop_bgr: np.ndarray,
+    plate_crop_bgr: Optional[np.ndarray] = None,
+) -> Tuple[str, float]:
+    """
+    Uses Groq's ultra-fast LPU Vision model (`qwen/qwen3.8-27b`) to read low-quality,
+    angled, or motion-blurred vehicle license plates (Indian HSRP & UK/EU formats).
+    Combines a 3x Lanczos4 super-resolved license plate strip with the vehicle context crop.
+    """
+    global _GROQ_LAST_CALL_TS
+    api_key = get_groq_api_key()
+    if not api_key or veh_crop_bgr is None or veh_crop_bgr.size == 0:
+        return "", 0.0
+
+    now = time.time()
+    with _GROQ_CALL_LOCK:
+        # Throttle Groq Vision calls to at most ~1 request every 0.55s across workers to respect rate limits
+        if (now - _GROQ_LAST_CALL_TS) < 0.55:
+            return "", 0.0
+        _GROQ_LAST_CALL_TS = now
+
+    try:
+        import cv2
+        import httpx
+
+        target_img = veh_crop_bgr
+        if plate_crop_bgr is not None and plate_crop_bgr.size > 0:
+            ph, pw = plate_crop_bgr.shape[:2]
+            if ph >= 6 and pw >= 14:
+                # 3x Lanczos4 upscale of the localized plate ROI stacked above the vehicle crop
+                zoom_p = cv2.resize(
+                    plate_crop_bgr,
+                    (max(180, pw * 3), max(54, ph * 3)),
+                    interpolation=cv2.INTER_LANCZOS4,
+                )
+                vh, vw = veh_crop_bgr.shape[:2]
+                canvas_w = max(zoom_p.shape[1] + 24, min(420, vw))
+                scale_v = canvas_w / float(max(1, vw))
+                resized_v = cv2.resize(
+                    veh_crop_bgr,
+                    (canvas_w, max(60, int(vh * scale_v))),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+                pad_w = max(0, canvas_w - zoom_p.shape[1])
+                left_p = pad_w // 2
+                right_p = pad_w - left_p
+                top_banner = cv2.copyMakeBorder(
+                    zoom_p, 10, 10, left_p, right_p, cv2.BORDER_CONSTANT, value=(245, 245, 245)
+                )
+                target_img = np.vstack([top_banner, resized_v])
+        else:
+            vh, vw = veh_crop_bgr.shape[:2]
+            if vw < 260:
+                scale = min(2.6, 280.0 / max(1, vw))
+                target_img = cv2.resize(
+                    veh_crop_bgr,
+                    (int(vw * scale), int(vh * scale)),
+                    interpolation=cv2.INTER_LANCZOS4,
+                )
+
+        ok, buf = cv2.imencode(".jpg", target_img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        if not ok:
+            return "", 0.0
+        b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
+
+        resp = httpx.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": "qwen/qwen3.8-27b",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "Read the exact vehicle license plate characters in this image "
+                                    "(supports both 7-char UK/EU plates like GX15OGJ, AP05JEO, KH05ZZK, LW13VCV, NA13HRU "
+                                    "and 9-10 char Indian HSRP plates like GJ01AB1234). "
+                                    "Return ONLY the uppercase alphanumeric plate characters with no spaces or punctuation, "
+                                    "or NONE if unreadable."
+                                ),
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
+                            },
+                        ],
+                    }
+                ],
+                "temperature": 0.0,
+                "max_tokens": 24,
+            },
+            timeout=5.5,
+        )
+        if resp.status_code == 200:
+            raw_txt = (
+                resp.json()
+                .get("choices", [{}])[0]
+                .get("message", {})
+                .get("content", "")
+                .strip()
+                .upper()
+            )
+            if raw_txt and "NONE" not in raw_txt and "UNREADABLE" not in raw_txt:
+                for token in re.split(r"[,;\s\n]+", raw_txt):
+                    clean_tok = re.sub(r"[^A-Z0-9]", "", token)
+                    if len(clean_tok) >= 6:
+                        sanitized = sanitize_indian_plate(clean_tok)
+                        if sanitized:
+                            logger.info(f"⚡ [Groq Vision qwen3.8-27b] Verified plate: {sanitized} (raw={clean_tok})")
+                            return sanitized, 0.94
+    except Exception as e:
+        logger.debug(f"Groq Vision OCR notice: {e}")
+
+    return "", 0.0
 
 
 def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_custom_source: bool = False) -> list:
