@@ -2233,3 +2233,926 @@ body {
     transform: rotate(360deg);
   }
 }
+
+/* ==============================================================================
+   MINIMALIST PROFESSIONAL COMMAND PLATFORM OVERRIDES & SPLIT-SCREEN INSPECTOR
+   ============================================================================== */
+
+:root {
+  --bg-primary: #090b10;
+  --bg-header: #0d1017;
+  --bg-card: #11151e;
+  --bg-card-header: #0e121a;
+  --bg-hover: #171c28;
+  --border-color: rgba(255, 255, 255, 0.07);
+  --border-accent: rgba(14, 165, 233, 0.4);
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+}
+
+.sentinel-app-root {
+  background: #090b10;
+}
+
+/* Unified Minimal Top Command Bar */
+.tactical-header {
+  padding: 8px 18px;
+  height: 54px;
+  background: #0c0f16;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.header-left-group {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+
+.brand-logo-wrap {
+  width: 32px;
+  height: 32px;
+  border-radius: 7px;
+  background: rgba(14, 165, 233, 0.1);
+  border: 1px solid rgba(14, 165, 233, 0.25);
+  box-shadow: none;
+}
+
+.brand-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+  color: #f8fafc;
+  background: none;
+  -webkit-text-fill-color: #f8fafc;
+}
+
+.brand-badge-enterprise {
+  background: rgba(255, 255, 255, 0.05);
+  color: #94a3b8;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  padding: 1px 6px;
+}
+
+.brand-subtitle {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.tactical-header .tab-navigation {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  background: transparent;
+  border-bottom: none;
+}
+
+.tactical-header .tab-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 6px;
+  color: #94a3b8;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: all 0.15s ease;
+}
+
+.tactical-header .tab-btn:hover {
+  color: #f1f5f9;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.tactical-header .tab-btn.active {
+  color: #f8fafc;
+  background: #161b26;
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+
+.telemetry-stat-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 12px;
+  background: #11151e;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 6px;
+}
+
+.telemetry-stat {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+
+.stat-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  color: #64748b;
+}
+
+.stat-val {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 12px;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+
+.telemetry-divider {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.dot-online {
+  background: #10b981;
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.6);
+}
+
+.dot-offline {
+  background: #64748b;
+}
+
+.telemetry-chip {
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #11151e;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 6px;
+}
+
+.header-clock {
+  padding: 5px 10px;
+  font-size: 11px;
+  background: #11151e;
+  border-radius: 6px;
+}
+
+.btn-export-csv {
+  padding: 5px 11px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 6px;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  color: #10b981;
+}
+
+/* VideoWall Minimal Sub-Header */
+.videowall-header {
+  padding: 8px 16px;
+  background: #0c0f16;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.vw-subtitle-hint {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #64748b;
+  margin-left: 8px;
+  padding-left: 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.btn-back-grid {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  background: #161b26;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-back-grid:hover {
+  background: #1e2534;
+  border-color: #38bdf8;
+}
+
+.feed-mode-toggle {
+  display: inline-flex;
+  background: #11151e;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  gap: 2px;
+}
+
+.btn-mode-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #94a3b8;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn-mode-segment:hover {
+  color: #f1f5f9;
+}
+
+.btn-mode-segment.active {
+  background: #1e2636;
+  color: #38bdf8;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.vw-pagination {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #11151e;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.vw-page-indicator {
+  font-size: 11px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.vw-page-select {
+  background: #090b10;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #e2e8f0;
+  font-size: 11px;
+  border-radius: 4px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+/* Grid Cards Minimal Polish */
+.camera-card {
+  background: #0e121a;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 8px;
+  overflow: hidden;
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.camera-card:hover {
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.cam-card-header {
+  cursor: pointer;
+  padding: 7px 12px;
+  background: #0c0f16;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.btn-expand-cam {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  background: rgba(14, 165, 233, 0.1);
+  color: #38bdf8;
+  border: 1px solid rgba(14, 165, 233, 0.25);
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn-expand-cam:hover {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: #38bdf8;
+}
+
+.video-viewport.viewport-active {
+  cursor: pointer;
+  position: relative;
+}
+
+.viewport-hover-hint {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.96);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 14px;
+  background: rgba(9, 11, 16, 0.88);
+  color: #f8fafc;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0;
+  pointer-events: none;
+  transition: all 0.18s ease;
+  backdrop-filter: blur(6px);
+}
+
+.video-viewport.viewport-active:hover .viewport-hover-hint {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.plates-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  cursor: pointer;
+}
+
+.plates-more-link {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #38bdf8;
+  margin-left: auto;
+}
+
+/* ==============================================================================
+   EXPANDED SPLIT-SCREEN CAMERA INSPECTOR (BIG WINDOW + REAL-TIME SIDE PANEL)
+   ============================================================================== */
+
+.inspector-split-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 410px;
+  gap: 14px;
+  flex: 1;
+  min-height: 0;
+  padding: 12px 16px;
+  background: #090b10;
+  overflow: hidden;
+}
+
+@media (max-width: 1180px) {
+  .inspector-split-workspace {
+    grid-template-columns: minmax(0, 1fr) 350px;
+  }
+}
+
+/* Left Big Video Stage */
+.inspector-main-stage {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #0d1017;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.inspector-stage-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: #10141d;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
+}
+
+.stage-cam-identity {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.stage-cam-id {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  color: #38bdf8;
+  background: rgba(14, 165, 233, 0.12);
+  border: 1px solid rgba(14, 165, 233, 0.28);
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+
+.stage-cam-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.stage-cam-city {
+  font-size: 11.5px;
+  color: #94a3b8;
+  background: rgba(255, 255, 255, 0.05);
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+.stage-cam-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-stage-nav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  background: #161c28;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 5px;
+  color: #cbd5e1;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn-stage-nav:hover {
+  background: #1f2838;
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.4);
+}
+
+.stage-cam-select {
+  background: #0b0e14;
+  color: #f1f5f9;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 5px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  max-width: 270px;
+}
+
+.stage-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-stage-action,
+.btn-stage-close {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn-stage-action {
+  background: #161c28;
+  color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.btn-stage-action:hover {
+  background: #1e2636;
+  border-color: #38bdf8;
+}
+
+.btn-stage-close {
+  background: rgba(239, 68, 68, 0.12);
+  color: #f87171;
+  border: 1px solid rgba(239, 68, 68, 0.28);
+}
+
+.btn-stage-close:hover {
+  background: rgba(239, 68, 68, 0.22);
+}
+
+.inspector-video-viewport {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  background: #05070b;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.inspector-stage-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  background: #10141d;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
+}
+
+.stage-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.stage-footer-left strong {
+  color: #f8fafc;
+}
+
+.stage-class-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.stage-class-idle {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.stage-class-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  background: #171d29;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 4px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.stage-class-pill .pill-count {
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+/* Right Side Real-Time Vehicles & Numberplates Panel */
+.inspector-side-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #0d1017;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.side-panel-header {
+  padding: 12px 14px;
+  background: #10141d;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  flex-shrink: 0;
+}
+
+.side-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.side-title-group {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.side-panel-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f8fafc;
+  line-height: 1.2;
+}
+
+.side-panel-subtitle {
+  font-size: 10.5px;
+  color: #64748b;
+  margin-top: 2px;
+}
+
+.side-live-pill {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10px;
+  font-weight: 700;
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  padding: 2px 7px;
+  border-radius: 4px;
+  letter-spacing: 0.5px;
+}
+
+.side-filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.side-tab-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: #090b10;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.side-tab-btn {
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #94a3b8;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.side-tab-btn.active {
+  background: #181f2e;
+  color: #f8fafc;
+}
+
+.side-search-box {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  background: #090b10;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+}
+
+.side-search-input {
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #f1f5f9;
+  font-size: 11.5px;
+  width: 100%;
+}
+
+.side-panel-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.side-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.side-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  color: #64748b;
+  text-transform: uppercase;
+}
+
+.side-fps-tag {
+  font-family: "JetBrains Mono", monospace;
+  color: #38bdf8;
+}
+
+.side-empty-box {
+  padding: 16px 12px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px dashed rgba(255, 255, 255, 0.08);
+  border-radius: 7px;
+  font-size: 11.5px;
+  color: #64748b;
+  text-align: center;
+}
+
+.live-fov-list,
+.side-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Real-Time Vehicle Card in Side Panel */
+.live-vehicle-card,
+.side-log-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  background: #121722;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 8px;
+  transition: border-color 0.15s;
+}
+
+.live-vehicle-card:hover,
+.side-log-card:hover {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.live-vehicle-card.card-threat,
+.side-log-card.card-threat {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.06);
+}
+
+.lv-thumb-wrap,
+.log-thumb-wrap {
+  position: relative;
+  width: 82px;
+  height: 54px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: #080a0f;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  flex-shrink: 0;
+}
+
+.lv-thumb-img,
+.log-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.lv-conf-badge {
+  position: absolute;
+  bottom: 2px;
+  right: 2px;
+  background: rgba(9, 11, 16, 0.88);
+  color: #10b981;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+
+.lv-details,
+.log-card-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lv-top-row,
+.log-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lv-class-badge {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.12);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  white-space: nowrap;
+}
+
+.lv-live-tag {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #10b981;
+}
+
+.log-time {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.lv-plate-verified-row,
+.log-row-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Authentic Indian HSRP Numberplate Badge */
+.hsrp-plate-badge {
+  display: inline-flex;
+  align-items: stretch;
+  background: #f8fafc;
+  color: #090b10;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 4px;
+  overflow: hidden;
+  font-family: "JetBrains Mono", monospace;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+.hsrp-plate-badge.hsrp-threat {
+  background: #fef2f2;
+  border-color: #ef4444;
+  color: #991b1b;
+}
+
+.hsrp-ind {
+  background: #1d4ed8;
+  color: #ffffff;
+  font-size: 8.5px;
+  font-weight: 800;
+  padding: 2px 4px;
+  display: flex;
+  align-items: center;
+}
+
+.hsrp-num {
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.8px;
+}
+
+.lv-plate-scanning-row,
+.log-unreadable-pill {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.lv-plate-roi-img {
+  width: 52px;
+  height: 18px;
+  object-fit: cover;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #05070b;
+  flex-shrink: 0;
+}
+
+.lv-ocr-status,
+.log-unreadable-pill span {
+  font-size: 10.5px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.btn-side-track {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  background: rgba(14, 165, 233, 0.14);
+  color: #38bdf8;
+  border: 1px solid rgba(14, 165, 233, 0.3);
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-side-track:hover {
+  background: rgba(14, 165, 233, 0.25);
+}
+

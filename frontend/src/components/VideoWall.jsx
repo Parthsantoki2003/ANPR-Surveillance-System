@@ -5,7 +5,7 @@ import {
   Navigation, Search, ShieldAlert, Gauge,
   RefreshCw, Settings, Camera, Globe, Key,
   Check, X, Play, Square, Eye, EyeOff, Download,
-  Cpu, Sparkles
+  Cpu, Sparkles, Maximize2, Minimize2, ArrowLeft, Activity, ScanLine
 } from 'lucide-react'
 
 const CAMERA_CITY = {
@@ -21,15 +21,17 @@ const CAMERA_CITY = {
 
 const getVehicleBadge = (type) => {
   const t = (type || 'car').toLowerCase()
-  if (t.includes('bus')) return { label: 'BUS', icon: '🚌', cls: 'vtype-bus' }
-  if (t.includes('truck')) return { label: 'TRUCK', icon: '🚚', cls: 'vtype-truck' }
-  if (t.includes('motorcycle') || t.includes('bike')) return { label: 'BIKE', icon: '🏍️', cls: 'vtype-bike' }
-  if (t.includes('auto') || t.includes('rickshaw')) return { label: 'AUTO', icon: '🛺', cls: 'vtype-auto' }
-  if (t.includes('suv')) return { label: 'SUV', icon: '🚙', cls: 'vtype-suv' }
-  if (t.includes('sedan')) return { label: 'SEDAN', icon: '🚗', cls: 'vtype-sedan' }
-  if (t.includes('hatchback')) return { label: 'HATCHBACK', icon: '🚗', cls: 'vtype-hatchback' }
-  if (t.includes('van')) return { label: 'VAN', icon: '🚐', cls: 'vtype-van' }
-  return { label: 'CAR', icon: '🚗', cls: 'vtype-car' }
+  if (t.includes('bus')) return { label: 'TRANSIT BUS', short: 'BUS', cls: 'vtype-bus' }
+  if (t.includes('heavy')) return { label: 'HEAVY TRUCK', short: 'TRUCK', cls: 'vtype-truck' }
+  if (t.includes('pickup') || t.includes('lcv')) return { label: 'PICKUP / LCV', short: 'LCV', cls: 'vtype-truck' }
+  if (t.includes('truck')) return { label: 'COMMERCIAL TRUCK', short: 'TRUCK', cls: 'vtype-truck' }
+  if (t.includes('motorcycle') || t.includes('bike') || t.includes('scooter')) return { label: 'MOTORCYCLE', short: '2-WHEELER', cls: 'vtype-bike' }
+  if (t.includes('auto') || t.includes('rickshaw')) return { label: 'AUTO-RICKSHAW', short: '3-WHEELER', cls: 'vtype-auto' }
+  if (t.includes('suv') || t.includes('crossover')) return { label: 'SUV / CROSSOVER', short: 'SUV', cls: 'vtype-suv' }
+  if (t.includes('sedan')) return { label: 'SEDAN', short: 'SEDAN', cls: 'vtype-sedan' }
+  if (t.includes('hatchback')) return { label: 'HATCHBACK', short: 'HATCHBACK', cls: 'vtype-hatchback' }
+  if (t.includes('van') || t.includes('minibus')) return { label: 'MINIBUS / VAN', short: 'VAN', cls: 'vtype-van' }
+  return { label: 'PASSENGER CAR', short: 'CAR', cls: 'vtype-car' }
 }
 
 const CAMERA_LOCAL_VIDEO = (cameraId) => {
@@ -69,13 +71,25 @@ const classifyBoxStyle = (w, h, canvasW, canvasH, seed) => {
   return { style: 'HATCHBACK', type: 'hatchback', color: '#2dd4bf' }
 }
 
-export function RealTimeAICanvasPlayer({ cameraId, cameraName, showAI, events = [], className }) {
+export function RealTimeAICanvasPlayer({
+  cameraId,
+  cameraName,
+  showAI,
+  events = [],
+  className,
+  onRealTimeDetections,
+  pauseDetection = false,
+}) {
   const videoRef = useRef(null)
   const canvasRef = useRef(null)
   const offscreenRef = useRef(null)
+  const cropCanvasRef = useRef(null)
+  const plateCropCanvasRef = useRef(null)
   const tracksRef = useRef([])
   const targetTracksRef = useRef([])
   const detectInFlightRef = useRef(false)
+  const onDetectionsRef = useRef(onRealTimeDetections)
+  onDetectionsRef.current = onRealTimeDetections
   const [useMjpegFallback, setUseMjpegFallback] = useState(false)
   const [streamStatus, setStreamStatus] = useState('CONNECTING LIVE...')
 
@@ -214,7 +228,8 @@ export function RealTimeAICanvasPlayer({ cameraId, cameraName, showAI, events = 
 
   // 2. Real-Time CUDA YOLOv8 Vehicle Detection & Style Classification Loop (~5.5 Hz per camera)
   useEffect(() => {
-    if (useMjpegFallback || !showAI) {
+    if (useMjpegFallback || !showAI || pauseDetection) {
+      if (pauseDetection) return
       targetTracksRef.current = []
       tracksRef.current = []
       return
@@ -268,6 +283,68 @@ export function RealTimeAICanvasPlayer({ cameraId, cameraName, showAI, events = 
                     plate_text: t.plate_text || '',
                     is_threat: Boolean(t.is_threat),
                   }))
+
+                  // If Inspector Side Panel callback is subscribed, crop real live vehicle & plate ROI thumbnails
+                  if (onDetectionsRef.current) {
+                    if (!cropCanvasRef.current) {
+                      const cc = document.createElement('canvas')
+                      cc.width = 144
+                      cc.height = 92
+                      cropCanvasRef.current = cc
+                    }
+                    if (!plateCropCanvasRef.current) {
+                      const pc = document.createElement('canvas')
+                      pc.width = 128
+                      pc.height = 40
+                      plateCropCanvasRef.current = pc
+                    }
+                    const cCanvas = cropCanvasRef.current
+                    const cCtx = cCanvas.getContext('2d')
+                    const pCanvas = plateCropCanvasRef.current
+                    const pCtx = pCanvas.getContext('2d')
+
+                    const liveInspectorVehicles = detected.slice(0, 6).map((det, idx) => {
+                      const sx = Math.max(0, Math.floor(det.tx1))
+                      const sy = Math.max(0, Math.floor(det.ty1))
+                      const sw = Math.max(16, Math.min(cw - sx, Math.ceil(det.tx2 - det.tx1)))
+                      const sh = Math.max(14, Math.min(ch - sy, Math.ceil(det.ty2 - det.ty1)))
+
+                      let cropUrl = ''
+                      let plateCropUrl = ''
+                      try {
+                        cCtx.fillStyle = '#090b10'
+                        cCtx.fillRect(0, 0, cCanvas.width, cCanvas.height)
+                        cCtx.drawImage(offCanvas, sx, sy, sw, sh, 0, 0, cCanvas.width, cCanvas.height)
+                        cropUrl = cCanvas.toDataURL('image/jpeg', 0.82)
+
+                        // Crop lower bumper region where numberplate is mounted
+                        const psx = Math.max(0, Math.floor(sx + sw * 0.10))
+                        const psy = Math.max(0, Math.floor(sy + sh * 0.48))
+                        const psw = Math.max(12, Math.min(cw - psx, Math.ceil(sw * 0.80)))
+                        const psh = Math.max(8, Math.min(ch - psy, Math.ceil(sh * 0.48)))
+                        pCtx.fillStyle = '#090b10'
+                        pCtx.fillRect(0, 0, pCanvas.width, pCanvas.height)
+                        pCtx.drawImage(offCanvas, psx, psy, psw, psh, 0, 0, pCanvas.width, pCanvas.height)
+                        plateCropUrl = pCanvas.toDataURL('image/jpeg', 0.82)
+                      } catch {}
+
+                      return {
+                        id: `${cameraId}-trk-${idx}-${Math.round(det.tx1 / 18)}`,
+                        style: det.style,
+                        vehicle_type: det.vehicle_type,
+                        conf: det.conf,
+                        color: det.color,
+                        plate_text: det.plate_text || '',
+                        is_threat: det.is_threat,
+                        cropUrl,
+                        plateCropUrl,
+                        cx: Math.round((det.tx1 + det.tx2) * 0.5),
+                        cy: Math.round((det.ty1 + det.ty2) * 0.5),
+                        area: Math.round((det.tx2 - det.tx1) * (det.ty2 - det.ty1)),
+                      }
+                    })
+                    onDetectionsRef.current(liveInspectorVehicles)
+                  }
 
                   // Match with current interpolated tracks for smooth 60 FPS motion
                   const prev = tracksRef.current
@@ -359,7 +436,7 @@ export function RealTimeAICanvasPlayer({ cameraId, cameraName, showAI, events = 
       cancelled = true
       clearInterval(timer)
     }
-  }, [cameraId, isWebcam, showAI, useMjpegFallback])
+  }, [cameraId, isWebcam, showAI, useMjpegFallback, pauseDetection])
 
   // 3. 60 FPS Smooth Tactical HUD & YOLOv8 Bounding Box Interpolation Canvas
   useEffect(() => {
@@ -600,6 +677,10 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
   const [selectedZone, setSelectedZone] = useState('ALL')
   const [cameraEvents, setCameraEvents] = useState({})
   const [expandedCam, setExpandedCam] = useState(null)
+  const [inspectedCamId, setInspectedCamId] = useState(null)
+  const [liveFrameVehicles, setLiveFrameVehicles] = useState([])
+  const [capturedSessionLog, setCapturedSessionLog] = useState({})
+  const [sideFilterMode, setSideFilterMode] = useState('all') // 'all' | 'plates'
   const [filterSearch, setFilterSearch] = useState('')
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [showSettingsModal, setShowSettingsModal] = useState(false)
@@ -610,18 +691,90 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
   const [saveStatus, setSaveStatus] = useState('')
   const [activeStreams, setActiveStreams] = useState(new Set())
   const [multiStreamEnabled, setMultiStreamEnabled] = useState(true)
-  const [feedMode, setFeedMode] = useState('ai') // 'ai' (Neural AI Bounding Boxes + Style) | 'live' (Raw HD 30 FPS) | 'hls' (CDN HLS)
+  const [feedMode, setFeedMode] = useState('ai')
   const [currentPage, setCurrentPage] = useState(1)
-  const [pageSize, setPageSize] = useState(6) // Default 6 cameras per page (matches browser HTTP/1.1 connection limit)
+  const [pageSize, setPageSize] = useState(6)
+  const lastCaptureTimeRef = useRef(0)
 
   useEffect(() => {
     if (cameras.length > 0 && activeStreams.size === 0) {
-      // Auto-stream ALL cameras in the grid for complete video wall visibility
       setActiveStreams(new Set(cameras.map(c => c.camera_id)))
     }
   }, [cameras])
 
-  // When zone selection changes, automatically stream all cameras in that zone
+  // Close expanded inspector on Escape key
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && inspectedCamId) {
+        setInspectedCamId(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [inspectedCamId])
+
+  const openCameraInspector = (cameraId) => {
+    setActiveStreams(prev => {
+      const next = new Set(prev)
+      next.add(cameraId)
+      return next
+    })
+    setLiveFrameVehicles([])
+    setInspectedCamId(cameraId)
+  }
+
+  // Callback receiving real-time YOLOv8 detections + cropped thumbnails from the Expanded Big Window
+  const handleInspectorDetections = (vehicles) => {
+    setLiveFrameVehicles(vehicles || [])
+    if (!inspectedCamId || !Array.isArray(vehicles) || vehicles.length === 0) return
+
+    const now = Date.now()
+    // Append distinct real detected vehicles to the camera's live session log every ~1.1s
+    if (now - lastCaptureTimeRef.current >= 1100) {
+      lastCaptureTimeRef.current = now
+      setCapturedSessionLog(prev => {
+        const existing = prev[inspectedCamId] || []
+        const additions = []
+
+        for (const v of vehicles) {
+          // Check if we already logged a vehicle of same class at similar spatial region within last 4.5s
+          const isDuplicate = existing.slice(0, 10).some(item => {
+            if (v.plate_text && item.plate_number === v.plate_text) return true
+            const sameStyle = item.style === v.style
+            const closeTime = (now - item.ts) < 4500
+            const closePos = Math.abs((item.cx || 0) - v.cx) < 65 && Math.abs((item.cy || 0) - v.cy) < 55
+            return sameStyle && closeTime && closePos
+          })
+
+          if (!isDuplicate && v.cropUrl) {
+            additions.push({
+              log_id: `${inspectedCamId}-${now}-${Math.random().toString(36).slice(2, 6)}`,
+              camera_id: inspectedCamId,
+              style: v.style,
+              vehicle_type: v.vehicle_type,
+              conf: v.conf,
+              color: v.color,
+              plate_number: v.plate_text || '',
+              is_threat: Boolean(v.is_threat),
+              cropUrl: v.cropUrl,
+              plateCropUrl: v.plateCropUrl,
+              detected_at: new Date(now).toISOString(),
+              ts: now,
+              cx: v.cx,
+              cy: v.cy,
+            })
+          }
+        }
+
+        if (additions.length === 0) return prev
+        return {
+          ...prev,
+          [inspectedCamId]: [...additions, ...existing].slice(0, 35),
+        }
+      })
+    }
+  }
+
   const handleZoneSelect = (zone) => {
     setSelectedZone(zone)
     setCurrentPage(1)
@@ -703,11 +856,14 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
   }, [currentPage, pageSize, selectedZone, cameras.length])
 
   const fetchCameraEvents = async () => {
+    const camsToPoll = inspectedCamId
+      ? cameras.filter(c => c.camera_id === inspectedCamId)
+      : displayCameras
     const updates = {}
     await Promise.all(
-      displayCameras.map(async (cam) => {
+      camsToPoll.map(async (cam) => {
         try {
-          const res = await fetch(`/api/cameras/${cam.camera_id}/events?limit=15`)
+          const res = await fetch(`/api/cameras/${cam.camera_id}/events?limit=25`)
           if (res.ok) updates[cam.camera_id] = await res.json()
         } catch { /* ignore */ }
       })
@@ -717,9 +873,9 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
 
   useEffect(() => {
     fetchCameraEvents()
-    const id = setInterval(fetchCameraEvents, 4000)
+    const id = setInterval(fetchCameraEvents, inspectedCamId ? 2000 : 4000)
     return () => clearInterval(id)
-  }, [selectedZone, cameras.length, currentPage, pageSize])
+  }, [selectedZone, cameras.length, currentPage, pageSize, inspectedCamId])
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true)
@@ -739,7 +895,6 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
       if (res.ok) {
         setSentinelEmail(cleanEmail)
         setSaveStatus('Connected!')
-        // Activate streaming for all cameras in view on successful connect
         setActiveStreams(new Set(filteredCameras.map(c => c.camera_id)))
         setTimeout(() => { setSaveStatus(''); setShowSettingsModal(false) }, 800)
       } else {
@@ -759,124 +914,179 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
     } catch { return '' }
   }
 
+  const inspectedCam = inspectedCamId
+    ? cameras.find(c => c.camera_id === inspectedCamId) || { camera_id: inspectedCamId, name: inspectedCamId.toUpperCase() }
+    : null
+  const inspectedBackendEvents = inspectedCamId ? (cameraEvents[inspectedCamId] || []) : []
+  const inspectedSessionItems = inspectedCamId ? (capturedSessionLog[inspectedCamId] || []) : []
+
+  // Combine verified backend OCR plate events + live captured session detections without duplicates
+  const combinedSideFeed = React.useMemo(() => {
+    if (!inspectedCamId) return []
+    const seenPlates = new Set()
+    const list = []
+
+    for (const ev of inspectedBackendEvents) {
+      if (ev.plate_number) seenPlates.add(ev.plate_number)
+      list.push({
+        id: ev.event_id || `ev-${ev.plate_number}-${ev.detected_at}`,
+        plate_number: ev.plate_number || '',
+        style: ev.model ? ev.model.split('(')[0].trim() : getVehicleBadge(ev.vehicle_type).label,
+        vehicle_type: ev.vehicle_type || 'car',
+        conf: ev.confidence ? Math.round(ev.confidence * 100) : 92,
+        speed_kmh: ev.speed_kmh || 48,
+        is_threat: Boolean(ev.is_threat),
+        detected_at: ev.detected_at,
+        cropUrl: '',
+        plateCropUrl: '',
+        verifiedOcr: Boolean(ev.plate_number),
+      })
+    }
+
+    for (const sItem of inspectedSessionItems) {
+      if (sItem.plate_number && seenPlates.has(sItem.plate_number)) continue
+      if (sItem.plate_number) seenPlates.add(sItem.plate_number)
+      list.push({
+        id: sItem.log_id,
+        plate_number: sItem.plate_number || '',
+        style: sItem.style,
+        vehicle_type: sItem.vehicle_type,
+        conf: sItem.conf,
+        speed_kmh: null,
+        is_threat: sItem.is_threat,
+        detected_at: sItem.detected_at,
+        cropUrl: sItem.cropUrl,
+        plateCropUrl: sItem.plateCropUrl,
+        verifiedOcr: Boolean(sItem.plate_number),
+      })
+    }
+
+    return list.filter(item => {
+      if (sideFilterMode === 'plates' && !item.plate_number) return false
+      if (!filterSearch.trim()) return true
+      const q = filterSearch.toLowerCase()
+      return (
+        (item.plate_number && item.plate_number.toLowerCase().includes(q)) ||
+        (item.style && item.style.toLowerCase().includes(q)) ||
+        (item.vehicle_type && item.vehicle_type.toLowerCase().includes(q))
+      )
+    })
+  }, [inspectedCamId, inspectedBackendEvents, inspectedSessionItems, sideFilterMode, filterSearch])
+
+  const stepInspectedCamera = (dir) => {
+    if (!inspectedCamId || filteredCameras.length === 0) return
+    const idx = filteredCameras.findIndex(c => c.camera_id === inspectedCamId)
+    const nextIdx = (idx + dir + filteredCameras.length) % filteredCameras.length
+    openCameraInspector(filteredCameras[nextIdx].camera_id)
+  }
+
   return (
     <div className="videowall-container">
-      {/* Header row */}
+      {/* Minimal Control Sub-Header */}
       <div className="videowall-header">
         <div className="vw-title">
-          <Video size={16} className="text-cyan" />
-          <span>Live Camera Feeds</span>
+          {inspectedCam ? (
+            <button className="btn-back-grid" onClick={() => setInspectedCamId(null)}>
+              <ArrowLeft size={14} />
+              <span>Grid Overview</span>
+            </button>
+          ) : (
+            <>
+              <Video size={15} className="text-cyan" />
+              <span>Surveillance Matrix</span>
+            </>
+          )}
+          <span className="vw-subtitle-hint">
+            {inspectedCam
+              ? `Focused Node: ${inspectedCam.name} (${CAMERA_CITY[inspectedCam.camera_id] || inspectedCam.zone_id || 'Gujarat'})`
+              : 'Click any camera window to open Full-Screen Live Inspector & Real-Time ANPR Stream'}
+          </span>
         </div>
+
         <div className="vw-controls">
-          {activeStreams.size > 0 && (
-            <span className="stream-badge">
-              <Radio size={9} className="text-green dot-pulse" />
-              {activeStreams.size} streaming
-            </span>
-          )}
-          <div className="feed-mode-toggle" style={{ display: 'flex', gap: '4px' }}>
+          <div className="feed-mode-toggle">
             <button
-              className={`btn-icon-ghost ${feedMode === 'live' ? 'active' : ''}`}
-              onClick={() => setFeedMode('live')}
-              title="30 FPS Smooth Ultra-HD Stream (Zero Lag)"
-            >
-              <Radio size={13} /> 🔴 Live Feed (Smooth)
-            </button>
-            <button
-              className={`btn-icon-ghost ${feedMode === 'ai' ? 'active' : ''}`}
+              className={`btn-mode-segment ${feedMode === 'ai' ? 'active' : ''}`}
               onClick={() => setFeedMode('ai')}
-              title="30 FPS Neural AI Overlay (YOLOv8 Vehicles + HSRP Plates HUD)"
+              title="Real-Time YOLOv8 Classification + HSRP OCR HUD"
             >
-              <Cpu size={13} /> 🧠 AI Neural Overlay
+              <Cpu size={13} />
+              <span>AI Detection HUD</span>
             </button>
             <button
-              className={`btn-icon-ghost ${feedMode === 'hls' ? 'active' : ''}`}
+              className={`btn-mode-segment ${feedMode === 'live' ? 'active' : ''}`}
+              onClick={() => setFeedMode('live')}
+              title="Clean Raw 60 FPS WebRTC Stream"
+            >
+              <Radio size={13} />
+              <span>Clean Stream</span>
+            </button>
+            <button
+              className={`btn-mode-segment ${feedMode === 'hls' ? 'active' : ''}`}
               onClick={() => setFeedMode('hls')}
-              title="CDN HLS stream — requires cctv.corp8.cloud to be reachable"
+              title="CDN HLS Fallback Stream"
             >
-              <Sparkles size={13} /> 🛰️ HLS (CDN)
+              <Sparkles size={13} />
+              <span>CDN HLS</span>
             </button>
-          </div>
-          <button
-            className={`btn-icon-ghost ${multiStreamEnabled ? 'active' : ''}`}
-            onClick={() => setMultiStreamEnabled(!multiStreamEnabled)}
-            title={multiStreamEnabled ? 'Multi-stream mode' : 'Single-focus mode'}
-          >
-            {multiStreamEnabled ? <Eye size={14} /> : <EyeOff size={14} />}
-          </button>
-          <button className="btn-icon-ghost" onClick={streamGrid6} title="Stream top 6 grid cameras for optimal performance">
-            <Play size={13} fill="currentColor" /> Stream Grid (6)
-          </button>
-          <button className="btn-icon-ghost" onClick={streamAllStreams} title="Stream all cameras in active view">
-            <Video size={13} /> Stream All
-          </button>
-          {activeStreams.size > 0 && (
-            <button className="btn-icon-ghost" onClick={stopAllStreams} title="Stop all streams">
-              <Square size={13} fill="currentColor" />
-            </button>
-          )}
-          {/* Pagination controls */}
-          <div className="vw-pagination" style={{ display: 'flex', alignItems: 'center', gap: '4px', background: 'rgba(255,255,255,0.04)', padding: '2px 6px', borderRadius: '4px', border: '1px solid rgba(255,255,255,0.08)' }}>
-            <button
-              className="btn-icon-ghost"
-              disabled={currentPage <= 1}
-              onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-              title="Previous Page"
-              style={{ opacity: currentPage <= 1 ? 0.3 : 1, cursor: currentPage <= 1 ? 'not-allowed' : 'pointer', padding: '2px 4px' }}
-            >
-              <ChevronLeft size={13} />
-            </button>
-            <span style={{ fontSize: '11px', fontWeight: 600, color: '#94a3b8', whiteSpace: 'nowrap' }}>
-              {currentPage} / {totalPages}
-            </span>
-            <button
-              className="btn-icon-ghost"
-              disabled={currentPage >= totalPages}
-              onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-              title="Next Page"
-              style={{ opacity: currentPage >= totalPages ? 0.3 : 1, cursor: currentPage >= totalPages ? 'not-allowed' : 'pointer', padding: '2px 4px' }}
-            >
-              <ChevronRight size={13} />
-            </button>
-            <select
-              value={pageSize}
-              onChange={(e) => {
-                setPageSize(Number(e.target.value))
-                setCurrentPage(1)
-              }}
-              style={{
-                background: '#090d16',
-                border: '1px solid rgba(56, 189, 248, 0.3)',
-                color: '#38bdf8',
-                fontSize: '11px',
-                borderRadius: '4px',
-                padding: '1px 4px',
-                cursor: 'pointer'
-              }}
-              title="Feeds per page"
-            >
-              <option value={6}>6 Cams</option>
-              <option value={8}>8 Cams</option>
-              <option value={12}>12 Cams</option>
-              <option value={31}>All (31)</option>
-            </select>
           </div>
 
-          <button className="btn-icon-ghost" onClick={() => setShowSettingsModal(true)} title="Camera settings">
+          {!inspectedCam && (
+            <>
+              <div className="vw-pagination">
+                <button
+                  className="btn-icon-ghost"
+                  disabled={currentPage <= 1}
+                  onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                  title="Previous Page"
+                >
+                  <ChevronLeft size={13} />
+                </button>
+                <span className="vw-page-indicator">
+                  Page {currentPage} of {totalPages}
+                </span>
+                <button
+                  className="btn-icon-ghost"
+                  disabled={currentPage >= totalPages}
+                  onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                  title="Next Page"
+                >
+                  <ChevronRight size={13} />
+                </button>
+                <select
+                  value={pageSize}
+                  onChange={(e) => {
+                    setPageSize(Number(e.target.value))
+                    setCurrentPage(1)
+                  }}
+                  className="vw-page-select"
+                  title="Cameras per page"
+                >
+                  <option value={6}>2×3 Grid (6)</option>
+                  <option value={8}>2×4 Grid (8)</option>
+                  <option value={12}>3×4 Grid (12)</option>
+                  <option value={31}>All (30)</option>
+                </select>
+              </div>
+
+              <div className="zone-filter-row">
+                {zones.map(z => (
+                  <button
+                    key={z}
+                    className={`btn-zone ${selectedZone === z ? 'active' : ''}`}
+                    onClick={() => handleZoneSelect(z)}
+                  >
+                    {z}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          <button className="btn-icon-ghost" onClick={() => setShowSettingsModal(true)} title="Stream Source Settings">
             <Settings size={14} />
           </button>
-          <div className="zone-filter-row">
-            {zones.map(z => (
-              <button
-                key={z}
-                className={`btn-zone ${selectedZone === z ? 'active' : ''}`}
-                onClick={() => handleZoneSelect(z)}
-              >
-                {z}
-              </button>
-            ))}
-          </div>
-          <button className={`btn-icon-ghost ${isRefreshing ? 'spin' : ''}`} onClick={handleManualRefresh}>
+          <button className={`btn-icon-ghost ${isRefreshing ? 'spin' : ''}`} onClick={handleManualRefresh} title="Refresh ANPR Logs">
             <RefreshCw size={13} />
           </button>
         </div>
@@ -904,7 +1114,7 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
             <div className="modal-body">
               {activeTab === 'sentinel' && (
                 <div className="tab-pane">
-                  <p className="tab-desc">Connect to the Sentinel Live Camera Grid via authenticated RTSP over TCP.</p>
+                  <p className="tab-desc">Connect to the Sentinel Live Camera Grid via authenticated RTSP/WebRTC gateway.</p>
                   <div className="form-group">
                     <label>Email</label>
                     <input type="email" value={sentinelEmail} onChange={e => setSentinelEmail(e.target.value.replace('%40', '@'))} className="form-input" />
@@ -944,189 +1154,431 @@ function VideoWall({ cameras = [], onSelectVehicle, onRefreshCameras }) {
         </div>
       )}
 
-      {/* Camera Grid */}
-      {filteredCameras.length === 0 ? (
-        <div className="empty-state">
-          <Camera size={32} className="text-muted" />
-          <p>{cameras.length === 0 ? 'Connecting to Sentinel Camera Grid…' : `No cameras in zone "${selectedZone}"`}</p>
-          {cameras.length === 0 && (
-            <button className="btn-retry" onClick={() => { if (onRefreshCameras) onRefreshCameras() }}>
-              <RefreshCw size={13} /> Retry
-            </button>
-          )}
-        </div>
-      ) : (
-        <div className="video-grid">
-          {displayCameras.map(cam => {
-            const events = cameraEvents[cam.camera_id] || []
-            const isExpanded = expandedCam === cam.camera_id
-            const isWebcam = cam.camera_id === 'cam-live'
-            const isStreaming = activeStreams.has(cam.camera_id)
-            const city = CAMERA_CITY[cam.camera_id] || cam.zone_id || ''
-            const filteredEvents = filterSearch.trim()
-              ? events.filter(e =>
-                  e.plate_number?.toLowerCase().includes(filterSearch.toLowerCase()) ||
-                  e.vehicle_type?.toLowerCase().includes(filterSearch.toLowerCase())
-                )
-              : events
+      {/* ========================================================================
+          EXPANDED SPLIT-SCREEN CAMERA INSPECTOR (BIG WINDOW + SIDE REAL-TIME ANPR)
+          ======================================================================== */}
+      {inspectedCam && (
+        <div className="inspector-split-workspace">
+          {/* LEFT 70%: BIG LIVE STREAM WINDOW */}
+          <div className="inspector-main-stage">
+            <div className="inspector-stage-topbar">
+              <div className="stage-cam-identity">
+                <span className="status-dot dot-online" />
+                <span className="stage-cam-id">{inspectedCam.camera_id.toUpperCase()}</span>
+                <span className="stage-cam-title">{inspectedCam.name}</span>
+                <span className="stage-cam-city">
+                  {CAMERA_CITY[inspectedCam.camera_id] || inspectedCam.zone_id || 'Gujarat'}
+                </span>
+              </div>
 
-            return (
-              <div
-                key={cam.id || cam.camera_id}
-                className={`camera-card ${isStreaming ? 'streaming-live' : ''} ${isExpanded ? 'card-expanded' : ''}`}
-              >
-                {/* Card Header */}
-                <div className="cam-card-header">
-                  <div className="cam-name-row">
-                    <Radio size={10} className={isWebcam ? 'text-red dot-pulse' : isStreaming ? 'text-green dot-pulse' : 'text-muted'} />
-                    <span className="cam-name">{cam.name}</span>
-                    {city && <span className="cam-city">{city}</span>}
-                  </div>
-                  <div className="cam-header-right">
-                    {events[0] && (
-                      <span className={`cam-latest-veh ${getVehicleBadge(events[0].vehicle_type).cls}`}>
-                        {getVehicleBadge(events[0].vehicle_type).icon} {getVehicleBadge(events[0].vehicle_type).label}
-                      </span>
-                    )}
-                    <span className="cam-id-badge">{cam.camera_id}</span>
-                    {isStreaming && <span className="on-air-badge">ON AIR</span>}
+              {/* Quick Camera Switcher inside Big Window */}
+              <div className="stage-cam-switcher">
+                <button className="btn-stage-nav" onClick={() => stepInspectedCamera(-1)} title="Previous Camera">
+                  <ChevronLeft size={14} />
+                </button>
+                <select
+                  value={inspectedCam.camera_id}
+                  onChange={(e) => openCameraInspector(e.target.value)}
+                  className="stage-cam-select"
+                >
+                  {filteredCameras.map(c => (
+                    <option key={c.camera_id} value={c.camera_id}>
+                      {c.camera_id.toUpperCase()} — {c.name} ({CAMERA_CITY[c.camera_id] || c.zone_id})
+                    </option>
+                  ))}
+                </select>
+                <button className="btn-stage-nav" onClick={() => stepInspectedCamera(1)} title="Next Camera">
+                  <ChevronRight size={14} />
+                </button>
+              </div>
+
+              <div className="stage-actions">
+                <button
+                  className="btn-stage-action"
+                  onClick={(e) => handleSnapshot(inspectedCam.camera_id, e)}
+                  title="Download High-Res Frame"
+                >
+                  <Download size={13} />
+                  <span>Snapshot</span>
+                </button>
+                <button
+                  className="btn-stage-close"
+                  onClick={() => setInspectedCamId(null)}
+                  title="Close Big View (ESC)"
+                >
+                  <Minimize2 size={13} />
+                  <span>Minimize</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Large High-Resolution Video + 60 FPS YOLOv8 Canvas */}
+            <div className="inspector-video-viewport">
+              {feedMode === 'hls' && inspectedCam.camera_id !== 'cam-live' ? (
+                <HlsPlayer
+                  hlsUrl={`https://cctv.corp8.cloud/${inspectedCam.camera_id}/index.m3u8`}
+                  className="cctv-feed-img"
+                  fallbackSrc={`http://127.0.0.1:8000/api/cameras/${inspectedCam.camera_id}/live`}
+                />
+              ) : (
+                <RealTimeAICanvasPlayer
+                  cameraId={inspectedCam.camera_id}
+                  cameraName={inspectedCam.name}
+                  showAI={feedMode === 'ai'}
+                  events={inspectedBackendEvents}
+                  onRealTimeDetections={handleInspectorDetections}
+                  className="cctv-feed-img"
+                />
+              )}
+            </div>
+
+            {/* Bottom Live Vehicle Classification Summary Strip */}
+            <div className="inspector-stage-footer">
+              <div className="stage-footer-left">
+                <Activity size={13} className="text-cyan" />
+                <span>ACTIVE FRAME TELEMETRY:</span>
+                <strong>{liveFrameVehicles.length} Vehicles in FOV</strong>
+              </div>
+              <div className="stage-class-pills">
+                {liveFrameVehicles.length === 0 ? (
+                  <span className="stage-class-idle">Scanning carriageway for incoming traffic...</span>
+                ) : (
+                  Object.entries(
+                    liveFrameVehicles.reduce((acc, v) => {
+                      acc[v.style] = (acc[v.style] || 0) + 1
+                      return acc
+                    }, {})
+                  ).map(([styleName, count]) => (
+                    <span key={styleName} className="stage-class-pill">
+                      <span className="pill-count">{count}×</span> {styleName}
+                    </span>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* RIGHT 30%: REAL-TIME DETECTED VEHICLES & NUMBERPLATES SIDE PANEL */}
+          <aside className="inspector-side-panel">
+            <div className="side-panel-header">
+              <div className="side-header-top">
+                <div className="side-title-group">
+                  <ScanLine size={15} className="text-cyan" />
+                  <div>
+                    <h3 className="side-panel-title">Real-Time Vehicles &amp; Plates</h3>
+                    <p className="side-panel-subtitle">Live YOLOv8 Classification &amp; Optical HSRP OCR</p>
                   </div>
                 </div>
+                <span className="side-live-pill">LIVE</span>
+              </div>
 
-                {/* Video Viewport */}
-                {isStreaming ? (
-                  <div className="video-viewport viewport-active">
-                    {feedMode === 'hls' && !isWebcam ? (
-                      /* CDN HLS via hls.js */
-                      <HlsPlayer
-                        hlsUrl={`https://cctv.corp8.cloud/${cam.camera_id}/index.m3u8`}
-                        className="cctv-feed-img"
-                        fallbackSrc={`http://127.0.0.1:8000/api/cameras/${cam.camera_id}/live`}
-                      />
-                    ) : (
-                      /* 60 FPS Hardware Video + Real-Time Zero-Delay AI Bounding Box & Style Classifier */
-                      <RealTimeAICanvasPlayer
-                        cameraId={cam.camera_id}
-                        cameraName={cam.name}
-                        showAI={feedMode === 'ai'}
-                        events={events}
-                        className="cctv-feed-img"
-                      />
-                    )}
-                    <div className="feed-status-bar">
-                      <span className="live-indicator">
-                        <span className="dot-live" />
-                        {isWebcam
-                          ? '📷 WEBCAM 60 FPS'
-                          : feedMode === 'live'
-                            ? '🔴 LIVE 60 FPS'
-                            : feedMode === 'ai'
-                              ? '🧠 AI HUD 60 FPS'
-                              : '🛰️ HLS CDN'}
-                      </span>
-                      <div className="feed-actions">
-                        <button className="btn-feed-action" onClick={(e) => handleSnapshot(cam.camera_id, e)} title="Snapshot">
-                          <Download size={11} />
-                        </button>
-                        <button className="btn-feed-action btn-stop" onClick={(e) => toggleStream(cam.camera_id, e)} title="Stop">
-                          <Square size={10} fill="currentColor" />
-                        </button>
-                      </div>
+              {/* Filter Tabs + Search */}
+              <div className="side-filter-bar">
+                <div className="side-tab-group">
+                  <button
+                    className={`side-tab-btn ${sideFilterMode === 'all' ? 'active' : ''}`}
+                    onClick={() => setSideFilterMode('all')}
+                  >
+                    All Detections ({liveFrameVehicles.length + combinedSideFeed.length})
+                  </button>
+                  <button
+                    className={`side-tab-btn ${sideFilterMode === 'plates' ? 'active' : ''}`}
+                    onClick={() => setSideFilterMode('plates')}
+                  >
+                    Verified Plates ({inspectedBackendEvents.length})
+                  </button>
+                </div>
+                <div className="side-search-box">
+                  <Search size={12} className="text-muted" />
+                  <input
+                    type="text"
+                    placeholder="Filter plate or vehicle class..."
+                    value={filterSearch}
+                    onChange={(e) => setFilterSearch(e.target.value)}
+                    className="side-search-input"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="side-panel-scroll">
+              {/* SECTION 1: LIVE VEHICLES CURRENTLY IN FRAME */}
+              {sideFilterMode === 'all' && (
+                <div className="side-section">
+                  <div className="side-section-label">
+                    <span>CURRENTLY IN CAMERA VIEW ({liveFrameVehicles.length})</span>
+                    <span className="side-fps-tag">6.5 Hz YOLO</span>
+                  </div>
+
+                  {liveFrameVehicles.length === 0 ? (
+                    <div className="side-empty-box">
+                      No vehicles currently inside bounding region. Waiting for approaching traffic...
                     </div>
-                  </div>
-                ) : (
-                  <div className="video-viewport viewport-standby" onClick={(e) => toggleStream(cam.camera_id, e)}>
-                    <Camera size={22} className="standby-cam-icon" />
-                    <span className="standby-label">Click to stream</span>
-                  </div>
-                )}
-
-                {/* Detected Plates Strip with Vehicle Classification */}
-                <div className="plates-strip">
-                  {events.length === 0 ? (
-                    <span className="plates-empty">Scanning for vehicles & plates...</span>
                   ) : (
-                    <div className="plates-row">
-                      {events.slice(0, 3).map((evt, i) => {
-                        const vBadge = getVehicleBadge(evt.vehicle_type)
+                    <div className="live-fov-list">
+                      {liveFrameVehicles.map((veh) => {
+                        const badge = getVehicleBadge(veh.style || veh.vehicle_type)
                         return (
-                          <button
-                            key={evt.event_id || i}
-                            className={`plate-chip ${evt.is_threat ? 'plate-threat' : ''}`}
-                            onClick={() => onSelectVehicle && onSelectVehicle({ plate: evt.plate_number })}
-                            title={`Vehicle: ${vBadge.label} | Speed: ${evt.speed_kmh || 50} km/h | Track ${evt.plate_number}`}
-                          >
-                            <span className={`chip-vtype-pill ${vBadge.cls}`}>
-                              {vBadge.icon} {vBadge.label}
-                            </span>
-                            <span className="chip-plate-text">{evt.plate_number}</span>
-                            {evt.is_threat && <ShieldAlert size={9} />}
-                          </button>
+                          <div key={veh.id} className={`live-vehicle-card ${veh.is_threat ? 'card-threat' : ''}`}>
+                            <div className="lv-thumb-wrap">
+                              {veh.cropUrl ? (
+                                <img src={veh.cropUrl} alt={veh.style} className="lv-thumb-img" />
+                              ) : (
+                                <div className="lv-thumb-placeholder"><Car size={16} /></div>
+                              )}
+                              <span className="lv-conf-badge">{veh.conf}%</span>
+                            </div>
+
+                            <div className="lv-details">
+                              <div className="lv-top-row">
+                                <span className={`lv-class-badge ${badge.cls}`}>{veh.style}</span>
+                                <span className="lv-live-tag">IN FOV</span>
+                              </div>
+
+                              {veh.plate_text ? (
+                                <div className="lv-plate-verified-row">
+                                  <div className={`hsrp-plate-badge ${veh.is_threat ? 'hsrp-threat' : ''}`}>
+                                    <span className="hsrp-ind">IND</span>
+                                    <span className="hsrp-num">{veh.plate_text}</span>
+                                  </div>
+                                  {onSelectVehicle && (
+                                    <button
+                                      className="btn-side-track"
+                                      onClick={() => onSelectVehicle({ plate: veh.plate_text })}
+                                    >
+                                      <Navigation size={10} /> Track
+                                    </button>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="lv-plate-scanning-row">
+                                  {veh.plateCropUrl && (
+                                    <img src={veh.plateCropUrl} alt="Plate ROI" className="lv-plate-roi-img" />
+                                  )}
+                                  <span className="lv-ocr-status">
+                                    HSRP OCR: Scanning / Distant Angle
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          </div>
                         )
                       })}
                     </div>
                   )}
                 </div>
+              )}
 
-                {/* Card Footer */}
-                <div className="cam-card-footer">
-                  <button
-                    className={`btn-toggle-events ${isExpanded ? 'active' : ''}`}
-                    onClick={() => { setExpandedCam(isExpanded ? null : cam.camera_id); setFilterSearch('') }}
-                  >
-                    <Car size={12} />
-                    <span>{events.length} vehicles</span>
-                    {isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                  </button>
+              {/* SECTION 2: CAPTURED VEHICLE & NUMBERPLATE LOG */}
+              <div className="side-section">
+                <div className="side-section-label">
+                  <span>
+                    {sideFilterMode === 'plates'
+                      ? 'VERIFIED OCR NUMBERPLATES'
+                      : 'RECENT DETECTED VEHICLES & PLATES'}
+                  </span>
+                  <span>{combinedSideFeed.length} logged</span>
                 </div>
 
-                {/* Events Drawer */}
-                {isExpanded && (
-                  <div className="events-drawer">
-                    <div className="drawer-search">
-                      <Search size={12} className="text-muted" />
-                      <input
-                        type="text"
-                        placeholder="Filter plate or type..."
-                        value={filterSearch}
-                        onChange={e => setFilterSearch(e.target.value)}
-                        className="drawer-search-input"
-                      />
-                    </div>
-                    {filteredEvents.length === 0 ? (
-                      <div className="drawer-empty">No vehicles detected yet</div>
-                    ) : (
-                      <div className="drawer-list">
-                        {filteredEvents.map((evt, i) => (
-                          <div key={evt.event_id || i} className={`drawer-item ${evt.is_threat ? 'drawer-threat' : ''}`}>
-                            <div className={`plate-card ${evt.is_threat ? 'plate-card-threat' : ''}`}>
-                              <span className="plate-ind">IND</span>
-                              <span className="plate-num">{evt.plate_number}</span>
+                {combinedSideFeed.length === 0 ? (
+                  <div className="side-empty-box">
+                    {sideFilterMode === 'plates'
+                      ? 'No high-confidence HSRP numberplates decoded yet on this camera angle. Switch to "All Detections" to inspect real-time classified vehicles.'
+                      : 'Capturing real-time vehicle detections from the live video stream...'}
+                  </div>
+                ) : (
+                  <div className="side-history-list">
+                    {combinedSideFeed.map((item) => {
+                      const badge = getVehicleBadge(item.style || item.vehicle_type)
+                      return (
+                        <div key={item.id} className={`side-log-card ${item.is_threat ? 'card-threat' : ''}`}>
+                          {item.cropUrl && (
+                            <div className="log-thumb-wrap">
+                              <img src={item.cropUrl} alt={item.style} className="log-thumb-img" />
                             </div>
-                            <div className="vehicle-info">
-                              <span className="vehicle-type">{evt.vehicle_type || 'Vehicle'}</span>
-                              <div className="vehicle-meta">
-                                {evt.is_threat && <span className="threat-label"><ShieldAlert size={10} /> Threat</span>}
-                                <span><Gauge size={10} /> {evt.speed_kmh || '–'} km/h</span>
-                                <span>{Math.round((evt.confidence || 0) * 100)}%</span>
-                                <span>{fmtTime(evt.detected_at)}</span>
-                              </div>
+                          )}
+
+                          <div className="log-card-body">
+                            <div className="log-row-top">
+                              <span className={`lv-class-badge ${badge.cls}`}>{item.style}</span>
+                              <span className="log-time">{fmtTime(item.detected_at)}</span>
                             </div>
-                            {onSelectVehicle && (
-                              <button className="btn-track-min" onClick={() => onSelectVehicle({ plate: evt.plate_number })}>
-                                <Navigation size={11} /> Track
-                              </button>
-                            )}
+
+                            <div className="log-row-bottom">
+                              {item.plate_number ? (
+                                <div className={`hsrp-plate-badge ${item.is_threat ? 'hsrp-threat' : ''}`}>
+                                  <span className="hsrp-ind">IND</span>
+                                  <span className="hsrp-num">{item.plate_number}</span>
+                                </div>
+                              ) : (
+                                <div className="log-unreadable-pill">
+                                  {item.plateCropUrl && (
+                                    <img src={item.plateCropUrl} alt="ROI" className="lv-plate-roi-img" />
+                                  )}
+                                  <span>Classified ({item.conf}% YOLO) • Plate Unreadable</span>
+                                </div>
+                              )}
+
+                              {item.plate_number && onSelectVehicle && (
+                                <button
+                                  className="btn-side-track"
+                                  onClick={() => onSelectVehicle({ plate: item.plate_number })}
+                                >
+                                  <Navigation size={10} /> GIS
+                                </button>
+                              )}
+                            </div>
                           </div>
-                        ))}
-                      </div>
-                    )}
+                        </div>
+                      )
+                    })}
                   </div>
                 )}
               </div>
-            )
-          })}
+            </div>
+          </aside>
         </div>
+      )}
+
+      {/* ========================================================================
+          MULTI-CAMERA SURVEILLANCE MATRIX (CLEAN MINIMAL GRID VIEW)
+          ======================================================================== */}
+      {!inspectedCam && (
+        filteredCameras.length === 0 ? (
+          <div className="empty-state">
+            <Camera size={32} className="text-muted" />
+            <p>{cameras.length === 0 ? 'Connecting to Sentinel Camera Grid…' : `No cameras in zone "${selectedZone}"`}</p>
+            {cameras.length === 0 && (
+              <button className="btn-retry" onClick={() => { if (onRefreshCameras) onRefreshCameras() }}>
+                <RefreshCw size={13} /> Retry
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="video-grid">
+            {displayCameras.map(cam => {
+              const events = cameraEvents[cam.camera_id] || []
+              const isWebcam = cam.camera_id === 'cam-live'
+              const isStreaming = activeStreams.has(cam.camera_id)
+              const city = CAMERA_CITY[cam.camera_id] || cam.zone_id || ''
+
+              return (
+                <div
+                  key={cam.id || cam.camera_id}
+                  className={`camera-card ${isStreaming ? 'streaming-live' : ''}`}
+                >
+                  {/* Card Header */}
+                  <div className="cam-card-header" onClick={() => openCameraInspector(cam.camera_id)}>
+                    <div className="cam-name-row">
+                      <span className={`status-dot ${isStreaming ? 'dot-online' : 'dot-offline'}`} />
+                      <span className="cam-name">{cam.name}</span>
+                      {city && <span className="cam-city">{city}</span>}
+                    </div>
+                    <div className="cam-header-right">
+                      <span className="cam-id-badge">{cam.camera_id.toUpperCase()}</span>
+                      <button
+                        className="btn-expand-cam"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openCameraInspector(cam.camera_id)
+                        }}
+                        title="Open Full-Screen Live Inspector & Side ANPR Panel"
+                      >
+                        <Maximize2 size={12} />
+                        <span>Inspect</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Video Viewport — Clicking opens the Big Window + Real-Time Side Panel */}
+                  {isStreaming ? (
+                    <div
+                      className="video-viewport viewport-active"
+                      onClick={() => openCameraInspector(cam.camera_id)}
+                      title="Click to expand big live window with real-time vehicle & plate inspector"
+                    >
+                      {feedMode === 'hls' && !isWebcam ? (
+                        <HlsPlayer
+                          hlsUrl={`https://cctv.corp8.cloud/${cam.camera_id}/index.m3u8`}
+                          className="cctv-feed-img"
+                          fallbackSrc={`http://127.0.0.1:8000/api/cameras/${cam.camera_id}/live`}
+                        />
+                      ) : (
+                        <RealTimeAICanvasPlayer
+                          cameraId={cam.camera_id}
+                          cameraName={cam.name}
+                          showAI={feedMode === 'ai'}
+                          events={events}
+                          pauseDetection={Boolean(inspectedCamId)}
+                          className="cctv-feed-img"
+                        />
+                      )}
+
+                      <div className="viewport-hover-hint">
+                        <Maximize2 size={15} />
+                        <span>Expand Live View &amp; ANPR Inspector</span>
+                      </div>
+
+                      <div className="feed-status-bar" onClick={e => e.stopPropagation()}>
+                        <span className="live-indicator">
+                          <span className="dot-live" />
+                          {feedMode === 'ai' ? 'WEBRTC • YOLOv8 HUD' : 'WEBRTC • 60 FPS RAW'}
+                        </span>
+                        <div className="feed-actions">
+                          <button className="btn-feed-action" onClick={(e) => handleSnapshot(cam.camera_id, e)} title="Snapshot">
+                            <Download size={11} />
+                          </button>
+                          <button className="btn-feed-action btn-stop" onClick={(e) => toggleStream(cam.camera_id, e)} title="Pause Stream">
+                            <Square size={10} fill="currentColor" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="video-viewport viewport-standby" onClick={(e) => toggleStream(cam.camera_id, e)}>
+                      <Camera size={22} className="standby-cam-icon" />
+                      <span className="standby-label">Click to resume stream</span>
+                    </div>
+                  )}
+
+                  {/* Minimal Bottom Bar on Grid Card */}
+                  <div className="plates-strip" onClick={() => openCameraInspector(cam.camera_id)}>
+                    {events.length === 0 ? (
+                      <div className="plates-empty-row">
+                        <span className="plates-empty">Live YOLOv8 classification active • Click to open ANPR side panel</span>
+                        <ChevronRight size={12} className="text-muted" />
+                      </div>
+                    ) : (
+                      <div className="plates-row">
+                        {events.slice(0, 2).map((evt, i) => {
+                          const vBadge = getVehicleBadge(evt.vehicle_type)
+                          return (
+                            <button
+                              key={evt.event_id || i}
+                              className={`plate-chip ${evt.is_threat ? 'plate-threat' : ''}`}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                if (onSelectVehicle) onSelectVehicle({ plate: evt.plate_number })
+                              }}
+                              title={`Track ${evt.plate_number} on GIS Map`}
+                            >
+                              <span className={`chip-vtype-pill ${vBadge.cls}`}>
+                                {vBadge.short}
+                              </span>
+                              <span className="chip-plate-text">{evt.plate_number}</span>
+                              {evt.is_threat && <ShieldAlert size={9} />}
+                            </button>
+                          )
+                        })}
+                        <span className="plates-more-link">+{events.length} in Inspector →</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )
       )}
     </div>
   )

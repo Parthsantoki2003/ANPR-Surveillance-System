@@ -983,7 +983,7 @@ def _extract_genuine_plate_bg(camera_id: str, veh_crop: np.ndarray, style_key: s
     try:
         import cv2
         ch, cw = veh_crop.shape[:2]
-        if ch < 28 or cw < 40:
+        if ch < 24 or cw < 34:
             return
 
         ocr_reader = get_ocr_reader()
@@ -992,23 +992,25 @@ def _extract_genuine_plate_bg(camera_id: str, veh_crop: np.ndarray, style_key: s
 
         yolo_plate = get_plate_model()
         plate_crop = None
+        plate_box_found = False
         if yolo_plate is not None:
             try:
                 with _YOLO_GPU_LOCK:
-                    p_res = yolo_plate(veh_crop, verbose=False, conf=0.28)[0]
+                    p_res = yolo_plate(veh_crop, verbose=False, conf=0.22)[0]
                 if len(p_res.boxes) > 0:
                     pb = p_res.boxes[0]
                     px1, py1, px2, py2 = [max(0, int(v)) for v in pb.xyxy[0]]
-                    if (px2 - px1) >= 18 and (py2 - py1) >= 7:
+                    if (px2 - px1) >= 16 and (py2 - py1) >= 6:
                         plate_crop = veh_crop[py1:min(ch, py2), px1:min(cw, px2)]
+                        plate_box_found = True
             except Exception:
                 pass
 
         if plate_crop is None or plate_crop.size == 0:
-            # Crop lower 55% bumper region where license plate is mounted
-            by1 = int(ch * 0.42)
-            bx1 = int(cw * 0.12)
-            bx2 = int(cw * 0.88)
+            # Crop lower 58% bumper region where license plate is mounted
+            by1 = int(ch * 0.40)
+            bx1 = int(cw * 0.10)
+            bx2 = int(cw * 0.90)
             plate_crop = veh_crop[by1:ch, bx1:bx2]
 
         if plate_crop is None or plate_crop.size == 0:
@@ -1024,14 +1026,24 @@ def _extract_genuine_plate_bg(camera_id: str, veh_crop: np.ndarray, style_key: s
         best_plate = ""
         best_conf = 0.0
         for (_, text_raw, p_conf) in ocr_out:
-            if float(p_conf) >= 0.42:
-                norm = normalize_indian_plate(text_raw)
-                if norm and float(p_conf) > best_conf:
+            f_conf = float(p_conf)
+            if f_conf >= 0.35:
+                norm = sanitize_indian_plate(text_raw)
+                if not norm and plate_box_found and f_conf >= 0.50:
+                    # Genuine OCR read from a verified YOLOv8 license plate bounding box
+                    raw_clean = re.sub(r"[^A-Z0-9]", "", str(text_raw).upper())
+                    if raw_clean.startswith("IND") and len(raw_clean) > 6:
+                        raw_clean = raw_clean[3:]
+                    has_alpha = any(c.isalpha() for c in raw_clean)
+                    has_digit = sum(c.isdigit() for c in raw_clean) >= 2
+                    if 5 <= len(raw_clean) <= 10 and has_alpha and has_digit:
+                        norm = raw_clean
+                if norm and f_conf > best_conf:
                     best_plate = norm
-                    best_conf = float(p_conf)
+                    best_conf = f_conf
 
         if best_plate:
-            is_threat = best_plate in WATCHLIST_PLATES
+            is_threat = is_plate_threat(best_plate)
             _LIVE_PLATE_CACHE[camera_id] = (best_plate, is_threat, time.time())
             record_live_sighting(
                 camera_id=camera_id,
@@ -1189,11 +1201,11 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes) -> lis
         area = int(vw * vh)
         ref_vw = int(vw * (1280.0 / w))
         ref_vh = int(vh * (720.0 / h))
-        if area > largest_area and ref_vw >= 105 and ref_vh >= 70:
+        if area > largest_area and ref_vw >= 72 and ref_vh >= 46:
             largest_area = area
             ix1, iy1 = max(0, int(x1)), max(0, int(y1))
             ix2, iy2 = min(w, int(x2)), min(h, int(y2))
-            if (ix2 - ix1) >= 40 and (iy2 - iy1) >= 28:
+            if (ix2 - ix1) >= 34 and (iy2 - iy1) >= 22:
                 largest_crop = frame[iy1:iy2, ix1:ix2].copy()
                 largest_meta = (style_key, display_style, conf)
 
@@ -1218,10 +1230,10 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes) -> lis
         tracks[0]["plate_text"] = cached_plate
         tracks[0]["is_threat"] = cached_threat
 
-    # Submit non-blocking background OCR at most once every 1.2s per camera
+    # Submit non-blocking background OCR at most once every 0.75s per camera
     if largest_crop is not None and largest_meta is not None:
         last_sub = _LAST_OCR_SUBMIT.get(camera_id, 0.0)
-        if (now - last_sub) >= 1.2:
+        if (now - last_sub) >= 0.75:
             _LAST_OCR_SUBMIT[camera_id] = now
             _OCR_EXECUTOR.submit(
                 _extract_genuine_plate_bg,

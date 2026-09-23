@@ -151,142 +151,102 @@ function App() {
 
   return (
     <div className="sentinel-app-root">
-      {/* Enterprise Header */}
+      {/* Unified Minimal Command Header */}
       <header className="tactical-header">
-        <div className="header-brand">
-          <div className="brand-logo-wrap">
-            <Radio size={20} className="text-cyan animate-pulse" />
-          </div>
-          <div>
-            <div className="brand-title-row">
-              <span className="brand-title">SENTINEL</span>
-              <span className="brand-badge-enterprise">ANPR GRID v2.5</span>
+        <div className="header-left-group">
+          <div className="header-brand">
+            <div className="brand-logo-wrap">
+              <Radio size={16} className="text-cyan" />
             </div>
-            <div className="brand-subtitle">Real-Time Vehicle Recognition &amp; Geospatial Tracking Grid</div>
+            <div>
+              <div className="brand-title-row">
+                <span className="brand-title">SENTINEL</span>
+                <span className="brand-badge-enterprise">GOV-GJ COMMAND</span>
+              </div>
+              <div className="brand-subtitle">Statewide CCTV Telemetry &amp; ANPR Intelligence</div>
+            </div>
           </div>
+
+          {/* Primary Navigation Integrated in Command Bar */}
+          <nav className="tab-navigation">
+            <button
+              className={`tab-btn ${activeTab === 'video' ? 'active' : ''}`}
+              onClick={() => setActiveTab('video')}
+            >
+              <Video size={14} />
+              <span>Video Wall</span>
+              <span className="tab-badge">{cameras.length}</span>
+            </button>
+
+            <button
+              className={`tab-btn ${activeTab === 'map' ? 'active' : ''}`}
+              onClick={() => setActiveTab('map')}
+            >
+              <MapPin size={14} />
+              <span>GIS Map</span>
+              {selectedVehicle && <span className="tab-pill">{selectedVehicle.plate}</span>}
+            </button>
+
+            <button
+              className={`tab-btn ${activeTab === 'alerts' ? 'active' : ''}`}
+              onClick={() => setActiveTab('alerts')}
+            >
+              <ShieldAlert size={14} />
+              <span>Threat Alerts</span>
+              {alerts.length > 0 && <span className="tab-badge badge-threat">{alerts.length}</span>}
+            </button>
+
+            <button
+              className={`tab-btn ${activeTab === 'search' ? 'active' : ''}`}
+              onClick={() => setActiveTab('search')}
+            >
+              <Search size={14} />
+              <span>Vehicle Search</span>
+            </button>
+
+            <button
+              className={`tab-btn ${activeTab === 'watchlist' ? 'active' : ''}`}
+              onClick={() => setActiveTab('watchlist')}
+            >
+              <ListFilter size={14} />
+              <span>Watchlist</span>
+              {watchlist.length > 0 && <span className="tab-count">{watchlist.length}</span>}
+            </button>
+          </nav>
         </div>
 
-        {/* Global Telemetry Bar */}
+        {/* Right Compact Telemetry & Actions */}
         <div className="telemetry-bar">
-          <div className="telemetry-chip">
-            <Radio size={13} className={sseConnected ? 'text-green animate-pulse' : 'text-red'} />
-            <span>Grid Stream: <strong>{sseConnected ? 'LIVE • TCP' : 'CONNECTING'}</strong></span>
+          <div className="telemetry-stat-group">
+            <div className="telemetry-stat">
+              <span className="stat-label">NODES</span>
+              <span className="stat-val">{cameras.length}</span>
+            </div>
+            <div className="telemetry-divider" />
+            <div className="telemetry-stat">
+              <span className="stat-label">OCR LOGS</span>
+              <span className="stat-val text-cyan">{events.length}</span>
+            </div>
+            <div className="telemetry-divider" />
+            <div className="telemetry-stat">
+              <span className="stat-label">ALERTS</span>
+              <span className={`stat-val ${alerts.length > 0 ? 'text-red' : ''}`}>{alerts.length}</span>
+            </div>
           </div>
 
           <div className="telemetry-chip">
-            <Video size={13} className="text-cyan" />
-            <span>Sensors: <strong>{cameras.length} Active</strong></span>
-          </div>
-
-          <div className="telemetry-chip">
-            <ShieldAlert size={13} className={alerts.length > 0 ? 'text-red' : 'text-muted'} />
-            <span>Threats: <strong>{alerts.length}</strong></span>
+            <span className={`status-dot ${sseConnected ? 'dot-online' : 'dot-offline'}`} />
+            <span>{sseConnected ? 'WHEP • GPU ACTIVE' : 'RECONNECTING'}</span>
           </div>
 
           <span className="header-clock">{clock}</span>
 
           <a href="/api/export" download className="btn-export-csv" title="Export Verified ANPR Sightings CSV">
-            <FileSpreadsheet size={13} /> Export CSV
+            <FileSpreadsheet size={13} />
+            <span>Export CSV</span>
           </a>
         </div>
       </header>
-
-      {/* KPI Metric Overview Bar */}
-      <section className="kpi-metric-bar">
-        <div className="kpi-card">
-          <div className="kpi-icon-wrap icon-cyan">
-            <Video size={18} />
-          </div>
-          <div className="kpi-content">
-            <span className="kpi-label">SURVEILLANCE CAMERAS</span>
-            <div className="kpi-value-row">
-              <span className="kpi-val">{cameras.length}</span>
-              <span className="kpi-subval text-green">100% Operational</span>
-            </div>
-          </div>
-        </div>
-
-        <div className="kpi-card">
-          <div className="kpi-icon-wrap icon-emerald">
-            <Eye size={18} />
-          </div>
-          <div className="kpi-content">
-            <span className="kpi-label">VERIFIED DETECTIONS</span>
-            <div className="kpi-value-row">
-              <span className="kpi-val">{events.length}</span>
-              <span className="kpi-subval text-cyan">Real-Time Ingest</span>
-            </div>
-          </div>
-        </div>
-
-        <div className="kpi-card">
-          <div className="kpi-icon-wrap icon-rose">
-            <ShieldAlert size={18} />
-          </div>
-          <div className="kpi-content">
-            <span className="kpi-label">WATCHLIST THREATS</span>
-            <div className="kpi-value-row">
-              <span className="kpi-val text-red">{alerts.length}</span>
-              <span className="kpi-subval text-red">Active Intercepts</span>
-            </div>
-          </div>
-        </div>
-
-        <div className="kpi-card">
-          <div className="kpi-icon-wrap icon-violet">
-            <Cpu size={18} />
-          </div>
-          <div className="kpi-content">
-            <span className="kpi-label">NEURAL INFERENCE</span>
-            <div className="kpi-value-row">
-              <span className="kpi-val">YOLOv8</span>
-              <span className="kpi-subval text-cyan">EasyOCR • 720p HD</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      {/* Main Navigation Tabs */}
-      <nav className="tab-navigation">
-        <button
-          className={`tab-btn ${activeTab === 'video' ? 'active' : ''}`}
-          onClick={() => setActiveTab('video')}
-        >
-          <Video size={15} /> Live Video Wall
-          <span className="tab-badge">{cameras.length}</span>
-        </button>
-
-        <button
-          className={`tab-btn ${activeTab === 'map' ? 'active' : ''}`}
-          onClick={() => setActiveTab('map')}
-        >
-          <MapPin size={15} /> GIS Map View
-          {selectedVehicle && <span className="tab-pill">Tracking: {selectedVehicle.plate}</span>}
-        </button>
-
-        <button
-          className={`tab-btn ${activeTab === 'alerts' ? 'active' : ''}`}
-          onClick={() => setActiveTab('alerts')}
-        >
-          <ShieldAlert size={15} /> Threat Alerts
-          {alerts.length > 0 && <span className="tab-badge badge-threat">{alerts.length}</span>}
-        </button>
-
-        <button
-          className={`tab-btn ${activeTab === 'search' ? 'active' : ''}`}
-          onClick={() => setActiveTab('search')}
-        >
-          <Search size={15} /> Vehicle Search
-        </button>
-
-        <button
-          className={`tab-btn ${activeTab === 'watchlist' ? 'active' : ''}`}
-          onClick={() => setActiveTab('watchlist')}
-        >
-          <ListFilter size={15} /> Watchlist Manager
-          {watchlist.length > 0 && <span className="tab-count">{watchlist.length}</span>}
-        </button>
-      </nav>
 
       {/* Main Viewport */}
       <main className="main-viewport">
@@ -327,20 +287,18 @@ function App() {
         )}
       </main>
 
-      {/* Footer Status Bar */}
+      {/* Minimal Footer Status Bar */}
       <footer className="tactical-footer">
         <div className="footer-left">
           <span className="status-live-pulse"></span>
-          <span>Sentinel Camera Grid Integrator • Gujarat CCTV Network</span>
-          <span className="footer-divider">|</span>
-          <span>Public Gateway: <code>103.250.160.189:8554 (TCP)</code></span>
+          <span>Gujarat Command &amp; Control Network</span>
+          <span className="footer-divider">•</span>
+          <span>Gateway <code>103.250.160.189:8889</code> (WebRTC WHEP)</span>
         </div>
         <div className="footer-right">
-          <span>PTS Monotonic Synchronization Active</span>
+          <span>Engine: <strong>YOLOv8 CUDA (640p) + EasyOCR HSRP</strong></span>
           <span className="footer-divider">•</span>
-          <span>Resolution: <strong>1280x720 HD</strong></span>
-          <span className="footer-divider">•</span>
-          <span className="text-green">All Grid Sensors Operational</span>
+          <span className="text-green">30 Nodes Online</span>
         </div>
       </footer>
     </div>
