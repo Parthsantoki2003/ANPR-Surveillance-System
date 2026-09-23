@@ -8,9 +8,10 @@ from contextlib import asynccontextmanager
 
 import base64
 import urllib.request
-from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, Response, Request
+import shutil
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, Response, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 
 from models.database import Base
@@ -35,12 +36,24 @@ from utils.video_streamer import (
     get_live_camera_sightings,
     CAMERA_SIGHTINGS,
     STREAM_CONFIG,
+    CUSTOM_FEED_SETTINGS,
+    scan_project_custom_videos,
+    set_custom_video_mode,
     set_streamer_dependencies,
     update_streamer_watchlist,
+    is_plate_threat,
+    check_and_alert_existing_sightings_for_plate,
     get_vehicle_model,
     get_plate_model,
     get_ocr_reader,
     detect_vehicles_on_frame_bytes,
+    CAPTURED_VEHICLES_ROOT,
+    CUSTOM_CAPTURED_VEHICLES_ROOT,
+    init_captured_vehicles_folders,
+    list_captured_vehicle_frames,
+    stop_all_camera_feeds,
+    resume_camera_feeds,
+    set_single_feed_mode,
 )
 from db.migrations import run_migrations
 
@@ -312,6 +325,8 @@ async def stream_camera_raw(camera_id: str):
     )
 
 
+_WHEP_HANDSHAKE_LOCK = asyncio.Lock()
+
 def _whep_exchange_sync(whep_url: str, auth_b64: str, sdp_offer: bytes) -> tuple:
     req = urllib.request.Request(
         whep_url,
@@ -331,7 +346,7 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
     """
     Proxies WebRTC WHEP SDP offers from browser <video> directly to the live Sentinel MediaMTX
     WebRTC server (http://103.250.160.189:8889/stream/{camera_id}/whep) with Basic Authentication.
-    Enables zero-lag native 30-60 FPS UDP hardware H.264 video playback in the browser.
+    Serializes handshakes slightly so MediaMTX auth server never rate-limits burst connections.
     """
     sdp_offer = await request.body()
     raw_email = STREAM_CONFIG.get("sentinel_email", "parthsantoki5834@gmail.com")
@@ -343,9 +358,11 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
 
     loop = asyncio.get_running_loop()
     try:
-        status_code, sdp_answer = await loop.run_in_executor(
-            None, _whep_exchange_sync, whep_url, auth_b64, sdp_offer
-        )
+        async with _WHEP_HANDSHAKE_LOCK:
+            status_code, sdp_answer = await loop.run_in_executor(
+                None, _whep_exchange_sync, whep_url, auth_b64, sdp_offer
+            )
+            await asyncio.sleep(0.12)
         return Response(content=sdp_answer, status_code=status_code, media_type="application/sdp")
     except Exception as e:
         logger.warning(f"WebRTC WHEP signaling notice for {camera_id}: {e}")
@@ -353,14 +370,15 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
 
 
 @app.post("/api/cameras/{camera_id}/detect", tags=["Cameras"])
-async def camera_realtime_yolo_detect(camera_id: str, request: Request):
+async def camera_realtime_yolo_detect(camera_id: str, request: Request, source: str = "auto"):
     """
-    Real-time Ultralytics YOLOv8 vehicle detection & body style classification on a live frame
-    captured from the browser's WebRTC stream. Runs in ~12ms on CUDA:0.
+    Real-time Ultralytics YOLOv8 vehicle detection & body style classification on a live or custom video frame.
+    Routes custom video captures into `c:\\Hackathon\\custom_feeds\\cam_custom_feed\\cam01..cam10 + cam-live`.
     """
     raw_bytes = await request.body()
+    is_custom = str(source or "").lower() == "custom"
     loop = asyncio.get_running_loop()
-    tracks = await loop.run_in_executor(None, detect_vehicles_on_frame_bytes, camera_id, raw_bytes)
+    tracks = await loop.run_in_executor(None, detect_vehicles_on_frame_bytes, camera_id, raw_bytes, is_custom)
     return {"camera_id": camera_id, "tracks": tracks}
 
 
@@ -370,15 +388,159 @@ async def stream_camera_video(camera_id: str):
     Direct hardware-accelerated MP4 CCTV video stream.
     Enables native HTML5 <video> GPU decoding for butter-smooth 60 FPS playback.
     """
-    from fastapi.responses import FileResponse
     from utils.video_streamer import CAMERA_VIDEO_MAP
-    rel_path = CAMERA_VIDEO_MAP.get(camera_id, "backend/assets/cars.mp4")
+    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    rel_path = CUSTOM_FEED_SETTINGS["camera_videos"].get(camera_id) or (
+        CUSTOM_FEED_SETTINGS.get("default_video") if CUSTOM_FEED_SETTINGS.get("enabled") else None
+    ) or CAMERA_VIDEO_MAP.get(camera_id, "backend/assets/cars.mp4")
     if rel_path == "webcam":
         rel_path = "backend/assets/cars.mp4"
-    full_path = os.path.abspath(rel_path)
+    full_path = rel_path if os.path.isabs(rel_path) else os.path.abspath(os.path.join(base_dir, rel_path))
     if not os.path.exists(full_path):
-        full_path = os.path.abspath("backend/assets/cars.mp4")
+        full_path = os.path.abspath(os.path.join(base_dir, "backend/assets/cars.mp4"))
     return FileResponse(full_path, media_type="video/mp4")
+
+
+@app.get("/api/custom-feeds", tags=["Custom Feeds"])
+async def list_custom_project_feeds():
+    """
+    Lists all video files placed inside the project (`custom_feeds/`, `demos/`, `backend/assets/`)
+    along with the active Custom Video Mode state.
+    """
+    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    custom_dir = os.path.join(base_dir, "custom_feeds")
+    os.makedirs(custom_dir, exist_ok=True)
+    videos = scan_project_custom_videos()
+    return {
+        "enabled": bool(CUSTOM_FEED_SETTINGS.get("enabled")),
+        "default_video": CUSTOM_FEED_SETTINGS.get("default_video", ""),
+        "camera_videos": dict(CUSTOM_FEED_SETTINGS.get("camera_videos", {})),
+        "project_folder": custom_dir,
+        "videos": videos,
+    }
+
+
+@app.post("/api/custom-feeds/select", tags=["Custom Feeds"])
+async def select_custom_project_feed(payload: dict):
+    """
+    Enable/disable Custom Project Video Mode or assign a project video to a camera (or all cameras).
+    """
+    enabled = payload.get("enabled", CUSTOM_FEED_SETTINGS.get("enabled", False))
+    default_video = payload.get("default_video")
+    camera_id = payload.get("camera_id")
+    video_path = payload.get("video_path")
+    apply_all = bool(payload.get("apply_all", False))
+
+    if apply_all and video_path is not None:
+        default_video = video_path
+        CUSTOM_FEED_SETTINGS["camera_videos"].clear()
+
+    state = set_custom_video_mode(
+        enabled=bool(enabled),
+        default_video=default_video,
+        camera_id=camera_id,
+        video_path=video_path,
+    )
+    return {
+        "status": "ok",
+        **state,
+        "videos": scan_project_custom_videos(),
+    }
+
+
+@app.post("/api/custom-feeds/upload", tags=["Custom Feeds"])
+async def upload_custom_project_video(request: Request, filename: str = "custom_feed.mp4"):
+    """
+    Uploads a user video file directly into `c:\\Hackathon\\custom_feeds\\` inside the project
+    and makes it immediately available for the ANPR + Watchlist pipeline.
+    """
+    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    custom_dir = os.path.join(base_dir, "custom_feeds")
+    os.makedirs(custom_dir, exist_ok=True)
+
+    safe_name = os.path.basename(filename or f"custom_feed_{int(datetime.now().timestamp())}.mp4")
+    ext = os.path.splitext(safe_name)[1].lower()
+    if ext not in {".mp4", ".mov", ".avi", ".mkv", ".webm"}:
+        safe_name += ".mp4"
+
+    target_path = os.path.join(custom_dir, safe_name)
+    with open(target_path, "wb") as out_f:
+        async for chunk in request.stream():
+            if chunk:
+                out_f.write(chunk)
+
+    rel_p = f"custom_feeds/{safe_name}"
+    logger.info(f"🎬 Saved user project video to {target_path}")
+    return {
+        "status": "uploaded",
+        "filename": safe_name,
+        "rel_path": rel_p,
+        "stream_url": f"/api/custom-feeds/stream?path={rel_p}",
+        "videos": scan_project_custom_videos(),
+    }
+
+
+@app.api_route("/api/custom-feeds/stream", methods=["GET", "HEAD"], tags=["Custom Feeds"])
+async def stream_custom_project_video(path: str):
+    """
+    Streams a chosen project video file with HTTP Range support for smooth 60 FPS <video> playback.
+    """
+    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    clean_rel = path.lstrip("/\\")
+    cand_path = os.path.abspath(os.path.join(base_dir, clean_rel))
+    if not cand_path.startswith(base_dir) or not os.path.exists(cand_path):
+        cand_path = os.path.abspath(os.path.join(base_dir, "backend/assets/cars.mp4"))
+    return FileResponse(cand_path, media_type="video/mp4")
+
+
+@app.get("/api/captures", tags=["Captured Frames"])
+async def get_captured_vehicle_frames(camera_id: str = "all", limit: int = 80, source: str = "live"):
+    """
+    Returns either:
+    - `source='live'`: 30 live camera folders (`cam01`..`cam30` + `cam-live`) in `c:\\Hackathon\\captured_vehicles\\`
+    - `source='custom'`: 10 custom video folders (`cam01`..`cam10` + `cam-live`) in `c:\\Hackathon\\custom_feeds\\cam_custom_feed\\`
+    """
+    return list_captured_vehicle_frames(camera_id=camera_id, limit=limit, source=source)
+
+
+@app.get("/api/captures/image", tags=["Captured Frames"])
+async def get_captured_vehicle_image(camera_id: str, filename: str, source: str = "live"):
+    """
+    Serves a captured vehicle/plate composite image from either `captured_vehicles` or `custom_feeds/cam_custom_feed`.
+    """
+    safe_cam = os.path.basename(camera_id)
+    safe_file = os.path.basename(filename)
+    root_dir = CUSTOM_CAPTURED_VEHICLES_ROOT if str(source or "live").lower() == "custom" else CAPTURED_VEHICLES_ROOT
+    img_path = os.path.abspath(os.path.join(root_dir, safe_cam, safe_file))
+    if not img_path.startswith(os.path.abspath(root_dir)) or not os.path.exists(img_path):
+        raise HTTPException(status_code=404, detail="Capture image not found")
+    return FileResponse(img_path, media_type="image/jpeg")
+
+
+@app.post("/api/feeds/stop-all", tags=["Feed Controls"])
+async def api_stop_all_feeds():
+    """Immediately stops all live and custom video camera feeds and pauses background AI inference."""
+    return stop_all_camera_feeds()
+
+
+@app.post("/api/feeds/resume", tags=["Feed Controls"])
+async def api_resume_feeds(camera_id: Optional[str] = None, payload: Optional[dict] = None):
+    """Resumes live/custom camera feeds (optionally locking to a single camera feed)."""
+    single_cam = camera_id or (payload or {}).get("single_camera_id") or (payload or {}).get("camera_id")
+    return resume_camera_feeds(single_camera_id=single_cam)
+
+
+@app.post("/api/feeds/single-mode", tags=["Feed Controls"])
+async def api_set_single_feed_mode(
+    enabled: bool = True,
+    camera_id: Optional[str] = None,
+    payload: Optional[dict] = None,
+):
+    """Toggles Single Feed Only mode and stops all other background camera workers."""
+    eff_enabled = enabled if payload is None or "enabled" not in payload else bool(payload.get("enabled"))
+    eff_cam = camera_id or (payload or {}).get("camera_id")
+    return set_single_feed_mode(enabled=eff_enabled, camera_id=eff_cam)
+
 
 @app.get("/api/cameras/{camera_id}/events", tags=["Cameras"])
 async def get_camera_sightings(camera_id: str, limit: int = 50):
@@ -388,6 +550,7 @@ async def get_camera_sightings(camera_id: str, limit: int = 50):
     """
     return get_live_camera_sightings(camera_id, limit=limit)
 
+
 @app.get("/api/events", tags=["Ingest"])
 async def get_recent_sightings(limit: int = 50):
     """Retrieve the latest genuine live OCR vehicle detections across all cameras in the grid."""
@@ -395,7 +558,12 @@ async def get_recent_sightings(limit: int = 50):
     for cam, dq in CAMERA_SIGHTINGS.items():
         all_live.extend(list(dq))
     all_live.sort(key=lambda x: x.get("detected_at", ""), reverse=True)
-    clean_live = [{k: v for k, v in item.items() if k != "_ts"} for item in all_live]
+    clean_live = []
+    for item in all_live:
+        d = {k: v for k, v in item.items() if k != "_ts"}
+        if not d.get("is_threat") and is_plate_threat(d.get("plate_number", "")):
+            d["is_threat"] = True
+        clean_live.append(d)
     return clean_live[:limit]
 
 # ==============================================================================
@@ -571,11 +739,12 @@ async def list_watchlist():
 
 @app.post("/api/watchlist", response_model=WatchlistResponse, tags=["Watchlist"])
 async def add_to_watchlist(entry: WatchlistEntry):
-    """Add a license plate to the watchlist and synchronize with Redis hot cache."""
+    """Add a license plate to the watchlist, synchronize with Redis hot cache, and scan live sightings."""
     saved = await db.add_watchlist_entry(entry)
-    await redis_cache.add_to_set("watchlist", entry.plate_number)
-    update_streamer_watchlist(entry.plate_number, True)
-    logger.info(f"Target plate [{entry.plate_number}] added to watchlist with severity {entry.severity}")
+    await redis_cache.add_to_set("watchlist", saved.plate_number)
+    update_streamer_watchlist(saved.plate_number, True)
+    await check_and_alert_existing_sightings_for_plate(saved.plate_number)
+    logger.info(f"Target plate [{saved.plate_number}] added to watchlist with severity {entry.severity}")
     return saved
 
 @app.delete("/api/watchlist/{plate}", tags=["Watchlist"])

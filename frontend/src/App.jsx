@@ -77,13 +77,39 @@ function App() {
     }
   }
 
-  // 4. Fetch Real Alert History
+  const [liveToastAlert, setLiveToastAlert] = useState(null)
+  const seenAlertIdsRef = useRef(new Set())
+  const initializedAlertsRef = useRef(false)
+
+  // 4. Fetch Real Alert History & detect new watchlist hits
   const fetchAlertHistory = async () => {
     try {
-      const res = await fetch('/api/alerts/history')
+      const res = await fetch('/api/alerts/history?limit=100')
       if (res.ok) {
         const data = await res.json()
-        setAlerts(data)
+        if (Array.isArray(data)) {
+          if (!initializedAlertsRef.current) {
+            data.forEach(a => { if (a.id) seenAlertIdsRef.current.add(String(a.id)) })
+            initializedAlertsRef.current = true
+          } else {
+            for (const a of data) {
+              const aid = String(a.id || `${a.plate_number}-${a.created_at}`)
+              if (!seenAlertIdsRef.current.has(aid)) {
+                seenAlertIdsRef.current.add(aid)
+                setLiveToastAlert(a)
+              }
+            }
+          }
+          setAlerts(prev => {
+            const byId = new Map()
+            ;[...data, ...prev].forEach(item => {
+              if (!item) return
+              const k = String(item.id || `${item.plate_number}-${item.camera_id}-${item.created_at}`)
+              if (!byId.has(k)) byId.set(k, item)
+            })
+            return Array.from(byId.values()).slice(0, 100)
+          })
+        }
       }
     } catch (err) {
       // ignore
@@ -103,13 +129,15 @@ function App() {
     fetchAlertHistory()
 
     const camTimer = setInterval(fetchCameras, 20000)
-    const wlTimer = setInterval(fetchWatchlist, 10000)
-    const evtTimer = setInterval(fetchEvents, 5000)
+    const wlTimer = setInterval(fetchWatchlist, 6000)
+    const evtTimer = setInterval(fetchEvents, 3000)
+    const alertTimer = setInterval(fetchAlertHistory, 2500)
 
     return () => {
       clearInterval(camTimer)
       clearInterval(wlTimer)
       clearInterval(evtTimer)
+      clearInterval(alertTimer)
     }
   }, [])
 
@@ -125,7 +153,13 @@ function App() {
           try {
             const newAlert = JSON.parse(event.data)
             if (newAlert && newAlert.plate_number) {
-              setAlerts(prev => [newAlert, ...prev].slice(0, 100))
+              const aid = String(newAlert.id || `${newAlert.plate_number}-${newAlert.created_at}`)
+              seenAlertIdsRef.current.add(aid)
+              setLiveToastAlert(newAlert)
+              setAlerts(prev => {
+                const exists = prev.some(p => String(p.id) === String(newAlert.id))
+                return exists ? prev : [newAlert, ...prev].slice(0, 100)
+              })
             }
           } catch (e) {
             // Heartbeat
@@ -248,6 +282,98 @@ function App() {
         </div>
       </header>
 
+      {/* Live Watchlist Threat Intercept Toast Banner */}
+      {liveToastAlert && (
+        <div
+          style={{
+            background: 'linear-gradient(90deg, rgba(185, 28, 28, 0.96), rgba(127, 29, 29, 0.96))',
+            borderBottom: '1px solid #f87171',
+            padding: '7px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            color: '#fff',
+            fontSize: '12.5px',
+            zIndex: 999,
+            boxShadow: '0 4px 16px rgba(239, 68, 68, 0.35)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <ShieldAlert size={16} />
+            <strong>WATCHLIST THREAT DETECTED:</strong>
+            <span
+              style={{
+                background: '#090d16',
+                color: '#fca5a5',
+                border: '1px solid #ef4444',
+                padding: '2px 8px',
+                borderRadius: '4px',
+                fontFamily: '"JetBrains Mono", monospace',
+                fontWeight: 700,
+              }}
+            >
+              {liveToastAlert.plate_number}
+            </span>
+            <span>
+              at Camera <strong>{String(liveToastAlert.camera_id || '').toUpperCase()}</strong> ({liveToastAlert.severity || 'HIGH'})
+            </span>
+            <span style={{ opacity: 0.88 }}>{liveToastAlert.message}</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <button
+              onClick={() => {
+                setActiveTab('alerts')
+                setLiveToastAlert(null)
+              }}
+              style={{
+                background: '#fff',
+                color: '#991b1b',
+                border: 'none',
+                borderRadius: '4px',
+                padding: '4px 10px',
+                fontSize: '11.5px',
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              View in Threat Alerts
+            </button>
+            <button
+              onClick={() => {
+                handleSelectVehicle({ plate: liveToastAlert.plate_number })
+                setLiveToastAlert(null)
+              }}
+              style={{
+                background: 'rgba(0,0,0,0.35)',
+                color: '#fff',
+                border: '1px solid rgba(255,255,255,0.35)',
+                borderRadius: '4px',
+                padding: '4px 10px',
+                fontSize: '11.5px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              Trace GIS Route
+            </button>
+            <button
+              onClick={() => setLiveToastAlert(null)}
+              style={{
+                background: 'transparent',
+                color: '#fecaca',
+                border: 'none',
+                fontSize: '14px',
+                cursor: 'pointer',
+                padding: '2px 6px',
+              }}
+              title="Dismiss"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Main Viewport */}
       <main className="main-viewport">
         {activeTab === 'map' && (
@@ -264,8 +390,10 @@ function App() {
         {activeTab === 'video' && (
           <VideoWall
             cameras={cameras}
+            watchlist={watchlist}
             onSelectVehicle={handleSelectVehicle}
             onRefreshCameras={fetchCameras}
+            onAlertTriggered={fetchAlertHistory}
           />
         )}
 
@@ -283,7 +411,7 @@ function App() {
         )}
 
         {activeTab === 'watchlist' && (
-          <WatchlistManager />
+          <WatchlistManager onWatchlistUpdated={() => { fetchWatchlist(); fetchAlertHistory() }} />
         )}
       </main>
 

@@ -112,8 +112,10 @@ class Database:
 
     async def add_watchlist_entry(self, entry: WatchlistEntry) -> WatchlistResponse:
         """Add or update plate in watchlist"""
+        import re
         async with self.session_maker() as session:
-            plate = entry.plate_number.strip().upper()
+            raw_p = entry.plate_number.strip().upper()
+            plate = re.sub(r"[^A-Z0-9]", "", raw_p) or raw_p
             stmt = select(Watchlist).where(Watchlist.plate_number == plate)
             result = await session.execute(stmt)
             existing = result.scalar_one_or_none()
@@ -138,9 +140,11 @@ class Database:
 
     async def remove_watchlist_entry(self, plate: str) -> bool:
         """Remove plate from watchlist"""
+        import re
         async with self.session_maker() as session:
-            plate_clean = plate.strip().upper()
-            stmt = delete(Watchlist).where(Watchlist.plate_number == plate_clean)
+            raw_p = plate.strip().upper()
+            plate_clean = re.sub(r"[^A-Z0-9]", "", raw_p) or raw_p
+            stmt = delete(Watchlist).where(Watchlist.plate_number.in_([raw_p, plate_clean]))
             res = await session.execute(stmt)
             await session.commit()
             return res.rowcount > 0
@@ -154,11 +158,25 @@ class Database:
             return [WatchlistResponse.model_validate(i) for i in items]
 
     async def is_plate_in_watchlist(self, plate: str) -> Optional[Watchlist]:
-        """Check if plate exists in watchlist table"""
+        """Check if plate exists in watchlist table (with normalized alphanumeric matching)"""
+        import re
+        if not plate:
+            return None
+        raw_p = plate.strip().upper()
+        norm_p = re.sub(r"[^A-Z0-9]", "", raw_p)
         async with self.session_maker() as session:
-            stmt = select(Watchlist).where(Watchlist.plate_number == plate.strip().upper())
+            stmt = select(Watchlist).where(Watchlist.plate_number.in_([raw_p, norm_p]))
             result = await session.execute(stmt)
-            return result.scalar_one_or_none()
+            found = result.scalar_one_or_none()
+            if found:
+                return found
+            # Fallback: scan watchlist for normalized equality
+            all_stmt = select(Watchlist)
+            all_res = await session.execute(all_stmt)
+            for item in all_res.scalars().all():
+                if re.sub(r"[^A-Z0-9]", "", (item.plate_number or "").upper()) == norm_p:
+                    return item
+            return None
 
     async def create_alert(self, alert_data: AlertCreate) -> AlertResponse:
         """Record an alert in the database"""

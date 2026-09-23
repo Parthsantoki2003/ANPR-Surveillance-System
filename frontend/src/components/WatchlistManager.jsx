@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { ShieldCheck, Plus, Trash2, AlertTriangle, CheckCircle, RefreshCw } from 'lucide-react'
 
-function WatchlistManager() {
+function WatchlistManager({ onWatchlistUpdated }) {
   const [watchlist, setWatchlist] = useState([])
   const [plate, setPlate] = useState('')
   const [severity, setSeverity] = useState('HIGH')
@@ -27,7 +27,7 @@ function WatchlistManager() {
 
   const handleAdd = async (e) => {
     e.preventDefault()
-    const cleanPlate = plate.trim().toUpperCase()
+    const cleanPlate = plate.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()
     if (!cleanPlate) return
 
     setLoading(true)
@@ -46,10 +46,11 @@ function WatchlistManager() {
       })
 
       if (res.ok) {
-        setStatusMsg({ type: 'success', text: `Target [${cleanPlate}] added to hot watchlist.` })
+        setStatusMsg({ type: 'success', text: `Target [${cleanPlate}] added to hot watchlist & live feeds scanned.` })
         setPlate('')
         setReason('')
         fetchWatchlist()
+        if (onWatchlistUpdated) onWatchlistUpdated()
       } else {
         setStatusMsg({ type: 'error', text: 'Failed to add plate to watchlist.' })
       }
@@ -70,6 +71,7 @@ function WatchlistManager() {
       if (res.ok) {
         setStatusMsg({ type: 'success', text: `Target [${plateNumber}] cleared from watchlist.` })
         fetchWatchlist()
+        if (onWatchlistUpdated) onWatchlistUpdated()
       }
     } catch (err) {
       console.error('Failed to remove plate:', err)
