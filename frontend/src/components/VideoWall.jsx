@@ -310,8 +310,8 @@ export function RealTimeAICanvasPlayer({
     let nextTimer = null
     detectInFlightRef.current = false
     const isHdPass = Boolean(highResCapture || customVideoSrc)
-    const capW = isHdPass ? 960 : 640
-    const capH = isHdPass ? 540 : 360
+    const capW = isHdPass ? 768 : 576
+    const capH = isHdPass ? 432 : 324
     if (!offscreenRef.current || offscreenRef.current.width !== capW) {
       const off = document.createElement('canvas')
       off.width = capW
@@ -599,12 +599,12 @@ export function RealTimeAICanvasPlayer({
             } finally {
               detectInFlightRef.current = false
               if (!cancelled && !paused && !pauseDetection) {
-                scheduleNextPass(highResCapture ? 10 : 55)
+                scheduleNextPass(highResCapture ? 12 : 140)
               }
             }
           },
           'image/jpeg',
-          0.82
+          0.75
         )
       } catch (e) {
         detectInFlightRef.current = false
@@ -970,10 +970,12 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   useEffect(() => {
     fetchCapturedFrames(selectedCaptureCam, captureSourceMode)
     const capInterval = setInterval(() => {
-      fetchCapturedFrames(selectedCaptureCam, captureSourceMode)
-    }, 4000)
+      if (!allFeedsStopped) {
+        fetchCapturedFrames(selectedCaptureCam, captureSourceMode)
+      }
+    }, showCapturesModal ? 1000 : 1800)
     return () => clearInterval(capInterval)
-  }, [selectedCaptureCam, captureSourceMode])
+  }, [selectedCaptureCam, captureSourceMode, showCapturesModal, allFeedsStopped])
 
   const applyCustomFeedSelection = async ({ enabled, default_video, camera_id, video_path, apply_all = false }) => {
     try {
@@ -1187,8 +1189,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     if (!inspectedCamId || !Array.isArray(vehicles) || vehicles.length === 0) return
 
     const now = Date.now()
-    // Append distinct real detected vehicles to the camera's live session log every ~1.1s
-    if (now - lastCaptureTimeRef.current >= 1100) {
+    // Append distinct real detected vehicles to the camera's live session log every ~220ms (instant UI response)
+    if (now - lastCaptureTimeRef.current >= 220) {
       lastCaptureTimeRef.current = now
       setCapturedSessionLog(prev => {
         const existing = prev[inspectedCamId] || []
