@@ -523,7 +523,8 @@ async def get_captured_vehicle_frames(camera_id: str = "all", limit: int = 80, s
     - `source='live'`: 30 live camera folders (`cam01`..`cam30` + `cam-live`) in `c:\\Hackathon\\captured_vehicles\\`
     - `source='custom'`: 10 custom video folders (`cam01`..`cam10` + `cam-live`) in `c:\\Hackathon\\custom_feeds\\cam_custom_feed\\`
     """
-    return list_captured_vehicle_frames(camera_id=camera_id, limit=limit, source=source)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, list_captured_vehicle_frames, camera_id, limit, source)
 
 
 @app.get("/api/captures/image", tags=["Captured Frames"])

@@ -116,6 +116,13 @@ services:
       - ./backend:/app
       - ./custom_feeds:/custom_feeds
       - ./captured_vehicles:/captured_vehicles
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
   # React Frontend Dashboard (Nginx Reverse Proxy + SPA)
   frontend:

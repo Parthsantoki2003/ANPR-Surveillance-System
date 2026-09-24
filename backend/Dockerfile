@@ -12,14 +12,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install lightweight CPU PyTorch (~185 MB) by default instead of 3.5 GB of Linux CUDA wheels
-# (Override with `--build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/cu121` for NVIDIA Container Toolkit GPU builds)
-ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
+# Install CUDA 12.1 PyTorch (cu121) so YOLOv8 + License Plate Detector + EasyOCR run on NVIDIA GPU in Docker
+ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cu121
 RUN pip install --no-cache-dir torch torchvision --index-url ${TORCH_INDEX_URL}
 
-# Install remaining python dependencies
+# Install remaining python dependencies + ONNX Runtime GPU for FastPlateOCR & RapidOCR
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt onnxruntime-gpu
 
 # Copy backend application code (141 MB including YOLO weights & sample CCTV assets)
 COPY . .
