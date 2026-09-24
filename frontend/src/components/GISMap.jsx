@@ -16,7 +16,7 @@ L.Icon.Default.mergeOptions({
 // Custom camera marker icon (tactical dark theme)
 const cameraIcon = new L.DivIcon({
   className: 'custom-cam-marker',
-  html: `<div style="background-color: #0284c7; border: 2px solid #ffffff; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 14px rgba(2, 132, 199, 0.9); cursor: pointer;">
+  html: `<div style="background-color: #4f46e5; border: 2px solid #ffffff; width: 30px; height: 30px; border-radius: 50%; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 14px rgba(2, 132, 199, 0.9); cursor: pointer;">
           <span style="font-size: 14px; line-height: 1;">📷</span>
          </div>`,
   iconSize: [30, 30],
@@ -26,14 +26,14 @@ const cameraIcon = new L.DivIcon({
 
 // Custom tactical radar vehicle icon for live terminal position
 const createVehicleLiveIcon = (plate, isThreat) => {
-  const bg = isThreat ? '#ef4444' : '#38bdf8'
-  const glow = isThreat ? 'rgba(239, 68, 68, 0.8)' : 'rgba(56, 189, 248, 0.8)'
+  const bg = isThreat ? '#ef4444' : '#818cf8'
+  const glow = isThreat ? 'rgba(239, 68, 68, 0.8)' : 'rgba(129, 140, 248, 0.8)'
   return new L.DivIcon({
     className: 'custom-vehicle-radar-marker',
     html: `
       <div style="position: relative; display: flex; flex-direction: column; align-items: center;">
         <div style="
-          background: #0f172a;
+          background: #12151c;
           border: 1px solid ${bg};
           color: ${bg};
           font-family: monospace;
@@ -535,7 +535,7 @@ function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, o
             <Polyline
               positions={coordinates}
               pathOptions={{
-                color: isThreat ? '#ef4444' : '#38bdf8',
+                color: isThreat ? '#ef4444' : '#818cf8',
                 weight: 5,
                 opacity: 0.9,
                 dashArray: '10, 8',
@@ -553,8 +553,8 @@ function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, o
                   center={coord}
                   radius={isLast ? 9 : 6}
                   pathOptions={{
-                    color: isLast ? (isThreat ? '#ef4444' : '#38bdf8') : '#ffffff',
-                    fillColor: isThreat ? '#ef4444' : '#38bdf8',
+                    color: isLast ? (isThreat ? '#ef4444' : '#818cf8') : '#ffffff',
+                    fillColor: isThreat ? '#ef4444' : '#818cf8',
                     fillOpacity: 1,
                   }}
                 >

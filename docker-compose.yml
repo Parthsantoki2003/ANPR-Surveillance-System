@@ -93,13 +93,17 @@ services:
     restart: unless-stopped
     ports:
       - "8000:8000"
+    env_file:
+      - ./backend/.env
     environment:
       DATABASE_URL: postgresql+asyncpg://sentinel_user:sentinel_pass@postgres:5432/sentinel
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       REDIS_URL: redis://redis:6379/0
-      ELASTICSEARCH_URL: http://elasticsearch:9200
-      SENTINEL_EMAIL: ${SENTINEL_EMAIL:-operator%40sentinel.corp}
-      SENTINEL_PASSWORD: ${SENTINEL_PASSWORD:-secret}
+      ELASTICSEARCH_URL: http://elasticsearch:9000
+      ANPR_ENGINE_MODE: ${ANPR_ENGINE_MODE:-hybrid}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      SENTINEL_EMAIL: ${SENTINEL_EMAIL:-parthsantoki5834%40gmail.com}
+      SENTINEL_PASSWORD: ${SENTINEL_PASSWORD:-9D4P-2WNN-ZFG2}
       SENTINEL_IP: ${SENTINEL_IP:-103.250.160.189}
       SENTINEL_HLS_HOST: ${SENTINEL_HLS_HOST:-https://cctv.corp8.cloud}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -110,8 +114,10 @@ services:
         condition: service_healthy
     volumes:
       - ./backend:/app
+      - ./custom_feeds:/custom_feeds
+      - ./captured_vehicles:/captured_vehicles
 
-  # React Frontend Dashboard
+  # React Frontend Dashboard (Nginx Reverse Proxy + SPA)
   frontend:
     build:
       context: ./frontend
@@ -120,8 +126,6 @@ services:
     restart: unless-stopped
     ports:
       - "3000:3000"
-    environment:
-      REACT_APP_API_URL: http://localhost:8000
     depends_on:
       - backend
 

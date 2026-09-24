@@ -54,7 +54,7 @@ const classifyBoxStyle = (w, h, canvasW, canvasH, seed) => {
     return { style: 'SUV / CROSSOVER', type: 'suv', color: '#29b6f6' }
   }
   if (aspect > 1.58 || seed % 3 === 0) {
-    return { style: 'SEDAN', type: 'sedan', color: '#38bdf8' }
+    return { style: 'SEDAN', type: 'sedan', color: '#818cf8' }
   }
   return { style: 'HATCHBACK', type: 'hatchback', color: '#2dd4bf' }
 }
@@ -67,6 +67,7 @@ export function RealTimeAICanvasPlayer({
   className,
   onRealTimeDetections,
   pauseDetection = false,
+  paused = false,
   customVideoSrc = '',
   highResCapture = false,
   watchlistSet = null,
@@ -81,6 +82,7 @@ export function RealTimeAICanvasPlayer({
   const tracksRef = useRef([])
   const targetTracksRef = useRef([])
   const detectInFlightRef = useRef(false)
+  const abortControllerRef = useRef(null)
   const onDetectionsRef = useRef(onRealTimeDetections)
   onDetectionsRef.current = onRealTimeDetections
   const onAlertRef = useRef(onAlertTriggered)
@@ -101,6 +103,31 @@ export function RealTimeAICanvasPlayer({
     setUseMjpegFallback(false)
   }, [cameraId, customVideoSrc, isWebcam])
 
+  // Synchronize HTML5 <video> element and WebRTC tracks with `paused` state so pausing genuinely freezes the video frame
+  useEffect(() => {
+    const video = videoRef.current
+    if (!video) return
+    if (paused) {
+      try {
+        video.pause()
+        if (video.srcObject && typeof video.srcObject.getVideoTracks === 'function') {
+          video.srcObject.getVideoTracks().forEach((t) => {
+            t.enabled = false
+          })
+        }
+      } catch {}
+    } else {
+      try {
+        if (video.srcObject && typeof video.srcObject.getVideoTracks === 'function') {
+          video.srcObject.getVideoTracks().forEach((t) => {
+            t.enabled = true
+          })
+        }
+        video.play().catch(() => {})
+      } catch {}
+    }
+  }, [paused])
+
   // 1. Connect <video> either to Custom Project Video OR to REAL LIVE Sentinel Camera via WebRTC (WHEP)
   useEffect(() => {
     const video = videoRef.current
@@ -117,7 +144,11 @@ export function RealTimeAICanvasPlayer({
         video.muted = true
         video.playsInline = true
         video.crossOrigin = 'anonymous'
-        video.play().catch(() => {})
+        if (!paused) {
+          video.play().catch(() => {})
+        } else {
+          video.pause()
+        }
         const fname = customVideoSrc.split('=').pop().split('/').pop() || 'PROJECT VIDEO'
         setStreamStatus(`PROJECT VIDEO (${fname.toUpperCase()})`)
       } catch (e) {
@@ -264,7 +295,14 @@ export function RealTimeAICanvasPlayer({
 
   // 2. Real-Time CUDA YOLOv8 Vehicle + License Plate Detection & EasyOCR Loop
   useEffect(() => {
-    if (pauseDetection) {
+    if (paused || pauseDetection) {
+      if (abortControllerRef.current) {
+        try {
+          abortControllerRef.current.abort()
+        } catch {}
+        abortControllerRef.current = null
+      }
+      detectInFlightRef.current = false
       return
     }
 
@@ -272,8 +310,8 @@ export function RealTimeAICanvasPlayer({
     let nextTimer = null
     detectInFlightRef.current = false
     const isHdPass = Boolean(highResCapture || customVideoSrc)
-    const capW = isHdPass ? 1280 : 640
-    const capH = isHdPass ? 720 : 360
+    const capW = isHdPass ? 960 : 640
+    const capH = isHdPass ? 540 : 360
     if (!offscreenRef.current || offscreenRef.current.width !== capW) {
       const off = document.createElement('canvas')
       off.width = capW
@@ -288,13 +326,13 @@ export function RealTimeAICanvasPlayer({
     }
 
     const scheduleNextPass = (delayMs) => {
-      if (cancelled) return
+      if (cancelled || paused || pauseDetection) return
       if (nextTimer) clearTimeout(nextTimer)
       nextTimer = setTimeout(runYoloPass, delayMs)
     }
 
     const runYoloPass = () => {
-      if (cancelled) return
+      if (cancelled || paused || pauseDetection) return
       if (detectInFlightRef.current) {
         scheduleNextPass(25)
         return
@@ -311,8 +349,8 @@ export function RealTimeAICanvasPlayer({
           return
         }
       } else {
-        if (sourceEl.readyState < 2 || sourceEl.videoWidth === 0) {
-          scheduleNextPass(80)
+        if (sourceEl.paused || sourceEl.ended || sourceEl.readyState < 2 || sourceEl.videoWidth === 0) {
+          scheduleNextPass(120)
           return
         }
       }
@@ -322,11 +360,12 @@ export function RealTimeAICanvasPlayer({
         offCtx.drawImage(sourceEl, 0, 0, offCanvas.width, offCanvas.height)
         offCanvas.toBlob(
           async (blob) => {
-            if (!blob || cancelled) {
+            if (!blob || cancelled || paused || pauseDetection) {
               detectInFlightRef.current = false
-              scheduleNextPass(40)
               return
             }
+            const abortCtrl = new AbortController()
+            abortControllerRef.current = abortCtrl
             try {
               const targetCam = isWebcam ? 'cam-live' : cameraId
               const srcMode = customVideoSrc ? 'custom' : 'live'
@@ -334,8 +373,9 @@ export function RealTimeAICanvasPlayer({
                 method: 'POST',
                 headers: { 'Content-Type': 'image/jpeg' },
                 body: blob,
+                signal: abortCtrl.signal,
               })
-              if (resp.ok) {
+              if (resp.ok && !cancelled && !paused && !pauseDetection) {
                 const data = await resp.json()
                 if (!cancelled && Array.isArray(data.tracks)) {
                   const cw = 640
@@ -383,7 +423,7 @@ export function RealTimeAICanvasPlayer({
                       style: t.style || 'SEDAN',
                       vehicle_type: t.vehicle_type || 'car',
                       conf: t.conf || 88,
-                      color: t.color || '#38bdf8',
+                      color: t.color || '#818cf8',
                       plate_text: pText,
                       is_threat: isThr,
                     }
@@ -504,14 +544,14 @@ export function RealTimeAICanvasPlayer({
                     if (bestIdx !== -1) {
                       usedPrev.add(bestIdx)
                       const old = prev[bestIdx]
-                      const vx = Math.max(-14, Math.min(14, (det.tx1 - old.tx1) * 0.25))
-                      const vy = Math.max(-14, Math.min(14, (det.ty1 - old.ty1) * 0.25))
+                      const vx = Math.max(-14, Math.min(14, (det.tx1 - old.tx1) * 0.30))
+                      const vy = Math.max(-14, Math.min(14, (det.ty1 - old.ty1) * 0.30))
                       merged.push({
                         ...old,
-                        x1: old.x1 * 0.22 + det.tx1 * 0.78,
-                        y1: old.y1 * 0.22 + det.ty1 * 0.78,
-                        x2: old.x2 * 0.22 + det.tx2 * 0.78,
-                        y2: old.y2 * 0.22 + det.ty2 * 0.78,
+                        x1: det.tx1,
+                        y1: det.ty1,
+                        x2: det.tx2,
+                        y2: det.ty2,
                         tx1: det.tx1,
                         ty1: det.ty1,
                         tx2: det.tx2,
@@ -558,15 +598,19 @@ export function RealTimeAICanvasPlayer({
               // Ignore transient fetch errors
             } finally {
               detectInFlightRef.current = false
-              scheduleNextPass(highResCapture ? 45 : 175)
+              if (!cancelled && !paused && !pauseDetection) {
+                scheduleNextPass(highResCapture ? 10 : 55)
+              }
             }
           },
           'image/jpeg',
-          0.90
+          0.82
         )
       } catch (e) {
         detectInFlightRef.current = false
-        scheduleNextPass(60)
+        if (!cancelled && !paused && !pauseDetection) {
+          scheduleNextPass(60)
+        }
       }
     }
 
@@ -574,8 +618,14 @@ export function RealTimeAICanvasPlayer({
     return () => {
       cancelled = true
       if (nextTimer) clearTimeout(nextTimer)
+      if (abortControllerRef.current) {
+        try {
+          abortControllerRef.current.abort()
+        } catch {}
+        abortControllerRef.current = null
+      }
     }
-  }, [cameraId, isWebcam, useMjpegFallback, pauseDetection, customVideoSrc, highResCapture])
+  }, [cameraId, isWebcam, useMjpegFallback, paused, pauseDetection, customVideoSrc, highResCapture])
 
   // 3. 60 FPS Smooth Tactical HUD & YOLOv8 Bounding Box + Plate Sub-Box Interpolation Canvas
   useEffect(() => {
@@ -593,35 +643,22 @@ export function RealTimeAICanvasPlayer({
 
       if (!showAI) return
 
-      // Draw Top Tactical HUD Bar
-      ctx.fillStyle = 'rgba(10, 14, 22, 0.82)'
-      ctx.fillRect(0, 0, cw, 24)
-      ctx.strokeStyle = customVideoSrc ? '#a855f7' : '#00a0f0'
-      ctx.lineWidth = 1
-      ctx.beginPath()
-      ctx.moveTo(0, 24)
-      ctx.lineTo(cw, 24)
-      ctx.stroke()
-
-      ctx.font = 'bold 11px "JetBrains Mono", monospace'
-      ctx.fillStyle = customVideoSrc ? '#e879f9' : '#00e6ff'
-      ctx.fillText(`⚡ ${streamStatus} • ${String(cameraId).toUpperCase()}`, 8, 16)
-
-      const nowStr = new Date().toISOString().slice(11, 19) + ' UTC'
-      ctx.fillStyle = '#c8d2dc'
-      ctx.fillText(nowStr, cw - 92, 16)
-
-      // Smoothly interpolate & velocity-predict YOLOv8 bounding boxes at 60 FPS with zero lag
+      // Smoothly interpolate & velocity-predict YOLOv8 bounding boxes at 60 FPS with zero lag (frozen when paused)
       const activeTracks = tracksRef.current
       const renderedPlates = new Set()
       const wlSet = watchlistSetRef.current
       activeTracks.forEach((trk) => {
-        trk.tx1 += (trk.vx || 0) * 0.35
-        trk.ty1 += (trk.vy || 0) * 0.35
-        trk.tx2 += (trk.vx || 0) * 0.35
-        trk.ty2 += (trk.vy || 0) * 0.35
-        trk.vx = (trk.vx || 0) * 0.88
-        trk.vy = (trk.vy || 0) * 0.88
+        if (paused || pauseDetection) {
+          trk.vx = 0
+          trk.vy = 0
+        } else {
+          trk.tx1 += (trk.vx || 0) * 0.35
+          trk.ty1 += (trk.vy || 0) * 0.35
+          trk.tx2 += (trk.vx || 0) * 0.35
+          trk.ty2 += (trk.vy || 0) * 0.35
+          trk.vx = (trk.vx || 0) * 0.88
+          trk.vy = (trk.vy || 0) * 0.88
+        }
 
         trk.x1 += (trk.tx1 - trk.x1) * 0.76
         trk.y1 += (trk.ty1 - trk.y1) * 0.76
@@ -682,7 +719,7 @@ export function RealTimeAICanvasPlayer({
           : `[${style} ${conf}%]`
         ctx.font = 'bold 11px "JetBrains Mono", monospace'
         const textWidth = ctx.measureText(label).width
-        const tagY = Math.max(26, y1 - 4)
+        const tagY = Math.max(16, y1 - 4)
 
         ctx.fillStyle = isThreat ? 'rgba(153, 27, 27, 0.94)' : 'rgba(10, 14, 24, 0.90)'
         ctx.fillRect(x1, tagY - 14, textWidth + 10, 16)
@@ -693,20 +730,6 @@ export function RealTimeAICanvasPlayer({
         ctx.fillStyle = isThreat ? '#ffffff' : boxColor
         ctx.fillText(label, x1 + 5, tagY - 2)
       })
-
-      // Bottom Telemetry Bar
-      ctx.fillStyle = 'rgba(10, 14, 22, 0.84)'
-      ctx.fillRect(0, ch - 22, cw, 22)
-      ctx.strokeStyle = '#283246'
-      ctx.lineWidth = 1
-      ctx.beginPath()
-      ctx.moveTo(0, ch - 22)
-      ctx.lineTo(cw, ch - 22)
-      ctx.stroke()
-
-      ctx.font = 'bold 10.5px "JetBrains Mono", monospace'
-      ctx.fillStyle = '#00ff78'
-      ctx.fillText(`YOLOv8 + PLATE DETECTOR + EasyOCR • ${activeTracks.length} VEHICLES TRACKED`, 8, ch - 6)
     }
 
     animId = requestAnimationFrame(renderLoop)
@@ -848,6 +871,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [sentinelPassword, setSentinelPassword] = useState('9D4P-2WNN-ZFG2')
   const [customRtspUrl, setCustomRtspUrl] = useState('')
   const [groqApiKey, setGroqApiKey] = useState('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')
+  const [anprEngineMode, setAnprEngineMode] = useState('hybrid')
   const [saveStatus, setSaveStatus] = useState('')
   const [activeStreams, setActiveStreams] = useState(new Set())
   const [multiStreamEnabled, setMultiStreamEnabled] = useState(true)
@@ -1034,8 +1058,12 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     return ''
   }
 
+  const manuallyPausedRef = useRef(new Set())
+  const initializedStreamsRef = useRef(false)
+
   useEffect(() => {
-    if (cameras.length > 0 && activeStreams.size === 0) {
+    if (cameras.length > 0 && !initializedStreamsRef.current) {
+      initializedStreamsRef.current = true
       setActiveStreams(new Set(cameras.map(c => c.camera_id)))
     }
   }, [cameras])
@@ -1052,7 +1080,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   }, [inspectedCamId])
 
   const openCameraInspector = (cameraId) => {
+    manuallyPausedRef.current.delete(cameraId)
     setAllFeedsStopped(false)
+    fetch(`/api/feeds/pause?camera_id=${encodeURIComponent(cameraId)}&paused=false`, { method: 'POST' }).catch(() => {})
     if (singleFeedOnly) {
       setSingleFeedCamId(cameraId)
       setActiveStreams(new Set([cameraId]))
@@ -1069,6 +1099,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   }
 
   const handleStopAllFeeds = async () => {
+    cameras.forEach(c => manuallyPausedRef.current.add(c.camera_id))
     setAllFeedsStopped(true)
     setActiveStreams(new Set())
     setLiveFrameVehicles([])
@@ -1080,6 +1111,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   }
 
   const handleResumeAllFeeds = async () => {
+    manuallyPausedRef.current.clear()
     setAllFeedsStopped(false)
     if (singleFeedOnly) {
       const targetCam = inspectedCamId || singleFeedCamId || displayCameras[0]?.camera_id || 'cam-live'
@@ -1105,6 +1137,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     setSingleFeedOnly(nextSingle)
     if (nextSingle) {
       const targetCam = inspectedCamId || singleFeedCamId || Array.from(activeStreams)[0] || displayCameras[0]?.camera_id || 'cam-live'
+      manuallyPausedRef.current.delete(targetCam)
       setAllFeedsStopped(false)
       setMultiStreamEnabled(false)
       setSingleFeedCamId(targetCam)
@@ -1118,7 +1151,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     } else {
       setMultiStreamEnabled(true)
       if (!allFeedsStopped) {
-        setActiveStreams(new Set(displayCameras.map(c => c.camera_id)))
+        setActiveStreams(new Set(displayCameras.filter(c => !manuallyPausedRef.current.has(c.camera_id)).map(c => c.camera_id)))
       }
       try {
         await fetch('/api/feeds/single-mode?enabled=false', { method: 'POST' })
@@ -1130,6 +1163,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 
   const handleSelectSingleFeedCamera = async (cameraId) => {
     if (!cameraId) return
+    manuallyPausedRef.current.delete(cameraId)
     setAllFeedsStopped(false)
     setSingleFeedCamId(cameraId)
     setActiveStreams(new Set([cameraId]))
@@ -1137,6 +1171,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
       setInspectedCamId(cameraId)
     }
     try {
+      await fetch(`/api/feeds/pause?camera_id=${encodeURIComponent(cameraId)}&paused=false`, { method: 'POST' })
       await fetch(`/api/feeds/single-mode?enabled=true&camera_id=${encodeURIComponent(cameraId)}`, { method: 'POST' })
     } catch {
       // ignore
@@ -1145,6 +1180,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 
   // Callback receiving real-time YOLOv8 detections + cropped thumbnails from the Expanded Big Window
   const handleInspectorDetections = (vehicles) => {
+    if (allFeedsStopped || (inspectedCamId && !activeStreams.has(inspectedCamId))) {
+      return
+    }
     setLiveFrameVehicles(vehicles || [])
     if (!inspectedCamId || !Array.isArray(vehicles) || vehicles.length === 0) return
 
@@ -1204,36 +1242,47 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
       if (firstCam) handleSelectSingleFeedCamera(firstCam)
       return
     }
-    setActiveStreams(new Set(targetCams.map(c => c.camera_id)))
+    setActiveStreams(new Set(targetCams.filter(c => !manuallyPausedRef.current.has(c.camera_id)).map(c => c.camera_id)))
   }
 
   const toggleStream = (cameraId, e) => {
     if (e) e.stopPropagation()
     if (allFeedsStopped) {
+      manuallyPausedRef.current.delete(cameraId)
       setAllFeedsStopped(false)
       setSingleFeedCamId(cameraId)
       setActiveStreams(new Set([cameraId]))
+      fetch(`/api/feeds/pause?camera_id=${encodeURIComponent(cameraId)}&paused=false`, { method: 'POST' }).catch(() => {})
       fetch(`/api/feeds/resume?camera_id=${encodeURIComponent(cameraId)}`, { method: 'POST' }).catch(() => {})
       return
     }
-    if (singleFeedOnly) {
-      if (activeStreams.has(cameraId)) {
-        handleStopAllFeeds()
-      } else {
-        handleSelectSingleFeedCamera(cameraId)
-      }
-      return
-    }
-    setActiveStreams(prev => {
-      if (multiStreamEnabled) {
+    const currentlyActive = activeStreams.has(cameraId)
+    if (currentlyActive) {
+      // PAUSE this camera: freeze <video> & immediately halt backend frame capture + OCR for this camera
+      manuallyPausedRef.current.add(cameraId)
+      setActiveStreams(prev => {
         const next = new Set(prev)
-        if (next.has(cameraId)) next.delete(cameraId)
-        else next.add(cameraId)
+        next.delete(cameraId)
         return next
+      })
+      fetch(`/api/feeds/pause?camera_id=${encodeURIComponent(cameraId)}&paused=true`, { method: 'POST' }).catch(() => {})
+    } else {
+      // RESUME this camera
+      manuallyPausedRef.current.delete(cameraId)
+      if (singleFeedOnly || !multiStreamEnabled) {
+        setSingleFeedCamId(cameraId)
+        setActiveStreams(new Set([cameraId]))
+        fetch(`/api/feeds/pause?camera_id=${encodeURIComponent(cameraId)}&paused=false`, { method: 'POST' }).catch(() => {})
+        fetch(`/api/feeds/single-mode?enabled=true&camera_id=${encodeURIComponent(cameraId)}`, { method: 'POST' }).catch(() => {})
+      } else {
+        setActiveStreams(prev => {
+          const next = new Set(prev)
+          next.add(cameraId)
+          return next
+        })
+        fetch(`/api/feeds/pause?camera_id=${encodeURIComponent(cameraId)}&paused=false`, { method: 'POST' }).catch(() => {})
       }
-      if (prev.has(cameraId)) return new Set()
-      return new Set([cameraId])
-    })
+    }
   }
 
   const handleSnapshot = (camId, e) => {
@@ -1277,7 +1326,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     if (allFeedsStopped) return
     if (singleFeedOnly) {
       const targetCam = inspectedCamId || singleFeedCamId || displayCameras[0]?.camera_id
-      if (targetCam) {
+      if (targetCam && !manuallyPausedRef.current.has(targetCam)) {
         setActiveStreams(new Set([targetCam]))
       }
       return
@@ -1285,16 +1334,23 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     if (displayCameras.length > 0) {
       setActiveStreams(prev => {
         const next = new Set(prev)
-        displayCameras.forEach(c => next.add(c.camera_id))
+        displayCameras.forEach(c => {
+          if (!manuallyPausedRef.current.has(c.camera_id)) {
+            next.add(c.camera_id)
+          }
+        })
         return next
       })
     }
   }, [currentPage, pageSize, selectedZone, cameras.length, allFeedsStopped, singleFeedOnly])
 
   const fetchCameraEvents = async () => {
-    const camsToPoll = inspectedCamId
+    if (allFeedsStopped) return
+    const camsToPoll = (inspectedCamId
       ? cameras.filter(c => c.camera_id === inspectedCamId)
       : displayCameras
+    ).filter(c => activeStreams.has(c.camera_id))
+    if (camsToPoll.length === 0) return
     const updates = {}
     await Promise.all(
       camsToPoll.map(async (cam) => {
@@ -1320,20 +1376,33 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     setTimeout(() => setIsRefreshing(false), 400)
   }
 
+  useEffect(() => {
+    fetch('/api/settings/live-source')
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (d?.anpr_engine_mode) setAnprEngineMode(d.anpr_engine_mode)
+        if (d?.groq_api_key) setGroqApiKey(d.groq_api_key)
+      })
+      .catch(() => {})
+  }, [])
+
   const handleSaveSettings = async (mode) => {
     setSaveStatus('Saving & Connecting...')
     const cleanEmail = sentinelEmail.replace('%40', '@').trim()
     try {
-      const res = await fetch(`/api/settings/live-source?groq_api_key=${encodeURIComponent(groqApiKey.trim())}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode, sentinel_email: cleanEmail, sentinel_password: sentinelPassword, custom_rtsp_url: customRtspUrl }),
-      })
+      const res = await fetch(
+        `/api/settings/live-source?groq_api_key=${encodeURIComponent(groqApiKey.trim())}&anpr_engine_mode=${encodeURIComponent(anprEngineMode)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode, sentinel_email: cleanEmail, sentinel_password: sentinelPassword, custom_rtsp_url: customRtspUrl }),
+        }
+      )
       if (res.ok) {
         setSentinelEmail(cleanEmail)
-        setSaveStatus('Connected & Groq Vision Active!')
+        setSaveStatus(`Saved! Active ANPR Engine: ${anprEngineMode.toUpperCase()} (.env updated)`)
         setActiveStreams(new Set(filteredCameras.map(c => c.camera_id)))
-        setTimeout(() => { setSaveStatus(''); setShowSettingsModal(false) }, 800)
+        setTimeout(() => { setSaveStatus(''); setShowSettingsModal(false) }, 950)
       } else {
         setSaveStatus('Error ' + res.status)
       }
@@ -1650,21 +1719,21 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
             <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <div
                 style={{
-                  background: 'rgba(15, 23, 42, 0.9)',
-                  border: '1px solid rgba(56, 189, 248, 0.25)',
+                  background: 'rgba(18, 21, 28, 0.9)',
+                  border: '1px solid rgba(129, 140, 248, 0.25)',
                   borderRadius: '8px',
                   padding: '12px',
                   fontSize: '12px',
-                  color: '#cbd5e1',
+                  color: '#d4d4d8',
                   lineHeight: 1.5,
                 }}
               >
                 <div>
                   Place your `.mp4`, `.mov`, `.avi`, or `.mkv` videos inside your project folder:{' '}
-                  <code style={{ color: '#38bdf8', fontWeight: 700 }}>{projectFolderPath}</code> (or click{' '}
+                  <code style={{ color: '#818cf8', fontWeight: 700 }}>{projectFolderPath}</code> (or click{' '}
                   <strong>Upload Video to Project</strong> below).
                 </div>
-                <div style={{ marginTop: '4px', color: '#94a3b8' }}>
+                <div style={{ marginTop: '4px', color: '#a1a1aa' }}>
                   All selected project videos run through the <strong>exact same pipeline</strong> as live feeds:
                   60 FPS YOLOv8 vehicle classification, YOLOv8 license plate detector, EasyOCR number plate capture,
                   GIS map tracking, and instant <strong>Watchlist Threat Alerts</strong>.
@@ -1695,7 +1764,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     style={{
                       padding: '7px 12px',
                       borderRadius: '6px',
-                      background: 'rgba(30, 41, 59, 0.9)',
+                      background: 'rgba(27, 31, 42, 0.9)',
                       border: '1px solid rgba(148, 163, 184, 0.3)',
                       color: '#e2e8f0',
                       fontSize: '12px',
@@ -1798,28 +1867,28 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                           justifyContent: 'space-between',
                           padding: '10px 12px',
                           borderRadius: '8px',
-                          background: isGlobalSelected || isCamSelected ? 'rgba(88, 28, 135, 0.32)' : 'rgba(15, 23, 42, 0.75)',
+                          background: isGlobalSelected || isCamSelected ? 'rgba(88, 28, 135, 0.32)' : 'rgba(18, 21, 28, 0.75)',
                           border: isGlobalSelected || isCamSelected ? '1px solid #c084fc' : '1px solid rgba(51, 65, 85, 0.7)',
                         }}
                       >
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                            <span style={{ fontWeight: 700, color: '#f8fafc', fontSize: '13px' }}>{vid.filename}</span>
+                            <span style={{ fontWeight: 700, color: '#f4f4f6', fontSize: '13px' }}>{vid.filename}</span>
                             <span
                               style={{
                                 fontSize: '10px',
                                 padding: '1px 6px',
                                 borderRadius: '4px',
-                                background: vid.is_custom_folder ? 'rgba(168, 85, 247, 0.25)' : 'rgba(56, 189, 248, 0.15)',
+                                background: vid.is_custom_folder ? 'rgba(168, 85, 247, 0.25)' : 'rgba(129, 140, 248, 0.15)',
                                 color: vid.is_custom_folder ? '#e9d5ff' : '#7dd3fc',
                                 border: '1px solid rgba(255,255,255,0.12)',
                               }}
                             >
                               {vid.folder}
                             </span>
-                            <span style={{ fontSize: '11px', color: '#94a3b8' }}>{vid.size_mb} MB</span>
+                            <span style={{ fontSize: '11px', color: '#a1a1aa' }}>{vid.size_mb} MB</span>
                           </div>
-                          <span style={{ fontSize: '11px', color: '#64748b', fontFamily: 'monospace' }}>{vid.rel_path}</span>
+                          <span style={{ fontSize: '11px', color: '#71717a', fontFamily: 'monospace' }}>{vid.rel_path}</span>
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -1837,9 +1906,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                               fontSize: '11px',
                               fontWeight: 600,
                               cursor: 'pointer',
-                              border: isCamSelected ? '1px solid #34d399' : '1px solid rgba(56, 189, 248, 0.4)',
-                              background: isCamSelected ? 'rgba(6, 78, 59, 0.65)' : 'rgba(15, 23, 42, 0.9)',
-                              color: isCamSelected ? '#6ee7b7' : '#38bdf8',
+                              border: isCamSelected ? '1px solid #34d399' : '1px solid rgba(129, 140, 248, 0.4)',
+                              background: isCamSelected ? 'rgba(6, 78, 59, 0.65)' : 'rgba(18, 21, 28, 0.9)',
+                              color: isCamSelected ? '#6ee7b7' : '#818cf8',
                             }}
                             title={`Play this video on ${targetCamId.toUpperCase()} with full AI + ANPR pipeline`}
                           >
@@ -1916,8 +1985,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     fontWeight: 700,
                     cursor: 'pointer',
                     border: captureSourceMode === 'live' ? '1.5px solid #34d399' : '1px solid rgba(71, 85, 105, 0.6)',
-                    background: captureSourceMode === 'live' ? 'rgba(6, 78, 59, 0.55)' : 'rgba(15, 23, 42, 0.75)',
-                    color: captureSourceMode === 'live' ? '#ecfdf5' : '#94a3b8',
+                    background: captureSourceMode === 'live' ? 'rgba(6, 78, 59, 0.55)' : 'rgba(18, 21, 28, 0.75)',
+                    color: captureSourceMode === 'live' ? '#ecfdf5' : '#a1a1aa',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -1943,8 +2012,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     fontWeight: 700,
                     cursor: 'pointer',
                     border: captureSourceMode === 'custom' ? '1.5px solid #c084fc' : '1px solid rgba(71, 85, 105, 0.6)',
-                    background: captureSourceMode === 'custom' ? 'rgba(88, 28, 135, 0.55)' : 'rgba(15, 23, 42, 0.75)',
-                    color: captureSourceMode === 'custom' ? '#f3e8ff' : '#94a3b8',
+                    background: captureSourceMode === 'custom' ? 'rgba(88, 28, 135, 0.55)' : 'rgba(18, 21, 28, 0.75)',
+                    color: captureSourceMode === 'custom' ? '#f3e8ff' : '#a1a1aa',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'space-between',
@@ -1959,12 +2028,12 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 
               <div
                 style={{
-                  background: 'rgba(15, 23, 42, 0.9)',
+                  background: 'rgba(18, 21, 28, 0.9)',
                   border: captureSourceMode === 'custom' ? '1px solid rgba(192, 132, 252, 0.35)' : '1px solid rgba(16, 185, 129, 0.3)',
                   borderRadius: '8px',
                   padding: '10px 12px',
                   fontSize: '12px',
-                  color: '#cbd5e1',
+                  color: '#d4d4d8',
                   display: 'flex',
                   flexWrap: 'wrap',
                   alignItems: 'center',
@@ -1985,13 +2054,13 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                         <code style={{ color: '#34d399' }}>cam30</code> + <code style={{ color: '#34d399' }}>cam-live</code>) stored inside:{' '}
                       </>
                     )}
-                    <code style={{ color: '#38bdf8', fontWeight: 700 }}>
+                    <code style={{ color: '#818cf8', fontWeight: 700 }}>
                       {selectedCaptureCam === 'all'
                         ? captureRootFolder
                         : `${captureRootFolder}\\${selectedCaptureCam}`}
                     </code>
                   </div>
-                  <div style={{ fontSize: '11px', color: '#94a3b8', marginTop: '3px' }}>
+                  <div style={{ fontSize: '11px', color: '#a1a1aa', marginTop: '3px' }}>
                     Every captured vehicle appearance is enhanced with <strong>4x Lanczos4 Super-Resolution + Bilateral De-blocking + CLAHE + Multi-Pass OCR + Multi-Frame Temporal Voting</strong>.
                   </div>
                 </div>
@@ -2006,8 +2075,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                       fontWeight: 700,
                       cursor: 'pointer',
                       border: capturesOnlyPlates ? '1px solid #34d399' : '1px solid rgba(148, 163, 184, 0.35)',
-                      background: capturesOnlyPlates ? 'rgba(6, 78, 59, 0.65)' : 'rgba(30, 41, 59, 0.85)',
-                      color: capturesOnlyPlates ? '#6ee7b7' : '#cbd5e1',
+                      background: capturesOnlyPlates ? 'rgba(6, 78, 59, 0.65)' : 'rgba(27, 31, 42, 0.85)',
+                      color: capturesOnlyPlates ? '#6ee7b7' : '#d4d4d8',
                     }}
                   >
                     {capturesOnlyPlates ? '✓ Showing Decoded Plates Only' : 'Filter: Decoded Plates Only'}
@@ -2019,9 +2088,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                       borderRadius: '6px',
                       fontSize: '11.5px',
                       cursor: 'pointer',
-                      border: '1px solid rgba(56, 189, 248, 0.35)',
-                      background: 'rgba(15, 23, 42, 0.9)',
-                      color: '#38bdf8',
+                      border: '1px solid rgba(129, 140, 248, 0.35)',
+                      background: 'rgba(18, 21, 28, 0.9)',
+                      color: '#818cf8',
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: '5px',
@@ -2057,9 +2126,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     fontSize: '11px',
                     fontWeight: 700,
                     cursor: 'pointer',
-                    border: selectedCaptureCam === 'all' ? '1px solid #38bdf8' : '1px solid rgba(71, 85, 105, 0.5)',
-                    background: selectedCaptureCam === 'all' ? 'rgba(14, 116, 144, 0.5)' : 'rgba(15, 23, 42, 0.8)',
-                    color: selectedCaptureCam === 'all' ? '#fff' : '#94a3b8',
+                    border: selectedCaptureCam === 'all' ? '1px solid #818cf8' : '1px solid rgba(71, 85, 105, 0.5)',
+                    background: selectedCaptureCam === 'all' ? 'rgba(14, 116, 144, 0.5)' : 'rgba(18, 21, 28, 0.8)',
+                    color: selectedCaptureCam === 'all' ? '#fff' : '#a1a1aa',
                   }}
                 >
                   ALL {capturedFolders.length} FOLDERS ({capturedFolders.reduce((s, f) => s + (f.total_captures || 0), 0)})
@@ -2089,8 +2158,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                           ? 'rgba(6, 78, 59, 0.75)'
                           : f.total_captures > 0
                           ? 'rgba(6, 78, 59, 0.25)'
-                          : 'rgba(15, 23, 42, 0.6)',
-                        color: active ? '#ecfdf5' : f.total_captures > 0 ? '#6ee7b7' : '#64748b',
+                          : 'rgba(18, 21, 28, 0.6)',
+                        color: active ? '#ecfdf5' : f.total_captures > 0 ? '#6ee7b7' : '#71717a',
                       }}
                       title={`${f.folder_path} — ${f.total_captures} captures (${f.decoded_plates} plates)`}
                     >
@@ -2117,7 +2186,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     <div
                       key={item.id}
                       style={{
-                        background: item.is_threat ? 'rgba(127, 29, 29, 0.32)' : 'rgba(15, 23, 42, 0.85)',
+                        background: item.is_threat ? 'rgba(127, 29, 29, 0.32)' : 'rgba(18, 21, 28, 0.85)',
                         border: item.is_threat
                           ? '1px solid #ef4444'
                           : item.plate_number
@@ -2142,15 +2211,15 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                             style={{
                               fontSize: '10.5px',
                               fontWeight: 700,
-                              color: '#38bdf8',
-                              background: 'rgba(56, 189, 248, 0.14)',
+                              color: '#818cf8',
+                              background: 'rgba(129, 140, 248, 0.14)',
                               padding: '1px 6px',
                               borderRadius: '4px',
                             }}
                           >
                             {item.camera_id.toUpperCase()}
                           </span>
-                          <span style={{ fontSize: '10.5px', color: '#94a3b8' }}>
+                          <span style={{ fontSize: '10.5px', color: '#a1a1aa' }}>
                             {item.vehicle_class} ({item.confidence}%)
                           </span>
                         </div>
@@ -2174,7 +2243,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                             )}
                           </div>
                         ) : (
-                          <div style={{ fontSize: '11px', color: '#64748b' }}>
+                          <div style={{ fontSize: '11px', color: '#71717a' }}>
                             Saved in <code>{item.camera_id}/</code> • 4x Plate Strip Ready
                           </div>
                         )}
@@ -2198,8 +2267,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                           padding: '6px 14px',
                           borderRadius: '6px',
                           background: 'rgba(14, 116, 144, 0.55)',
-                          border: '1px solid #38bdf8',
-                          color: '#f8fafc',
+                          border: '1px solid #818cf8',
+                          color: '#f4f4f6',
                           fontSize: '12px',
                           fontWeight: 700,
                           cursor: 'pointer',
@@ -2240,8 +2309,20 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
               {activeTab === 'groq' && (
                 <div className="tab-pane">
                   <p className="tab-desc">
-                    Groq LPU Vision (<code>qwen/qwen3.8-27b</code>) + LangGraph Agent (<code>openai/gpt-oss-120b</code>) reads low-quality, angled, and motion-blurred number plates on both Custom Video Feeds and Live Camera Feeds.
+                    Configure <code>ANPR_ENGINE_MODE</code> in <code>.env</code>: choose between <strong>Hybrid</strong> (Groq Vision AI + Local <code>FastPlateOCR CCT-XS</code> &amp; <code>PP-OCRv4</code>), <strong>100% Local AI Model Only</strong> (0 API tokens, unlimited FPS), or <strong>Groq LLM Primary</strong>.
                   </p>
+                  <div className="form-group">
+                    <label>ANPR Engine Mode (<code>ANPR_ENGINE_MODE</code> in <code>.env</code>)</label>
+                    <select
+                      value={anprEngineMode}
+                      onChange={e => setAnprEngineMode(e.target.value)}
+                      className="form-input"
+                    >
+                      <option value="hybrid">HYBRID — Groq Vision AI (Primary) + Local FastPlateOCR &amp; PP-OCRv4 (Fallback)</option>
+                      <option value="local">LOCAL AI ONLY — 100% Local FastPlateOCR CCT-XS + PP-OCRv4 (0 Tokens, Unlimited)</option>
+                      <option value="llm">LLM PRIMARY — Groq LPU Vision (qwen/qwen3.8-27b)</option>
+                    </select>
+                  </div>
                   <div className="form-group">
                     <label>Groq API Key (<code>GROQ_API_KEY</code>)</label>
                     <input
@@ -2253,7 +2334,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     />
                   </div>
                   <button className="btn-modal-action" onClick={() => handleSaveSettings('sentinel')}>
-                    <Check size={13} /> Save Groq Vision Key
+                    <Check size={13} /> Save ANPR Engine &amp; .env Config
                   </button>
                 </div>
               )}
@@ -2340,9 +2421,22 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
               <div className="stage-actions">
                 <button
                   className="btn-stage-action"
+                  onClick={(e) => toggleStream(inspectedCam.camera_id, e)}
+                  style={{
+                    borderColor: (!allFeedsStopped && activeStreams.has(inspectedCam.camera_id)) ? 'rgba(245, 158, 11, 0.75)' : 'rgba(16, 185, 129, 0.75)',
+                    background: (!allFeedsStopped && activeStreams.has(inspectedCam.camera_id)) ? 'rgba(217, 119, 6, 0.65)' : 'rgba(5, 150, 105, 0.65)',
+                    color: '#ffffff',
+                  }}
+                  title={(!allFeedsStopped && activeStreams.has(inspectedCam.camera_id)) ? 'Pause this camera video & stop capturing frames' : 'Resume this camera video & frame capture'}
+                >
+                  {(!allFeedsStopped && activeStreams.has(inspectedCam.camera_id)) ? <Pause size={12} /> : <Play size={12} />}
+                  <span>{(!allFeedsStopped && activeStreams.has(inspectedCam.camera_id)) ? 'Pause Camera' : 'Resume Camera'}</span>
+                </button>
+                <button
+                  className="btn-stage-action"
                   onClick={handleToggleSingleFeedOnly}
                   style={{
-                    borderColor: singleFeedOnly ? 'rgba(56, 189, 248, 0.85)' : undefined,
+                    borderColor: singleFeedOnly ? 'rgba(129, 140, 248, 0.85)' : undefined,
                     background: singleFeedOnly ? 'rgba(14, 116, 144, 0.65)' : undefined,
                     color: singleFeedOnly ? '#e0f2fe' : undefined,
                   }}
@@ -2362,7 +2456,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                   title={allFeedsStopped ? 'Resume feed' : 'Stop all feeds (Custom Video & Live Camera)'}
                 >
                   {allFeedsStopped ? <Play size={12} /> : <Pause size={12} />}
-                  <span>{allFeedsStopped ? 'Resume Feeds' : 'Stop All Feeds'}</span>
+                  <span>{allFeedsStopped ? 'Resume All' : 'Stop All Feeds'}</span>
                 </button>
                 <button
                   className="btn-stage-action"
@@ -2394,78 +2488,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
               </div>
             </div>
 
-            {/* Large High-Resolution Video + 60 FPS YOLOv8 Canvas */}
-            <div className="inspector-video-viewport">
-              {allFeedsStopped || !activeStreams.has(inspectedCam.camera_id) ? (
-                <div
-                  style={{
-                    width: '100%',
-                    height: '100%',
-                    minHeight: '420px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '14px',
-                    background: 'radial-gradient(circle at center, rgba(15, 23, 42, 0.96), rgba(2, 6, 23, 0.99))',
-                    color: '#e2e8f0',
-                    textAlign: 'center',
-                    padding: '24px',
-                  }}
-                >
-                  <Pause size={44} style={{ color: '#f87171', opacity: 0.9 }} />
-                  <div style={{ fontSize: '16px', fontWeight: 800, letterSpacing: '0.6px', color: '#f8fafc' }}>
-                    ALL FEEDS STOPPED (LIVE & CUSTOM VIDEO)
-                  </div>
-                  <div style={{ fontSize: '12.5px', color: '#94a3b8', maxWidth: '460px' }}>
-                    Streaming and AI vehicle/plate detection are currently paused for{' '}
-                    <strong style={{ color: '#38bdf8' }}>{inspectedCam.camera_id.toUpperCase()}</strong> and all other feeds.
-                  </div>
-                  <div style={{ display: 'flex', gap: '10px', marginTop: '6px' }}>
-                    <button
-                      onClick={() => {
-                        setSingleFeedOnly(true)
-                        handleSelectSingleFeedCamera(inspectedCam.camera_id)
-                      }}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '7px',
-                        padding: '8px 16px',
-                        borderRadius: '8px',
-                        fontSize: '12.5px',
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                        border: '1px solid rgba(56, 189, 248, 0.7)',
-                        background: 'linear-gradient(135deg, rgba(14, 116, 144, 0.85), rgba(3, 105, 161, 0.85))',
-                        color: '#ffffff',
-                      }}
-                    >
-                      <Play size={14} />
-                      <span>Resume This Single Feed Only ({inspectedCam.camera_id.toUpperCase()})</span>
-                    </button>
-                    <button
-                      onClick={handleResumeAllFeeds}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '7px',
-                        padding: '8px 16px',
-                        borderRadius: '8px',
-                        fontSize: '12.5px',
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                        border: '1px solid rgba(16, 185, 129, 0.7)',
-                        background: 'linear-gradient(135deg, rgba(5, 150, 105, 0.85), rgba(4, 120, 87, 0.85))',
-                        color: '#ffffff',
-                      }}
-                    >
-                      <Play size={14} />
-                      <span>Resume Feeds</span>
-                    </button>
-                  </div>
-                </div>
-              ) : feedMode === 'hls' && inspectedCam.camera_id !== 'cam-live' && !getCustomVideoUrlForCamera(inspectedCam.camera_id) ? (
+            {/* Large High-Resolution Video + 60 FPS YOLOv8 Canvas (Freezes on exact frame when paused) */}
+            <div className="inspector-video-viewport" style={{ position: 'relative' }}>
+              {feedMode === 'hls' && inspectedCam.camera_id !== 'cam-live' && !getCustomVideoUrlForCamera(inspectedCam.camera_id) ? (
                 <HlsPlayer
                   hlsUrl={`https://cctv.corp8.cloud/${inspectedCam.camera_id}/index.m3u8`}
                   className="cctv-feed-img"
@@ -2477,6 +2502,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                   cameraName={inspectedCam.name}
                   showAI={feedMode === 'ai'}
                   events={inspectedBackendEvents}
+                  paused={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id)}
+                  pauseDetection={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id)}
                   onRealTimeDetections={handleInspectorDetections}
                   customVideoSrc={getCustomVideoUrlForCamera(inspectedCam.camera_id)}
                   highResCapture={true}
@@ -2484,6 +2511,91 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                   onAlertTriggered={onAlertTriggered}
                   className="cctv-feed-img"
                 />
+              )}
+
+              {(allFeedsStopped || !activeStreams.has(inspectedCam.camera_id)) && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '12px',
+                    background: 'rgba(11, 15, 25, 0.58)',
+                    backdropFilter: 'blur(3px)',
+                    color: '#f8fafc',
+                    textAlign: 'center',
+                    padding: '24px',
+                    zIndex: 20,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '6px 14px',
+                      borderRadius: '999px',
+                      background: 'rgba(239, 68, 68, 0.22)',
+                      border: '1px solid rgba(248, 113, 113, 0.65)',
+                      color: '#fecaca',
+                      fontSize: '12px',
+                      fontWeight: 800,
+                      letterSpacing: '0.6px',
+                    }}
+                  >
+                    <Pause size={14} />
+                    <span>VIDEO &amp; FRAME CAPTURE PAUSED ({inspectedCam.camera_id.toUpperCase()})</span>
+                  </div>
+                  <div style={{ fontSize: '12.5px', color: '#cbd5e1', maxWidth: '460px' }}>
+                    Video playback and background vehicle/plate image captures are completely stopped on this frame.
+                  </div>
+                  <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
+                    <button
+                      onClick={(e) => toggleStream(inspectedCam.camera_id, e)}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '7px',
+                        padding: '8px 16px',
+                        borderRadius: '8px',
+                        fontSize: '12.5px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        border: '1px solid rgba(99, 91, 255, 0.8)',
+                        background: 'linear-gradient(135deg, #635BFF, #3B82F6)',
+                        color: '#ffffff',
+                        boxShadow: '0 6px 18px rgba(99, 91, 255, 0.35)',
+                      }}
+                    >
+                      <Play size={14} />
+                      <span>Resume Camera ({inspectedCam.camera_id.toUpperCase()})</span>
+                    </button>
+                    {allFeedsStopped && (
+                      <button
+                        onClick={handleResumeAllFeeds}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '7px',
+                          padding: '8px 16px',
+                          borderRadius: '8px',
+                          fontSize: '12.5px',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          border: '1px solid rgba(16, 185, 129, 0.7)',
+                          background: 'linear-gradient(135deg, rgba(5, 150, 105, 0.85), rgba(4, 120, 87, 0.85))',
+                          color: '#ffffff',
+                        }}
+                      >
+                        <Play size={14} />
+                        <span>Resume All Feeds</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
 
@@ -2762,64 +2874,107 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     </div>
                   </div>
 
-                  {/* Video Viewport — Clicking opens the Big Window + Real-Time Side Panel */}
-                  {isStreaming ? (
-                    <div
-                      className="video-viewport viewport-active"
-                      onClick={() => openCameraInspector(cam.camera_id)}
-                      title="Click to expand big live window with real-time vehicle & plate inspector"
-                    >
-                      {feedMode === 'hls' && !isWebcam && !customSrc ? (
-                        <HlsPlayer
-                          hlsUrl={`https://cctv.corp8.cloud/${cam.camera_id}/index.m3u8`}
-                          className="cctv-feed-img"
-                          fallbackSrc={`/api/cameras/${cam.camera_id}/live`}
-                        />
-                      ) : (
-                        <RealTimeAICanvasPlayer
-                          cameraId={cam.camera_id}
-                          cameraName={cam.name}
-                          showAI={feedMode === 'ai'}
-                          events={events}
-                          pauseDetection={Boolean(inspectedCamId)}
-                          customVideoSrc={customSrc}
-                          highResCapture={false}
-                          watchlistSet={watchlistSet}
-                          onAlertTriggered={onAlertTriggered}
-                          className="cctv-feed-img"
-                        />
-                      )}
+                  {/* Video Viewport — Freezes on exact video frame & stops capture when paused */}
+                  <div
+                    className={`video-viewport ${isStreaming ? 'viewport-active' : 'viewport-standby'}`}
+                    onClick={() => (isStreaming ? openCameraInspector(cam.camera_id) : toggleStream(cam.camera_id))}
+                    style={{ position: 'relative' }}
+                    title={isStreaming ? 'Click to expand big live window with real-time vehicle & plate inspector' : 'Click to resume camera video & capture'}
+                  >
+                    {feedMode === 'hls' && !isWebcam && !customSrc ? (
+                      <HlsPlayer
+                        hlsUrl={`https://cctv.corp8.cloud/${cam.camera_id}/index.m3u8`}
+                        className="cctv-feed-img"
+                        fallbackSrc={`/api/cameras/${cam.camera_id}/live`}
+                      />
+                    ) : (
+                      <RealTimeAICanvasPlayer
+                        cameraId={cam.camera_id}
+                        cameraName={cam.name}
+                        showAI={feedMode === 'ai'}
+                        events={events}
+                        paused={!isStreaming}
+                        pauseDetection={!isStreaming || Boolean(inspectedCamId)}
+                        customVideoSrc={customSrc}
+                        highResCapture={false}
+                        watchlistSet={watchlistSet}
+                        onAlertTriggered={onAlertTriggered}
+                        className="cctv-feed-img"
+                      />
+                    )}
 
+                    {!isStreaming && (
+                      <div
+                        onClick={(e) => toggleStream(cam.camera_id, e)}
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '8px',
+                          background: 'rgba(11, 15, 25, 0.62)',
+                          backdropFilter: 'blur(2px)',
+                          zIndex: 15,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            padding: '5px 12px',
+                            borderRadius: '999px',
+                            background: 'rgba(239, 68, 68, 0.25)',
+                            border: '1px solid rgba(248, 113, 113, 0.65)',
+                            color: '#fecaca',
+                            fontSize: '11px',
+                            fontWeight: 700,
+                          }}
+                        >
+                          <Pause size={12} />
+                          <span>PAUSED • CAPTURE STOPPED</span>
+                        </div>
+                        <span className="standby-label" style={{ color: '#e2e8f0', fontWeight: 600 }}>
+                          Click to resume video &amp; capture
+                        </span>
+                      </div>
+                    )}
+
+                    {isStreaming && (
                       <div className="viewport-hover-hint">
                         <Maximize2 size={15} />
                         <span>Expand Live View &amp; ANPR Inspector</span>
                       </div>
+                    )}
 
-                      <div className="feed-status-bar" onClick={e => e.stopPropagation()}>
-                        <span className="live-indicator">
-                          <span className="dot-live" />
-                          {customSrc
-                            ? 'PROJECT VIDEO • YOLOv8+OCR'
-                            : feedMode === 'ai'
-                            ? 'WEBRTC • YOLOv8 HUD'
-                            : 'WEBRTC • 60 FPS RAW'}
-                        </span>
-                        <div className="feed-actions">
-                          <button className="btn-feed-action" onClick={(e) => handleSnapshot(cam.camera_id, e)} title="Snapshot">
-                            <Download size={11} />
-                          </button>
-                          <button className="btn-feed-action btn-stop" onClick={(e) => toggleStream(cam.camera_id, e)} title="Pause Stream">
-                            <Square size={10} fill="currentColor" />
-                          </button>
-                        </div>
+                    <div className="feed-status-bar" onClick={e => e.stopPropagation()} style={{ zIndex: 18 }}>
+                      <span className="live-indicator">
+                        <span className={`dot-live ${!isStreaming ? 'dot-offline' : ''}`} style={!isStreaming ? { background: '#f87171', boxShadow: 'none' } : undefined} />
+                        {!isStreaming
+                          ? 'PAUSED • NO CAPTURE'
+                          : customSrc
+                          ? 'PROJECT VIDEO • YOLOv8+OCR'
+                          : feedMode === 'ai'
+                          ? 'WEBRTC • YOLOv8 HUD'
+                          : 'WEBRTC • 60 FPS RAW'}
+                      </span>
+                      <div className="feed-actions">
+                        <button className="btn-feed-action" onClick={(e) => handleSnapshot(cam.camera_id, e)} title="Snapshot">
+                          <Download size={11} />
+                        </button>
+                        <button
+                          className={`btn-feed-action ${isStreaming ? 'btn-stop' : ''}`}
+                          onClick={(e) => toggleStream(cam.camera_id, e)}
+                          title={isStreaming ? 'Pause Video & Stop Frame Capture' : 'Resume Video & Frame Capture'}
+                        >
+                          {isStreaming ? <Pause size={10} /> : <Play size={10} />}
+                        </button>
                       </div>
                     </div>
-                  ) : (
-                    <div className="video-viewport viewport-standby" onClick={(e) => toggleStream(cam.camera_id, e)}>
-                      <Camera size={22} className="standby-cam-icon" />
-                      <span className="standby-label">Click to resume stream</span>
-                    </div>
-                  )}
+                  </div>
 
                   {/* Minimal Bottom Bar on Grid Card */}
                   <div className="plates-strip" onClick={() => openCameraInspector(cam.camera_id)}>

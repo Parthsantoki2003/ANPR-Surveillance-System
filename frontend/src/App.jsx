@@ -9,6 +9,8 @@ import {
   FileSpreadsheet,
   Eye,
   Cpu,
+  Sun,
+  Moon,
 } from 'lucide-react'
 
 import GISMap from './components/GISMap'
@@ -28,7 +30,26 @@ function App() {
   const [selectedVehicle, setSelectedVehicle] = useState(null)
   const [sseConnected, setSseConnected] = useState(false)
   const [clock, setClock] = useState('')
+  const [itimsLightMode, setItimsLightMode] = useState(() => {
+    try {
+      return localStorage.getItem('sentinel_itims_theme') === 'light'
+    } catch {
+      return false
+    }
+  })
   const eventSourceRef = useRef(null)
+
+  const toggleItimsTheme = () => {
+    setItimsLightMode((prev) => {
+      const next = !prev
+      try {
+        localStorage.setItem('sentinel_itims_theme', next ? 'light' : 'dark')
+      } catch {
+        // ignore
+      }
+      return next
+    })
+  }
 
   // Live UTC Clock
   useEffect(() => {
@@ -184,7 +205,7 @@ function App() {
   }, [])
 
   return (
-    <div className="sentinel-app-root">
+    <div className={`sentinel-app-root ${itimsLightMode ? 'itims-light-mode' : ''}`}>
       {/* Unified Minimal Command Header */}
       <header className="tactical-header">
         <div className="header-left-group">
@@ -195,7 +216,7 @@ function App() {
             <div>
               <div className="brand-title-row">
                 <span className="brand-title">SENTINEL</span>
-                <span className="brand-badge-enterprise">GOV-GJ COMMAND</span>
+                <span className="brand-badge-enterprise">SYSTEMS OPERATIONAL</span>
               </div>
               <div className="brand-subtitle">Statewide CCTV Telemetry &amp; ANPR Intelligence</div>
             </div>
@@ -272,6 +293,16 @@ function App() {
             <span className={`status-dot ${sseConnected ? 'dot-online' : 'dot-offline'}`} />
             <span>{sseConnected ? 'WHEP • GPU ACTIVE' : 'RECONNECTING'}</span>
           </div>
+
+          <button
+            type="button"
+            onClick={toggleItimsTheme}
+            className="btn-icon-ghost"
+            title={itimsLightMode ? 'Switch to ITIMS Dark Aurora Theme' : 'Switch to ITIMS Light Executive Workspace'}
+            style={{ width: 32, height: 32, borderRadius: 8, cursor: 'pointer' }}
+          >
+            {itimsLightMode ? <Moon size={14} /> : <Sun size={14} />}
+          </button>
 
           <span className="header-clock">{clock}</span>
 

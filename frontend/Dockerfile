@@ -1,21 +1,20 @@
-FROM node:18-alpine
+# Stage 1: Build React + Vite production bundle
+FROM node:20-alpine AS build
 
 WORKDIR /app
 
-# Copy dependency specifications
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json* ./
 RUN npm install
 
-# Copy frontend source files
 COPY . .
-
-# Build production bundle
 RUN npm run build
 
-# Install lightweight static server
-RUN npm install -g serve
+# Stage 2: Serve SPA & reverse-proxy /api/* to backend:8000 via Nginx on port 3000
+FROM nginx:alpine
+
+COPY --from=build /app/dist /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf
 
 EXPOSE 3000
 
-# Serve static dashboard on port 3000
-CMD ["serve", "-s", "dist", "-l", "3000"]
+CMD ["nginx", "-g", "daemon off;"]

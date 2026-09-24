@@ -54,8 +54,13 @@ from utils.video_streamer import (
     stop_all_camera_feeds,
     resume_camera_feeds,
     set_single_feed_mode,
+    set_camera_pause_state,
     get_groq_api_key,
     set_groq_api_key,
+    get_anpr_engine_mode,
+    set_anpr_engine_mode,
+    get_fast_plate_ocr_model,
+    get_rapid_ocr_model,
 )
 from db.migrations import run_migrations
 
@@ -137,8 +142,17 @@ async def lifespan(app: FastAPI):
     # Preload Deep Learning AI models on startup
     try:
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, lambda: (get_vehicle_model(), get_plate_model(), get_ocr_reader()))
-        logger.info("🧠 Preloaded YOLOv8 + License Plate Detector + EasyOCR models into hot RAM.")
+        await loop.run_in_executor(
+            None,
+            lambda: (
+                get_vehicle_model(),
+                get_plate_model(),
+                get_fast_plate_ocr_model(),
+                get_rapid_ocr_model(),
+                get_ocr_reader(),
+            ),
+        )
+        logger.info("🧠 Preloaded YOLOv8 + License Plate Detector + FastPlateOCR (CCT-XS) + PP-OCRv4 + EasyOCR into hot RAM.")
     except Exception as e:
         logger.warning(f"AI model preload notice: {e}")
 
@@ -539,6 +553,18 @@ async def api_resume_feeds(camera_id: Optional[str] = None, payload: Optional[di
     return resume_camera_feeds(single_camera_id=single_cam)
 
 
+@app.post("/api/feeds/pause", tags=["Feed Controls"])
+async def api_pause_camera_feed(
+    camera_id: Optional[str] = None,
+    paused: bool = True,
+    payload: Optional[dict] = None,
+):
+    """Immediately pauses or resumes frame capture, video stream worker, and background OCR for a camera."""
+    eff_cam = camera_id or (payload or {}).get("camera_id")
+    eff_paused = paused if payload is None or "paused" not in payload else bool(payload.get("paused"))
+    return set_camera_pause_state(camera_id=eff_cam, paused=eff_paused)
+
+
 @app.post("/api/feeds/single-mode", tags=["Feed Controls"])
 async def api_set_single_feed_mode(
     enabled: bool = True,
@@ -790,7 +816,7 @@ async def export_anpr_csv(limit: int = 1000):
 
 @app.get("/api/settings/live-source", tags=["Settings"])
 async def get_live_source_settings():
-    """Retrieve current camera stream source and Groq Vision AI configuration."""
+    """Retrieve current camera stream source, ANPR engine mode, and Groq Vision AI configuration."""
     raw_email = STREAM_CONFIG.get("sentinel_email", "")
     clean_email = raw_email.replace("%40", "@")
     g_key = get_groq_api_key()
@@ -801,11 +827,17 @@ async def get_live_source_settings():
         "groq_api_key": g_key,
         "groq_enabled": bool(g_key),
         "groq_model": "qwen/qwen3.8-27b",
+        "anpr_engine_mode": get_anpr_engine_mode(),
+        "local_ai_models": ["FastPlateOCR (cct-xs-v1-global)", "RapidOCR (PP-OCRv4)", "EasyOCR (CUDA)"],
     }
 
 @app.post("/api/settings/live-source", tags=["Settings"])
-async def update_live_source_settings(settings: LiveSourceSettingsUpdate, groq_api_key: Optional[str] = None):
-    """Update camera stream source configuration dynamically."""
+async def update_live_source_settings(
+    settings: LiveSourceSettingsUpdate,
+    groq_api_key: Optional[str] = None,
+    anpr_engine_mode: Optional[str] = None,
+):
+    """Update camera stream source and ANPR engine mode dynamically and persist to .env."""
     if settings.mode:
         STREAM_CONFIG["mode"] = settings.mode
     if settings.sentinel_email:
@@ -817,14 +849,34 @@ async def update_live_source_settings(settings: LiveSourceSettingsUpdate, groq_a
         STREAM_CONFIG["custom_rtsp_url"] = settings.custom_rtsp_url.strip()
     if groq_api_key is not None:
         set_groq_api_key(groq_api_key)
+    if anpr_engine_mode is not None:
+        new_mode = set_anpr_engine_mode(anpr_engine_mode)
+        try:
+            env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+            if os.path.exists(env_path):
+                with open(env_path, "r", encoding="utf-8") as f:
+                    env_txt = f.read()
+                import re as _re
+                if "ANPR_ENGINE_MODE=" in env_txt:
+                    env_txt = _re.sub(r"ANPR_ENGINE_MODE=.*", f"ANPR_ENGINE_MODE={new_mode}", env_txt)
+                else:
+                    env_txt += f"\nANPR_ENGINE_MODE={new_mode}\n"
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write(env_txt)
+        except Exception:
+            pass
 
-    logger.info(f"⚙️ Stream settings updated: mode={STREAM_CONFIG.get('mode')}, email={STREAM_CONFIG.get('sentinel_email')}, groq_enabled={bool(get_groq_api_key())}")
+    logger.info(
+        f"⚙️ Stream settings updated: mode={STREAM_CONFIG.get('mode')}, "
+        f"anpr_engine_mode={get_anpr_engine_mode()}, groq_enabled={bool(get_groq_api_key())}"
+    )
     clean_email = STREAM_CONFIG.get("sentinel_email", "").replace("%40", "@")
     return {
         "status": "updated",
         "mode": STREAM_CONFIG.get("mode"),
         "sentinel_email": clean_email,
         "groq_enabled": bool(get_groq_api_key()),
+        "anpr_engine_mode": get_anpr_engine_mode(),
     }
 
 # ==============================================================================
