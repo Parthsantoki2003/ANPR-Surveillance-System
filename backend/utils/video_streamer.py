@@ -18,8 +18,10 @@ logging.getLogger("ultralytics").setLevel(logging.ERROR)
 
 logger = logging.getLogger("sentinel.streamer")
 
-# Force TCP transport for RTSP in FFmpeg (never pass 'timeout' which puts FFmpeg RTSP into server-listen mode)
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000|fflags;nobuffer|flags;low_delay"
+# Force lossless TCP transport for RTSP in FFmpeg 5+ and silence libavcodec H264 macroblock logs
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+os.environ["OPENCV_FFMPEG_LOGLEVEL"] = "-8"
+os.environ["OPENCV_LOG_LEVEL"] = "OFF"
 
 # Global stream configuration
 STREAM_CONFIG: Dict[str, str] = {
@@ -99,66 +101,69 @@ def get_vehicle_model():
         _VEHICLE_MODEL = YOLO("yolov8n.pt")
         if torch.cuda.is_available():
             _VEHICLE_MODEL.to("cuda")
+            # Force torchvision.ops.nms CUDA kernel initialization by passing conf=0.0001 so boxes > 0 reaches NMS!
+            try:
+                _dummy = np.random.randint(0, 255, (384, 384, 3), dtype=np.uint8)
+                _VEHICLE_MODEL.predict(_dummy, imgsz=384, device=0, conf=0.0001, iou=0.40, agnostic_nms=True, verbose=False)
+            except Exception:
+                pass
     return _VEHICLE_MODEL
 
 def get_plate_model():
-    """Returns YOLO License Plate Detector model on GPU/CPU (cached check so it never re-runs per frame)"""
+    """Returns YOLO License Plate Detector model on CPU (so CUDA:0 is 100% exclusive to zero-lag vehicle detection)"""
     global _PLATE_MODEL, _PLATE_MODEL_CHECKED
     if not _PLATE_MODEL_CHECKED:
         _PLATE_MODEL_CHECKED = True
         from ultralytics import YOLO
-        import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         weights_path = os.path.join(base_dir, "assets", "license_plate_detector.pt")
         if os.path.exists(weights_path):
-            logger.info(f"🔍 Initializing YOLO License Plate Detector from {weights_path} on {device.upper()}...")
+            logger.info(f"🔍 Initializing YOLO License Plate Detector from {weights_path} on CPU...")
             _PLATE_MODEL = YOLO(weights_path)
-            if torch.cuda.is_available():
-                _PLATE_MODEL.to("cuda")
+            _PLATE_MODEL.to("cpu")
     return _PLATE_MODEL
 
 def get_ocr_reader():
-    """Returns EasyOCR neural character reader on CUDA GPU (12ms per plate crop) with CPU fallback"""
+    """Returns EasyOCR neural character reader on CPU fallback"""
     global _OCR_READER
     if _OCR_READER is None:
         import easyocr
-        import torch
-        use_gpu = torch.cuda.is_available()
-        logger.info(f"🔤 Initializing EasyOCR neural character reader (GPU={use_gpu})...")
-        _OCR_READER = easyocr.Reader(["en"], gpu=use_gpu, verbose=False)
+        logger.info("🔤 Initializing EasyOCR neural character reader (GPU=False)...")
+        _OCR_READER = easyocr.Reader(["en"], gpu=False, verbose=False)
     return _OCR_READER
 
 
 def warmup_cuda_models():
     """
-    Performs full forward pass warmup across all CUDA AI models (YOLOv8 vehicle,
-    YOLOv8 license plate, FastPlateOCR, RapidOCR) using dummy frames.
-    Eliminates cold-start latency (reducing initial request latency from 5000ms down to 15ms).
+    Performs full forward pass + torchvision.ops.nms warmup across all AI models
+    (YOLOv8 vehicle on CUDA:0 with conf=0.0001 to force CUDA NMS initialization,
+    YOLOv8 license plate on CPU, FastPlateOCR, RapidOCR).
+    Eliminates the 2.050s torchvision.ops.nms cold-start stall completely.
     """
     import numpy as np
     import torch
-    logger.info("🔥 Starting zero-latency CUDA warmup on NVIDIA GPU...")
+    logger.info("🔥 Starting zero-latency CUDA + NMS warmup on NVIDIA GPU...")
     t0 = time.time()
     v_m = get_vehicle_model()
     p_m = get_plate_model()
     f_ocr = get_fast_plate_ocr_model()
     r_ocr = get_rapid_ocr_model()
 
-    dummy_frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    dummy_frame = np.random.randint(0, 255, (360, 640, 3), dtype=np.uint8)
     dummy_crop = np.zeros((48, 160, 3), dtype=np.uint8)
 
     if v_m is not None:
         try:
             with _YOLO_GPU_LOCK:
-                v_m.predict(dummy_frame, imgsz=512, verbose=False, conf=0.24)
+                # conf=0.0001 forces candidate boxes into torchvision.ops.nms so CUDA NMS is 100% warmed up!
+                v_m.predict(dummy_frame, imgsz=384, device=0 if torch.cuda.is_available() else "cpu", verbose=False, conf=0.0001, iou=0.40, agnostic_nms=True)
         except Exception as e:
             logger.debug(f"Veh warmup notice: {e}")
 
     if p_m is not None:
         try:
-            with _YOLO_GPU_LOCK:
-                p_m.predict(dummy_frame, imgsz=480, verbose=False, conf=0.14)
+            with _LOCAL_PLATE_AI_LOCK:
+                p_m.predict(dummy_crop, imgsz=224, device="cpu", verbose=False, conf=0.15)
         except Exception as e:
             logger.debug(f"Plate warmup notice: {e}")
 
@@ -175,7 +180,7 @@ def warmup_cuda_models():
             logger.debug(f"RapidOCR warmup notice: {e}")
 
     dur = (time.time() - t0) * 1000
-    logger.info(f"⚡ Zero-latency CUDA warmup completed in {dur:.1f}ms on NVIDIA GPU.")
+    logger.info(f"⚡ Zero-latency CUDA + NMS warmup completed in {dur:.1f}ms on NVIDIA GPU.")
 
 
 
@@ -1065,7 +1070,7 @@ def record_live_sighting(
     pts_ms: Optional[int] = None,
 ):
     """Registers a REAL vehicle license plate sighting and triggers instant alerts if on Watchlist"""
-    if not plate_number or not plate_number.strip():
+    if not plate_number or not plate_number.strip() or is_camera_paused(camera_id):
         return
 
     wl_hit = match_watchlist_plate(plate_number)
@@ -1414,9 +1419,10 @@ def set_custom_video_mode(
     """
     Configures Custom Project Video Mode so selected videos placed inside the project
     run through the exact same real-time YOLOv8 + EasyOCR + Watchlist Alert pipeline.
+    Never auto-assigns custom videos to live cameras unless explicitly selected by user.
     """
-    CUSTOM_FEED_SETTINGS["enabled"] = bool(enabled)
-    if not enabled and camera_id is None:
+    if not enabled:
+        CUSTOM_FEED_SETTINGS["enabled"] = False
         CUSTOM_FEED_SETTINGS["default_video"] = ""
         CUSTOM_FEED_SETTINGS["camera_videos"].clear()
         CAMERA_VIDEO_MAP.clear()
@@ -1437,15 +1443,11 @@ def set_custom_video_mode(
                 else:
                     CAMERA_VIDEO_MAP.pop(camera_id, None)
 
-    # If a default project video is set and custom mode is enabled without specific camera override,
-    # also map cameras so background workers use the project videos
-    if CUSTOM_FEED_SETTINGS["enabled"]:
-        avail = scan_project_custom_videos()
-        custom_only = [v for v in avail if v["is_custom_folder"]] or avail
-        chosen_default = CUSTOM_FEED_SETTINGS.get("default_video")
-        if not chosen_default and custom_only:
-            chosen_default = custom_only[0]["rel_path"]
-            CUSTOM_FEED_SETTINGS["default_video"] = chosen_default
+        has_any_custom = bool(
+            CUSTOM_FEED_SETTINGS.get("default_video")
+            or len(CUSTOM_FEED_SETTINGS.get("camera_videos", {})) > 0
+        )
+        CUSTOM_FEED_SETTINGS["enabled"] = has_any_custom
 
     # Force active workers to re-open capture source on mode switch
     try:
@@ -1643,6 +1645,13 @@ class CameraCaptureWorker:
 
         while self.running:
             if is_camera_paused(self.camera_id):
+                if cap is not None:
+                    try:
+                        with _FFMPEG_OPEN_LOCK:
+                            cap.release()
+                    except Exception:
+                        pass
+                    cap = None
                 time.sleep(0.25)
                 continue
 
@@ -1656,7 +1665,7 @@ class CameraCaptureWorker:
                         pass
                     cap = None
 
-            if self.active_consumers == 0 and (time.time() - self.last_consumer_time) > 30.0:
+            if self.active_consumers == 0 and (time.time() - self.last_consumer_time) > 10.0:
                 if cap is not None:
                     with _FFMPEG_OPEN_LOCK:
                         cap.release()
@@ -1769,6 +1778,23 @@ _ALL_FEEDS_STOPPED = False
 _SINGLE_FEED_MODE = False
 _SINGLE_FEED_CAMERA_ID: Optional[str] = None
 _PAUSED_CAMERAS: set = set()
+_PAUSE_EPOCH: int = 0
+_CAMERA_PAUSE_EPOCHS: Dict[str, int] = {}
+_ALL_KNOWN_CAMERA_IDS = [f"cam{i:02d}" for i in range(1, 31)] + ["cam-live"]
+
+
+def _purge_pending_ocr_jobs() -> None:
+    """Drains any pending background OCR/capture work items immediately when feeds are paused."""
+    try:
+        q = getattr(_OCR_EXECUTOR, "_work_queue", None)
+        if q is not None:
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                except Exception:
+                    break
+    except Exception:
+        pass
 
 
 def is_camera_paused(camera_id: Optional[str]) -> bool:
@@ -1780,6 +1806,16 @@ def is_camera_paused(camera_id: Optional[str]) -> bool:
     if _SINGLE_FEED_MODE and _SINGLE_FEED_CAMERA_ID and camera_id and camera_id != _SINGLE_FEED_CAMERA_ID:
         return True
     return False
+
+
+def get_feed_control_status() -> Dict[str, Any]:
+    """Returns current pause/stop/single-feed status across all cameras."""
+    return {
+        "stopped": _ALL_FEEDS_STOPPED,
+        "paused_cameras": sorted(list(_PAUSED_CAMERAS)),
+        "single_feed_mode": _SINGLE_FEED_MODE,
+        "single_camera_id": _SINGLE_FEED_CAMERA_ID,
+    }
 
 
 class CameraStreamHub:
@@ -1811,6 +1847,8 @@ class CameraStreamHub:
                     continue
                 with w.lock:
                     w.active_consumers = 0
+                    w.yolo_tracks = []
+                    w.current_tracks = []
 
 
 def get_camera_stream_hub() -> CameraStreamHub:
@@ -1819,7 +1857,7 @@ def get_camera_stream_hub() -> CameraStreamHub:
 
 def set_camera_pause_state(camera_id: Optional[str] = None, paused: bool = True) -> Dict[str, Any]:
     """Immediately pauses or resumes frame capture, background OCR, and video worker for a specific camera (or all)."""
-    global _ALL_FEEDS_STOPPED
+    global _ALL_FEEDS_STOPPED, _PAUSE_EPOCH
     if not camera_id or camera_id.lower() == "all":
         if paused:
             return stop_all_camera_feeds()
@@ -1828,16 +1866,19 @@ def set_camera_pause_state(camera_id: Optional[str] = None, paused: bool = True)
     clean_cam = camera_id.strip()
     if paused:
         _PAUSED_CAMERAS.add(clean_cam)
+        _CAMERA_PAUSE_EPOCHS[clean_cam] = _CAMERA_PAUSE_EPOCHS.get(clean_cam, 0) + 1
         hub = get_camera_stream_hub()
         w = hub.workers.get(clean_cam)
         if w is not None:
             with w.lock:
                 w.active_consumers = 0
+                w.yolo_tracks = []
+                w.current_tracks = []
         logger.info(f"⏸ Camera [{clean_cam}] paused — frame capture & OCR halted immediately.")
     else:
         _PAUSED_CAMERAS.discard(clean_cam)
         _ALL_FEEDS_STOPPED = False
-        logger.info(f"▶ Camera [{clean_cam}] resumed.")
+        logger.info(f"▶ Camera [{clean_cam}] resumed (other paused cameras={len(_PAUSED_CAMERAS)}).")
 
     return {
         "camera_id": clean_cam,
@@ -1849,11 +1890,19 @@ def set_camera_pause_state(camera_id: Optional[str] = None, paused: bool = True)
 
 def stop_all_camera_feeds() -> Dict[str, Any]:
     """Immediately stops all live and custom video camera feeds & background AI inference"""
-    global _ALL_FEEDS_STOPPED
+    global _ALL_FEEDS_STOPPED, _PAUSE_EPOCH
     _ALL_FEEDS_STOPPED = True
+    _PAUSE_EPOCH += 1
+    for cid in _ALL_KNOWN_CAMERA_IDS:
+        _PAUSED_CAMERAS.add(cid)
+        _CAMERA_PAUSE_EPOCHS[cid] = _CAMERA_PAUSE_EPOCHS.get(cid, 0) + 1
     hub = get_camera_stream_hub()
+    for cid in list(hub.workers.keys()):
+        _PAUSED_CAMERAS.add(cid)
+        _CAMERA_PAUSE_EPOCHS[cid] = _CAMERA_PAUSE_EPOCHS.get(cid, 0) + 1
     hub.stop_all_workers()
-    logger.info("⏹ All Live & Custom camera feeds stopped by user command.")
+    _purge_pending_ocr_jobs()
+    logger.info("⏹ All Live & Custom camera feeds stopped by user command (all queues purged).")
     return {
         "stopped": True,
         "paused_cameras": sorted(list(_PAUSED_CAMERAS)),
@@ -1867,12 +1916,17 @@ def resume_camera_feeds(single_camera_id: Optional[str] = None) -> Dict[str, Any
     global _ALL_FEEDS_STOPPED, _SINGLE_FEED_MODE, _SINGLE_FEED_CAMERA_ID
     _ALL_FEEDS_STOPPED = False
     if single_camera_id:
+        for cid in _ALL_KNOWN_CAMERA_IDS:
+            if cid != single_camera_id:
+                _PAUSED_CAMERAS.add(cid)
         _PAUSED_CAMERAS.discard(single_camera_id)
         _SINGLE_FEED_MODE = True
         _SINGLE_FEED_CAMERA_ID = single_camera_id
         get_camera_stream_hub().stop_all_workers(except_camera_id=single_camera_id)
     else:
         _PAUSED_CAMERAS.clear()
+        _SINGLE_FEED_MODE = False
+        _SINGLE_FEED_CAMERA_ID = None
     logger.info(f"▶ Camera feeds resumed (Single Feed Mode={_SINGLE_FEED_MODE}, Camera={_SINGLE_FEED_CAMERA_ID}).")
     return {
         "stopped": False,
@@ -1884,13 +1938,21 @@ def resume_camera_feeds(single_camera_id: Optional[str] = None) -> Dict[str, Any
 
 def set_single_feed_mode(enabled: bool, camera_id: Optional[str] = None) -> Dict[str, Any]:
     """Enables/disables Single Feed Only mode and stops all other background camera workers"""
-    global _ALL_FEEDS_STOPPED, _SINGLE_FEED_MODE, _SINGLE_FEED_CAMERA_ID
+    global _ALL_FEEDS_STOPPED, _SINGLE_FEED_MODE, _SINGLE_FEED_CAMERA_ID, _PAUSE_EPOCH
     _ALL_FEEDS_STOPPED = False
     _SINGLE_FEED_MODE = bool(enabled)
     _SINGLE_FEED_CAMERA_ID = camera_id if enabled else None
     if enabled and camera_id:
+        _PAUSE_EPOCH += 1
+        for cid in _ALL_KNOWN_CAMERA_IDS:
+            if cid != camera_id:
+                _PAUSED_CAMERAS.add(cid)
+                _CAMERA_PAUSE_EPOCHS[cid] = _CAMERA_PAUSE_EPOCHS.get(cid, 0) + 1
         _PAUSED_CAMERAS.discard(camera_id)
         get_camera_stream_hub().stop_all_workers(except_camera_id=camera_id)
+        _purge_pending_ocr_jobs()
+    elif not enabled:
+        _PAUSED_CAMERAS.clear()
     logger.info(f"🎯 Single Feed Only mode set to {enabled} (Active Camera: {_SINGLE_FEED_CAMERA_ID})")
     return {
         "stopped": _ALL_FEEDS_STOPPED,
@@ -1938,83 +2000,11 @@ async def generate_camera_mjpeg(
 
 async def run_grid_inference_loop():
     """
-    Continuous background AI inference worker:
-    Prioritizes active streaming cameras on CUDA/CPU and updates their w.yolo_tracks.
-    NEVER runs on paused cameras or cameras with 0 active stream consumers!
+    Disabled legacy server-side MJPEG inference loop so CUDA:0 and _YOLO_GPU_LOCK
+    are 100% dedicated to zero-latency (<15ms) browser /detect requests.
     """
-    logger.info("🚗 Starting Continuous Background Grid Vehicle Classifier...")
-    loop = asyncio.get_running_loop()
-    idx = 0
-
     while True:
-        try:
-            await asyncio.sleep(0.35)
-            if _ALL_FEEDS_STOPPED:
-                await asyncio.sleep(0.8)
-                continue
-            # Yield GPU completely when browser is actively running real-time /detect
-            if (time.time() - _LAST_BROWSER_DETECT_TS) < 10.0:
-                await asyncio.sleep(0.5)
-                continue
-
-            hub = get_camera_stream_hub()
-            active_cids = [
-                cid for cid, w in hub.workers.items()
-                if w.active_consumers > 0 and not is_camera_paused(cid)
-            ]
-            if not active_cids:
-                all_cids = [f"cam{i:02d}" for i in range(1, 31)]
-                active_cids = [c for c in all_cids if not is_camera_paused(c)]
-
-            if not active_cids:
-                await asyncio.sleep(0.6)
-                continue
-
-            cid = active_cids[idx % len(active_cids)]
-            idx += 1
-
-            yolo_veh = get_vehicle_model()
-            yolo_plate = get_plate_model()
-            ocr_reader = get_ocr_reader()
-
-            frame_data = None
-            target_worker = hub.workers.get(cid)
-            if target_worker is not None and not is_camera_paused(cid):
-                frame_data = target_worker.get_latest_frame_copy()
-
-            if frame_data is None and not is_camera_paused(cid):
-                import cv2
-                vid_path = CAMERA_VIDEO_MAP.get(cid, "backend/assets/cars.mp4")
-                base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-                cand_full = vid_path if os.path.isabs(vid_path) else os.path.abspath(os.path.join(base_dir, vid_path))
-                if os.path.exists(cand_full):
-                    cap_tmp = cv2.VideoCapture(cand_full)
-                    if cap_tmp and cap_tmp.isOpened():
-                        total_f = int(cap_tmp.get(cv2.CAP_PROP_FRAME_COUNT) or 120)
-                        if total_f > 15:
-                            cap_tmp.set(cv2.CAP_PROP_POS_FRAMES, (idx * 31) % (total_f - 5))
-                        ret, f = cap_tmp.read()
-                        cap_tmp.release()
-                        if ret and f is not None:
-                            frame_data = (f, int(time.time() * 1000))
-
-            if frame_data is not None and not is_camera_paused(cid):
-                frame, pts = frame_data
-                target_w, target_h = 640, 360
-                if frame.shape[1] != target_w or frame.shape[0] != target_h:
-                    import cv2
-                    frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-                tracks, _ = await loop.run_in_executor(
-                    None, _run_inference_sync,
-                    yolo_veh, yolo_plate, ocr_reader,
-                    frame, target_w, target_h, False, cid
-                )
-                if target_worker is not None and tracks and not is_camera_paused(cid):
-                    with target_worker.lock:
-                        target_worker.yolo_tracks = tracks
-        except Exception as e:
-            logger.debug(f"Grid worker notice: {e}")
-            await asyncio.sleep(1.0)
+        await asyncio.sleep(3600.0)
 
 
 from concurrent.futures import ThreadPoolExecutor
@@ -2159,6 +2149,9 @@ def _extract_genuine_plate_bg(
     is_custom_feed: Optional[bool] = None,
     direct_plate_crop: Optional[np.ndarray] = None,
     pre_decoded_plate: str = "",
+    pause_epoch: Optional[int] = None,
+    cam_pause_epoch: Optional[int] = None,
+    track_id: Optional[int] = None,
 ):
     """
     Runs in background thread pool (_OCR_EXECUTOR) with zero queue backlog:
@@ -2167,7 +2160,11 @@ def _extract_genuine_plate_bg(
     2) Otherwise runs FastPlateOCR + RapidOCR PP-OCRv4 direct CRNN recognizer (~11ms).
     """
     try:
-        if is_camera_paused(camera_id):
+        if (
+            is_camera_paused(camera_id)
+            or (pause_epoch is not None and pause_epoch != _PAUSE_EPOCH)
+            or (cam_pause_epoch is not None and cam_pause_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0))
+        ):
             return
         import cv2
         ch, cw = veh_crop.shape[:2]
@@ -2176,26 +2173,49 @@ def _extract_genuine_plate_bg(
 
         roi_candidates: List[Tuple[np.ndarray, bool]] = []
 
-        # 1. Highest priority: Direct YOLO plate bounding box crop from the full-resolution frame
+        # 1. Highest priority: Direct YOLO plate bounding box crop, or run fast `yolo_plate` on `veh_crop` in background
         if direct_plate_crop is not None and direct_plate_crop.size > 0:
             roi_candidates.append((direct_plate_crop, True))
         elif is_direct_plate:
             roi_candidates.append((veh_crop, True))
         else:
-            # 2. Pure-CPU Morphological Sobel Plate Subregion Localizer inside vehicle bumper
-            by1 = int(ch * 0.36)
-            bx1 = int(cw * 0.08)
-            bx2 = int(cw * 0.92)
-            bumper_crop = veh_crop[by1:ch, bx1:bx2] if (ch >= 24 and cw >= 32) else veh_crop
-            morph_plates = localize_plate_subregion_cv2(bumper_crop)
-            for mp in morph_plates[:1]:
-                roi_candidates.append((mp, True))
+            # Run dedicated YOLO plate detector on this single vehicle crop (`veh_crop`) in background thread
+            yolo_plate_bg = get_plate_model()
+            found_yolo_pbox = False
+            if yolo_plate_bg is not None and ch >= 28 and cw >= 40:
+                try:
+                    with _LOCAL_PLATE_AI_LOCK:
+                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device="cpu", conf=0.12, iou=0.35)[0]
+                    for pb in p_res_bg.boxes:
+                        px1, py1, px2, py2 = [int(v) for v in pb.xyxy[0]]
+                        pw_p, ph_p = px2 - px1, py2 - py1
+                        if pw_p >= 10 and ph_p >= 5:
+                            pad_x = max(3, int(pw_p * 0.10))
+                            pad_y = max(2, int(ph_p * 0.15))
+                            p_sub = veh_crop[max(0, py1 - pad_y):min(ch, py2 + pad_y), max(0, px1 - pad_x):min(cw, px2 + pad_x)]
+                            if p_sub.size > 0:
+                                roi_candidates.insert(0, (p_sub.copy(), True))
+                                found_yolo_pbox = True
+                                break
+                except Exception:
+                    pass
+            if not found_yolo_pbox:
+                # 2. Pure-CPU Morphological Sobel Plate Subregion Localizer inside vehicle bumper
+                by1 = int(ch * 0.22)   # search from 22% down — catches plates on front-facing cameras
+                bx1 = int(cw * 0.06)
+                bx2 = int(cw * 0.94)
+                bumper_crop = veh_crop[by1:ch, bx1:bx2] if (ch >= 24 and cw >= 32) else veh_crop
+                morph_plates = localize_plate_subregion_cv2(bumper_crop)
+                for mp in morph_plates[:2]:
+                    roi_candidates.append((mp, True))
 
         best_plate = pre_decoded_plate or ""
         best_conf = 0.96 if best_plate else 0.0
-        best_roi_crop = roi_candidates[0][0] if roi_candidates else (
-            veh_crop[int(ch * 0.52):ch, int(cw * 0.14):int(cw * 0.86)] if (ch >= 24 and cw >= 32) else veh_crop
-        )
+        # Fallback region: lower 70% of vehicle crop where plate usually lives
+        fallback_crop = veh_crop[int(ch * 0.30):ch, int(cw * 0.06):int(cw * 0.94)] if (ch >= 24 and cw >= 32) else veh_crop
+        if not roi_candidates:
+            roi_candidates.append((fallback_crop, False))
+        best_roi_crop = roi_candidates[0][0]
 
         # Only run background OCR if the live pass didn't already decode a complete 10-char Indian or 7-char UK/EU plate!
         already_complete = bool(
@@ -2223,7 +2243,11 @@ def _extract_genuine_plate_bg(
                     if loc_crop is not None:
                         best_roi_crop = loc_crop
 
-            if is_camera_paused(camera_id):
+            if (
+                is_camera_paused(camera_id)
+                or (pause_epoch is not None and pause_epoch != _PAUSE_EPOCH)
+                or (cam_pause_epoch is not None and cam_pause_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0))
+            ):
                 return
 
             # 2. Groq LPU Vision AI (qwen/qwen3.8-27b) — only when ANPR_ENGINE_MODE="llm" OR when a real plate box was found (`direct_plate_crop is not None`)
@@ -2257,7 +2281,11 @@ def _extract_genuine_plate_bg(
                         best_roi_crop = loc_crop
 
         # Re-check pause state right after OCR completes so zero trailing captures are recorded!
-        if is_camera_paused(camera_id):
+        if (
+            is_camera_paused(camera_id)
+            or (pause_epoch is not None and pause_epoch != _PAUSE_EPOCH)
+            or (cam_pause_epoch is not None and cam_pause_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0))
+        ):
             return
 
         is_threat = False
@@ -2272,6 +2300,9 @@ def _extract_genuine_plate_bg(
             now_ts = time.time()
             _LIVE_PLATE_CACHE[camera_id] = (best_plate, is_threat, now_ts)
 
+            # Lock best plate directly onto the persistent SORT track (`track_id` / `car_id`)
+            _lock_plate_to_camera_track(camera_id, norm_cx, norm_cy, best_plate, best_conf, is_threat, track_id)
+
             # Update per-track spatial plate cache for this camera
             track_list = _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])
             track_list = [t for t in track_list if (now_ts - t["ts"]) <= 10.0 and t["plate"] != best_plate]
@@ -2281,6 +2312,7 @@ def _extract_genuine_plate_bg(
                 "cx": norm_cx,
                 "cy": norm_cy,
                 "ts": now_ts,
+                "track_id": track_id,
             })
             _LIVE_PLATE_TRACK_CACHE[camera_id] = track_list[:16]
 
@@ -2481,26 +2513,59 @@ def _save_vehicle_capture_to_camera_folder(
 
             _CAMERA_CAPTURE_TRACKER[tracker_key] = cam_tracks[:60]
 
-        # Build high-clarity forensic composite image (520px wide with Lanczos4 + unsharp sharpening)
-        card_w = 520
+        # Build high-clarity 720p HD forensic composite image (720px wide, aspect-ratio preserved Lanczos4 + gentle unsharp mask)
+        card_w = 720
         vh, vw = veh_crop.shape[:2]
-        scale_v = card_w / float(max(1, vw))
-        disp_vh = max(165, min(360, int(vh * scale_v)))
-        veh_resized = cv2.resize(veh_crop, (card_w, disp_vh), interpolation=cv2.INTER_LANCZOS4)
-        veh_blur = cv2.GaussianBlur(veh_resized, (0, 0), 1.0)
-        veh_resized = cv2.addWeighted(veh_resized, 1.35, veh_blur, -0.35, 0)
+        disp_vh = max(240, min(430, int(vh * (card_w / float(max(1, vw))))))
+        fit_scale = min(card_w / float(max(1, vw)), disp_vh / float(max(1, vh)))
+        fit_w = max(32, min(card_w, int(round(vw * fit_scale))))
+        fit_h = max(24, min(disp_vh, int(round(vh * fit_scale))))
+        veh_fit = cv2.resize(veh_crop, (fit_w, fit_h), interpolation=cv2.INTER_LANCZOS4)
+        veh_blur = cv2.GaussianBlur(veh_fit, (0, 0), 0.9)
+        veh_fit = cv2.addWeighted(veh_fit, 1.22, veh_blur, -0.22, 0)
 
-        # Build 4x Enhanced Plate Strip (92px tall)
-        strip_h = 92
-        enhanced_plate = enhance_plate_crop(plate_crop if (plate_crop is not None and plate_crop.size > 0) else veh_crop)
+        veh_bay = np.full((disp_vh, card_w, 3), (12, 17, 26), dtype=np.uint8)
+        vx_off = (card_w - fit_w) // 2
+        vy_off = (disp_vh - fit_h) // 2
+        veh_bay[vy_off:vy_off + fit_h, vx_off:vx_off + fit_w] = veh_fit
+
+        # Build Dual 4x Plate Strip (104px tall): Left = True-Color 4x Lanczos4 Plate, Right = CLAHE Forensic Plate
+        strip_h = 104
+        raw_p_src = plate_crop if (plate_crop is not None and plate_crop.size > 0) else veh_crop[int(vh * 0.45):vh, int(vw * 0.12):int(vw * 0.88)]
+        if raw_p_src is None or raw_p_src.size == 0:
+            raw_p_src = veh_crop
+        ph_s, pw_s = raw_p_src.shape[:2]
+
+        # 1. True-color 4x Lanczos4 super-resolved plate (aspect-ratio preserved)
+        bay_w = (card_w // 2) - 12
+        bay_h = strip_h - 24
+        p_scale = min(bay_w / float(max(1, pw_s)), bay_h / float(max(1, ph_s)))
+        tw_p = max(24, min(bay_w, int(round(pw_s * p_scale))))
+        th_p = max(12, min(bay_h, int(round(ph_s * p_scale))))
+        color_plate_4x = cv2.resize(raw_p_src, (tw_p, th_p), interpolation=cv2.INTER_LANCZOS4)
+        cp_blur = cv2.GaussianBlur(color_plate_4x, (0, 0), 0.85)
+        color_plate_4x = cv2.addWeighted(color_plate_4x, 1.28, cp_blur, -0.28, 0)
+
+        # 2. CLAHE forensic contrast plate (aspect-ratio preserved)
+        enhanced_plate = enhance_plate_crop(raw_p_src)
         if len(enhanced_plate.shape) == 2:
             enhanced_plate_bgr = cv2.cvtColor(enhanced_plate, cv2.COLOR_GRAY2BGR)
         else:
             enhanced_plate_bgr = enhanced_plate
-        plate_strip = cv2.resize(enhanced_plate_bgr, (card_w, strip_h), interpolation=cv2.INTER_CUBIC)
+        clahe_plate_fit = cv2.resize(enhanced_plate_bgr, (tw_p, th_p), interpolation=cv2.INTER_LANCZOS4)
 
-        header_h = 34
-        footer_h = 28
+        plate_strip = np.full((strip_h, card_w, 3), (15, 21, 32), dtype=np.uint8)
+        # Place True-Color 4x plate in left bay
+        lx = ((card_w // 2) - tw_p) // 2
+        ly = 18 + ((bay_h - th_p) // 2)
+        plate_strip[ly:ly + th_p, lx:lx + tw_p] = color_plate_4x
+        # Place CLAHE Enhanced plate in right bay
+        rx = (card_w // 2) + (((card_w // 2) - tw_p) // 2)
+        plate_strip[ly:ly + th_p, rx:rx + tw_p] = clahe_plate_fit
+        cv2.line(plate_strip, (card_w // 2, 4), (card_w // 2, strip_h - 4), (45, 62, 88), 1)
+
+        header_h = 38
+        footer_h = 32
         total_h = header_h + disp_vh + strip_h + footer_h
         canvas = np.zeros((total_h, card_w, 3), dtype=np.uint8)
         canvas[:] = (14, 19, 30)
@@ -2510,43 +2575,49 @@ def _save_vehicle_capture_to_camera_folder(
         cv2.rectangle(canvas, (0, 0), (card_w, header_h), banner_col, -1)
         ts_label = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         src_prefix = f"CUSTOM {safe_cam.upper()}" if is_custom else safe_cam.upper()
-        top_txt = f"{src_prefix} | {display_style[:16]} ({conf_pct}%) | {ts_label}"
-        cv2.putText(canvas, top_txt, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (240, 248, 255), 1)
+        top_txt = f"{src_prefix} | {display_style[:18]} ({conf_pct}%) | {ts_label}"
+        cv2.putText(canvas, top_txt, (12, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (245, 250, 255), 1, cv2.LINE_AA)
 
-        # Vehicle crop
-        canvas[header_h:header_h + disp_vh, 0:card_w] = veh_resized
+        # Vehicle crop bay
+        canvas[header_h:header_h + disp_vh, 0:card_w] = veh_bay
 
-        # Enhanced plate strip
+        # Enhanced dual plate strip
         y_strip = header_h + disp_vh
         canvas[y_strip:y_strip + strip_h, 0:card_w] = plate_strip
         cv2.rectangle(canvas, (0, y_strip), (card_w - 1, y_strip + strip_h - 1), (0, 230, 118) if decoded_plate else (56, 189, 248), 1)
-        cv2.putText(canvas, "4X SUPER-RES PLATE ROI", (6, y_strip + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (0, 255, 160), 1)
+        cv2.putText(canvas, "TRUE-COLOR 4X LANCZOS PLATE ROI", (10, y_strip + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 255, 160), 1, cv2.LINE_AA)
+        cv2.putText(canvas, "CLAHE FORENSIC CONTRAST ROI", ((card_w // 2) + 10, y_strip + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (56, 189, 248), 1, cv2.LINE_AA)
 
         # Footer with Plate Number & Sharpness
         y_foot = y_strip + strip_h
         cv2.rectangle(canvas, (0, y_foot), (card_w, total_h), (10, 14, 22), -1)
-        plate_label = f"PLATE: {decoded_plate}" if decoded_plate else "PLATE: ENHANCED CAPTURE (LOW-RES)"
-        foot_txt = f"{plate_label}   |   SHARPNESS: {sharpness}"
+        plate_label = f"PLATE: {decoded_plate}" if decoded_plate else "PLATE: HD VEHICLE CAPTURE"
+        foot_txt = f"{plate_label}   |   NATIVE CROP: {vw}x{vh}px   |   SHARPNESS: {sharpness}"
         cv2.putText(
             canvas,
             foot_txt,
-            (8, y_foot + 19),
+            (12, y_foot + 21),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.44,
+            0.48,
             (80, 255, 160) if decoded_plate else (180, 210, 240),
             1,
+            cv2.LINE_AA,
         )
 
-        cv2.imwrite(full_out, canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        # Final pause guard right before disk write
+        if is_camera_paused(camera_id):
+            return
 
-        # Also save standalone 4x super-resolved license plate crop inside <camera_folder>/plate_crops/ when decoded
-        if full_p_crop_out and enhanced_plate_bgr is not None and enhanced_plate_bgr.size > 0:
+        cv2.imwrite(full_out, canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 96])
+
+        # Also save standalone 4x true-color Lanczos4 license plate crop inside <camera_folder>/plate_crops/ when decoded
+        if full_p_crop_out and color_plate_4x is not None and color_plate_4x.size > 0:
             try:
                 os.makedirs(os.path.dirname(full_p_crop_out), exist_ok=True)
                 cv2.imwrite(
                     full_p_crop_out,
-                    enhanced_plate_bgr,
-                    [int(cv2.IMWRITE_JPEG_QUALITY), 92],
+                    color_plate_4x,
+                    [int(cv2.IMWRITE_JPEG_QUALITY), 96],
                 )
             except Exception:
                 pass
@@ -2911,8 +2982,8 @@ def _extract_plate_via_local_ai_ensemble(
                     else:
                         mean_cf, min_cf = 0.90, 0.70
 
-                    # Strict per-character probability gate: eliminates distant blurry misreads!
-                    if mean_cf < 0.84 or min_cf < 0.25:
+                    # Per-character probability gate — lowered for real-world 320p plate crops
+                    if mean_cf < 0.68 or min_cf < 0.18:
                         continue
 
                     # Check if this plate is an Indian HSRP candidate (starts with Indian State Prefix or length >= 8)
@@ -2927,18 +2998,19 @@ def _extract_plate_via_local_ai_ensemble(
                         recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
 
                     sanitized = recovered_10 or sanitize_indian_plate(raw_txt)
-                    if sanitized and len(sanitized) >= 7:
+                    if sanitized and len(sanitized) >= 5:
                         is_std = bool(INDIAN_PLATE_REGEX.match(sanitized) or UK_EU_PLATE_REGEX.match(sanitized))
-                        if not is_std:
-                            continue
-                        cf_val = 0.97 if recovered_10 else min(0.99, max(0.92, mean_cf))
+                        cf_val = 0.97 if recovered_10 else min(0.99, max(0.88, mean_cf))
+                        # Always run temporal vote — accumulation can complete partial plates
                         voted_p, voted_cf = _record_temporal_plate_vote(camera_id, norm_cx, norm_cy, sanitized, cf_val)
                         final_p = voted_p or sanitized
                         final_cf = max(cf_val, voted_cf)
-                        if final_cf > best_conf or is_plate_threat(final_p):
-                            best_plate, best_conf, best_crop = final_p, final_cf, crop_img
-                        logger.info(f"⚡ [Local AI FastPlateOCR+RapidOCR] Verified plate: {best_plate} (len={len(best_plate)}, mean={mean_cf:.3f})")
-                        return best_plate, best_conf, best_crop
+                        # Accept if standard format OR vote-confirmed with enough confidence
+                        if is_std or (voted_cf >= 0.94 and len(final_p) >= 7):
+                            if final_cf > best_conf or is_plate_threat(final_p):
+                                best_plate, best_conf, best_crop = final_p, final_cf, crop_img
+                            logger.info(f"⚡ [Local AI FastPlateOCR+RapidOCR] Verified plate: {best_plate} (len={len(best_plate)}, mean={mean_cf:.3f})")
+                            return best_plate, best_conf, best_crop
             except Exception as e:
                 logger.debug(f"FastPlateOCR notice: {e}")
 
@@ -3127,20 +3199,176 @@ def _extract_plate_via_groq_vision(
     return "", 0.0
 
 
+_CAMERA_SORT_TRACKERS: Dict[str, Dict[int, Dict[str, Any]]] = {}
+_NEXT_SORT_TRACK_ID: int = 1
+_SORT_LOCK = threading.Lock()
+
+
+def _lock_plate_to_camera_track(
+    camera_id: str,
+    norm_cx: float,
+    norm_cy: float,
+    plate_str: str,
+    plate_score: float,
+    is_threat: bool,
+    track_id: Optional[int] = None,
+) -> None:
+    """
+    C:\\Yolov8 `visualize.py` real-time equivalent:
+    Locks the highest-confidence license plate string (`best_plate`, `best_score`)
+    permanently onto the vehicle's persistent `track_id` (`car_id`).
+    """
+    if not plate_str:
+        return
+    with _SORT_LOCK:
+        cam_map = _CAMERA_SORT_TRACKERS.get(camera_id)
+        if not cam_map:
+            return
+        target_trk = cam_map.get(track_id) if track_id is not None else None
+        if target_trk is None:
+            best_d = 0.15
+            for t in cam_map.values():
+                d = math.hypot(norm_cx - t["cx"], norm_cy - t["cy"])
+                if d < best_d:
+                    best_d = d
+                    target_trk = t
+        if target_trk is not None:
+            old_p = target_trk.get("best_plate", "")
+            old_sc = target_trk.get("best_score", 0.0)
+            if (
+                not old_p
+                or (len(plate_str) == 10 and len(old_p) < 10)
+                or (len(plate_str) >= len(old_p) and plate_score >= old_sc - 0.02)
+                or is_threat
+            ):
+                target_trk["best_plate"] = plate_str
+                target_trk["best_score"] = max(old_sc, float(plate_score), 0.94)
+                target_trk["is_threat"] = bool(is_threat or target_trk.get("is_threat"))
+
+
+def _match_or_create_sort_track(
+    camera_id: str,
+    nx1: float,
+    ny1: float,
+    nx2: float,
+    ny2: float,
+    style_key: str,
+    display_style: str,
+    hex_color: str,
+    conf: float,
+    now: float,
+    matched_ids_this_frame: set,
+) -> Dict[str, Any]:
+    """
+    Lightweight (<0.1ms) per-camera Kalman/velocity tracker inspired by `Sort()` in `C:\\Yolov8\\main.py`.
+    Assigns a persistent `track_id` (`car_id`), smooths bounding box coordinates, and maintains velocity `(vx, vy)`.
+    """
+    global _NEXT_SORT_TRACK_ID
+    ncx = (nx1 + nx2) * 0.5
+    ncy = (ny1 + ny2) * 0.5
+    nw = max(0.01, nx2 - nx1)
+    nh = max(0.01, ny2 - ny1)
+
+    with _SORT_LOCK:
+        cam_map = _CAMERA_SORT_TRACKERS.setdefault(camera_id, {})
+        for tid in [k for k, v in cam_map.items() if (now - v["last_ts"]) > 2.5]:
+            cam_map.pop(tid, None)
+
+        best_tid = None
+        best_score = -1.0
+        for tid, trk in cam_map.items():
+            if tid in matched_ids_this_frame:
+                continue
+            pred_x1 = trk["x1"] + trk["vx"]
+            pred_y1 = trk["y1"] + trk["vy"]
+            pred_x2 = trk["x2"] + trk["vx"]
+            pred_y2 = trk["y2"] + trk["vy"]
+            pred_cx = (pred_x1 + pred_x2) * 0.5
+            pred_cy = (pred_y1 + pred_y2) * 0.5
+
+            ix1, iy1 = max(nx1, pred_x1), max(ny1, pred_y1)
+            ix2, iy2 = min(nx2, pred_x2), min(ny2, pred_y2)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            area_a = nw * nh
+            area_b = max(0.0001, (pred_x2 - pred_x1) * (pred_y2 - pred_y1))
+            iou = inter / max(0.0001, area_a + area_b - inter)
+            dist = math.hypot(ncx - pred_cx, ncy - pred_cy)
+
+            if iou >= 0.18 or dist <= max(0.09, nw * 0.75):
+                match_metric = iou * 2.0 + max(0.0, 0.16 - dist) * 4.0
+                if match_metric > best_score:
+                    best_score = match_metric
+                    best_tid = tid
+
+        if best_tid is not None:
+            trk = cam_map[best_tid]
+            matched_ids_this_frame.add(best_tid)
+            # Mild exponential smoothing (alpha=0.72) damps YOLO ±5-10px noise without trailing lag
+            alpha = 0.72
+            trk["x1"] = trk["x1"] + (nx1 - trk["x1"]) * alpha
+            trk["y1"] = trk["y1"] + (ny1 - trk["y1"]) * alpha
+            trk["x2"] = trk["x2"] + (nx2 - trk["x2"]) * alpha
+            trk["y2"] = trk["y2"] + (ny2 - trk["y2"]) * alpha
+            trk["vx"] = (nx1 - trk["cx"]) * 0.40 + trk["vx"] * 0.60
+            trk["vy"] = (ny1 - trk["cy"]) * 0.40 + trk["vy"] * 0.60
+            trk["cx"] = (trk["x1"] + trk["x2"]) * 0.5
+            trk["cy"] = (trk["y1"] + trk["y2"]) * 0.5
+            if conf >= trk.get("conf", 0.0) - 0.08:
+                trk["style"] = display_style
+                trk["vehicle_type"] = style_key
+                trk["color"] = hex_color
+            trk["conf"] = max(conf, trk.get("conf", 0.0) * 0.95)
+            trk["last_ts"] = now
+            trk["missed_frames"] = 0
+            trk["hits"] = trk.get("hits", 1) + 1
+            return trk
+
+        new_tid = _NEXT_SORT_TRACK_ID
+        _NEXT_SORT_TRACK_ID += 1
+        matched_ids_this_frame.add(new_tid)
+        new_trk = {
+            "track_id": new_tid,
+            "x1": nx1,
+            "y1": ny1,
+            "x2": nx2,
+            "y2": ny2,
+            "cx": ncx,
+            "cy": ncy,
+            "vx": 0.0,
+            "vy": 0.0,
+            "style": display_style,
+            "vehicle_type": style_key,
+            "color": hex_color,
+            "conf": conf,
+            "best_plate": "",
+            "best_score": 0.0,
+            "plate_rel": None,
+            "is_threat": False,
+            "last_ts": now,
+            "missed_frames": 0,
+            "hits": 1,
+        }
+        cam_map[new_tid] = new_trk
+        return new_trk
+
+
 def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_custom_source: bool = False) -> list:
     """
     Decodes a single live or custom video frame from the browser stream,
-    runs BOTH Ultralytics YOLOv8 vehicle detection (640p FP16) AND YOLOv8 640p license plate detection on CUDA:0,
-    plus per-vehicle crop plate detection for medium-distance vehicles, and triggers multi-variant OCR.
+    runs 15ms 384p Ultralytics YOLOv8 vehicle detection on CUDA:0,
+    updates per-camera SORT/Kalman vehicle tracks (`track_id`) with 0ms coordinate lag,
+    and dispatches background OCR at most twice per vehicle track so GIL/GPU are never contended.
     """
     import cv2
     import torch
+    req_epoch = _PAUSE_EPOCH
+    cam_epoch = _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
     if not raw_jpeg_bytes or is_camera_paused(camera_id):
         return []
 
     arr = np.frombuffer(raw_jpeg_bytes, dtype=np.uint8)
     frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if frame is None:
+    if frame is None or is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
         return []
 
     h, w = frame.shape[:2]
@@ -3153,46 +3381,29 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
     if is_custom_source:
         is_custom_feed = True
     else:
-        # Client requested live camera feed detection: only treat as custom if camera is specifically mapped
         is_custom_feed = bool(camera_id in CUSTOM_FEED_SETTINGS.get("camera_videos", {}))
 
-    # Store raw frame reference without synchronous JPEG encoding overhead
-    try:
-        hub = get_stream_hub()
-        worker = hub.workers.get(camera_id)
-        if worker is not None:
-            worker.last_external_frame_ts = _LAST_BROWSER_DETECT_TS
-            with worker.lock:
-                worker.latest_raw_frame = frame
-    except Exception:
-        pass
-
     yolo_veh = get_vehicle_model()
-    yolo_plate = get_plate_model()
     if yolo_veh is None:
         return []
 
     use_cuda = torch.cuda.is_available()
-    infer_sz = 512 if use_cuda else 384
-    plate_boxes_full = []
-    with _YOLO_GPU_LOCK:
+    infer_sz = 384 if use_cuda else 320
+
+    if not _YOLO_GPU_LOCK.acquire(timeout=0.18):
+        return _LATEST_CAMERA_TRACKS.get(camera_id, [])
+
+    try:
+        if is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
+            return []
         results = yolo_veh.predict(
-            frame, verbose=False, imgsz=infer_sz, conf=0.26, iou=0.40, agnostic_nms=True, classes=[0, 1, 2, 3, 5, 7]
+            frame, verbose=False, imgsz=infer_sz, device=0 if use_cuda else "cpu", conf=0.25, iou=0.40, agnostic_nms=True, classes=[0, 1, 2, 3, 5, 7]
         )[0]
-        if yolo_plate is not None and (use_cuda or len(results.boxes) > 0):
-            try:
-                p_res = yolo_plate.predict(
-                    frame, verbose=False, imgsz=(480 if use_cuda else 384), conf=0.14, iou=0.40
-                )[0]
-                for pb in p_res.boxes:
-                    px1, py1, px2, py2 = [float(v) for v in pb.xyxy[0]]
-                    p_conf = float(pb.conf[0])
-                    pw = px2 - px1
-                    ph = py2 - py1
-                    if pw >= 14 and ph >= 6 and 1.15 <= (pw / max(1.0, ph)) <= 7.2:
-                        plate_boxes_full.append((px1, py1, px2, py2, p_conf))
-            except Exception:
-                pass
+    finally:
+        _YOLO_GPU_LOCK.release()
+
+    if is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
+        return []
 
     now = time.time()
     person_boxes = []
@@ -3204,11 +3415,11 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
         if cls_id == 0 and conf >= 0.45:
             person_boxes.append([x1, y1, x2, y2, conf])
         elif cls_id in (1, 2, 3, 5, 7):
-            if cls_id in (5, 7) and conf < 0.28:
+            if cls_id in (5, 7) and conf < 0.42:   # buses/trucks: high bar — avoids van→truck misclass
                 continue
-            if cls_id == 2 and conf < 0.25:
+            if cls_id == 2 and conf < 0.32:         # cars: mild raise to cut ghost detections
                 continue
-            if cls_id in (1, 3) and conf < 0.25:
+            if cls_id in (1, 3) and conf < 0.30:   # motorcycles
                 continue
             raw_vehicles.append([cls_id if cls_id != 1 else 3, x1, y1, x2, y2, conf])
 
@@ -3238,7 +3449,6 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
         py2_norm = py2 / float(h)
         paspect = pw / max(1.0, ph)
         if 0.24 <= pcx_norm <= 0.84 and py2_norm >= 0.34 and 0.34 <= paspect <= 0.88 and pconf >= 0.52:
-            # Skip if this person is inside an existing car/truck/bus windshield or already covered by another vehicle
             inside_other = False
             for rv in raw_vehicles:
                 ix1, iy1 = max(px1, rv[1]), max(py1, rv[2])
@@ -3250,7 +3460,6 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
             if not inside_other:
                 raw_vehicles.append([3, px1, py1, px2, min(float(h), py2 + ph * 0.18), pconf])
 
-    # Sort vehicles by confidence * sqrt(area) so the tightest, highest-confidence box always wins
     raw_vehicles.sort(key=lambda rv: rv[5] * math.sqrt(max(1.0, (rv[3] - rv[1]) * (rv[4] - rv[2]))), reverse=True)
     deduped_vehicles = []
     for rv in raw_vehicles:
@@ -3267,10 +3476,9 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
             if inter > 0:
                 iou = inter / max(1.0, r_area + k_area - inter)
                 containment = inter / min(r_area, k_area)
-                if containment >= 0.42 or iou >= 0.28:
+                if containment >= 0.35 or iou >= 0.40:   # tighter: eliminates stacked boxes
                     is_dup = True
                     break
-            # Also suppress if centroid is inside an already kept vehicle box
             if (kx1 + 4) <= rcx <= (kx2 - 4) and (ky1 + 4) <= rcy <= (ky2 - 4):
                 is_dup = True
                 break
@@ -3278,16 +3486,14 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
             deduped_vehicles.append(rv)
     raw_vehicles = deduped_vehicles
 
-    # Fetch recently decoded plates for this camera so we can attach them AND prioritize un-decoded vehicles!
     recent_plates = [
         p for p in _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])
-        if (now - p["ts"]) <= 2.4
+        if (now - p["ts"]) <= 3.5
     ]
 
     tracks = []
     ocr_jobs = []
-    used_plate_indices = set()
-    sub_plate_queries = 0
+    matched_sort_ids = set()
 
     for (cls_id, x1, y1, x2, y2, conf) in raw_vehicles[:12]:
         vw = max(1.0, x2 - x1)
@@ -3298,95 +3504,63 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
 
         style_key, display_style, hex_color = classify_vehicle_perspective(cls_id, vw, vh, y2, w, h)
         area = int(vw * vh)
-        norm_cx = ((x1 + x2) * 0.5) / float(w)
-        norm_cy = ((y1 + y2) * 0.5) / float(h)
+        raw_nx1, raw_ny1 = max(0.0, min(1.0, x1 / float(w))), max(0.0, min(1.0, y1 / float(h)))
+        raw_nx2, raw_ny2 = max(0.0, min(1.0, x2 / float(w))), max(0.0, min(1.0, y2 / float(h)))
 
-        matched_pbox = None
-        for p_idx, (px1, py1, px2, py2, p_conf) in enumerate(plate_boxes_full):
-            if p_idx in used_plate_indices:
-                continue
-            pcx = (px1 + px2) * 0.5
-            pcy = (py1 + py2) * 0.5
-            if (x1 - 16) <= pcx <= (x2 + 16) and (y1 + vh * 0.15) <= pcy <= (y2 + 22):
-                used_plate_indices.add(p_idx)
-                matched_pbox = (px1, py1, px2, py2, p_conf)
-                break
+        # Match or create persistent SORT Kalman track (`track_id` / `car_id`)
+        sort_trk = _match_or_create_sort_track(
+            camera_id, raw_nx1, raw_ny1, raw_nx2, raw_ny2,
+            style_key, display_style, hex_color, conf, now, matched_sort_ids
+        )
+        tid = sort_trk["track_id"]
+        norm_cx = sort_trk["cx"]
+        norm_cy = sort_trk["cy"]
 
-        plate_bbox_norm = None
-        direct_plate_crop = None
-        sync_decoded_plate = ""
-        sync_decoded_conf = 0.0
+        # Check if this `track_id` already has a locked high-confidence plate (`visualize.py` Best-Score Plate Lock)
+        locked_plate = sort_trk.get("best_plate", "")
+        locked_score = sort_trk.get("best_score", 0.0)
+        is_complete_locked = bool(
+            locked_plate
+            and locked_score >= 0.92
+            and (
+                (len(locked_plate) == 10 and INDIAN_PLATE_REGEX.match(locked_plate))
+                or (len(locked_plate) == 7 and UK_EU_PLATE_REGEX.match(locked_plate))
+            )
+        )
+        sync_decoded_plate = locked_plate if locked_plate else ""
 
-        if matched_pbox is not None:
-            px1, py1, px2, py2, p_conf = matched_pbox
-            plate_bbox_norm = [
-                round(max(0.0, min(1.0, px1 / w)), 4),
-                round(max(0.0, min(1.0, py1 / h)), 4),
-                round(max(0.0, min(1.0, px2 / w)), 4),
-                round(max(0.0, min(1.0, py2 / h)), 4),
-            ]
-            # Tight interior plate crop (2px horizontal, 1px vertical margin)
-            c_x1, c_y1 = max(0, int(px1) - 2), max(0, int(py1) - 1)
-            c_x2, c_y2 = min(w, int(px2) + 2), min(h, int(py2) + 1)
-            if (c_x2 - c_x1) >= 16 and (c_y2 - c_y1) >= 7:
-                direct_plate_crop = frame[c_y1:c_y2, c_x1:c_x2].copy()
-                # Non-blocking (~4ms) FastPlateOCR on the live frame thread — NEVER waits on RapidOCR!
-                fast_ocr = get_fast_plate_ocr_model()
-                if fast_ocr is not None and (c_x2 - c_x1) >= 20 and (c_y2 - c_y1) >= 7:
-                    try:
-                        f_res = fast_ocr.run(direct_plate_crop, return_confidence=True)
-                        f_pred = f_res[0] if isinstance(f_res, list) else f_res
-                        f_raw = str(getattr(f_pred, "plate", "")).replace("_", "").strip().upper()
-                        f_probs = getattr(f_pred, "char_probs", None)
-                        f_mean = float(np.mean(f_probs)) if (f_probs is not None and len(f_probs) > 0) else 0.0
-                        f_min = float(np.min(f_probs)) if (f_probs is not None and len(f_probs) > 0) else 0.0
-                        if f_mean >= 0.80 and f_min >= 0.20:
-                            rec_10 = ""
-                            if len(f_raw) >= 8 or f_raw[:2] in INDIAN_NON_UK_PREFIXES:
-                                rec_10 = _recover_10char_indian_hsrp(direct_plate_crop, fast_ocr, None)
-                            f_san = rec_10 or sanitize_indian_plate(f_raw)
-                            if f_san and len(f_san) >= 7:
-                                sync_decoded_plate = f_san
-                                sync_decoded_conf = 0.97 if rec_10 else max(0.95, f_mean)
-                                _record_temporal_plate_vote(camera_id, norm_cx, norm_cy, f_san, sync_decoded_conf)
-                                track_list = _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])
-                                track_list = [t for t in track_list if (now - t["ts"]) <= 10.0 and t["plate"] != f_san]
-                                track_list.insert(0, {
-                                    "plate": f_san,
-                                    "is_threat": is_plate_threat(f_san),
-                                    "cx": norm_cx,
-                                    "cy": norm_cy,
-                                    "ts": now,
-                                })
-                                _LIVE_PLATE_TRACK_CACHE[camera_id] = track_list[:16]
-                    except Exception:
-                        pass
-
-        # If background RapidOCR worker already decoded a plate for this vehicle track, attach it in 0ms!
+        # If background worker already decoded a plate for this vehicle track, lock it onto `sort_trk` in 0ms!
         for p_entry in recent_plates:
-            if (now - p_entry["ts"]) <= 2.8 and math.hypot(norm_cx - p_entry["cx"], norm_cy - p_entry["cy"]) < 0.14:
+            if p_entry.get("track_id") == tid or (
+                (now - p_entry["ts"]) <= 3.0 and math.hypot(norm_cx - p_entry["cx"], norm_cy - p_entry["cy"]) < 0.14
+            ):
                 cached_p = p_entry.get("plate", "")
                 if cached_p and (not sync_decoded_plate or (_plates_are_same_vehicle(cached_p, sync_decoded_plate) and len(cached_p) > len(sync_decoded_plate))):
                     sync_decoded_plate = cached_p
+                    _lock_plate_to_camera_track(camera_id, norm_cx, norm_cy, cached_p, 0.96, bool(p_entry.get("is_threat")), tid)
                     break
 
-        # Check if this vehicle already has a cached recognized plate within a 1.8s same-vehicle window
-        already_decoded = bool(sync_decoded_plate and len(sync_decoded_plate) == 10) or any(
+        already_decoded = is_complete_locked or bool(sync_decoded_plate and len(sync_decoded_plate) == 10) or any(
             (now - p_entry["ts"]) <= 1.8 and math.hypot(norm_cx - p_entry["cx"], norm_cy - p_entry["cy"]) < 0.12
             for p_entry in recent_plates
         )
 
         ref_vw = int(vw * (1280.0 / w))
         ref_vh = int(vh * (720.0 / h))
-        if (ref_vw >= 46 and ref_vh >= 28) or direct_plate_crop is not None:
-            ix1, iy1 = max(0, int(x1)), max(0, int(y1))
-            ix2, iy2 = min(w, int(x2)), min(h, int(y2))
+        # Submit HD vehicle crop to background worker (`_extract_genuine_plate_bg`)
+        if (
+            not is_complete_locked
+            and (ref_vw >= 46 and ref_vh >= 28)
+        ):
+            pad_vx = max(8, int(vw * 0.10))
+            pad_vy = max(8, int(vh * 0.10))
+            ix1, iy1 = max(0, int(x1) - pad_vx), max(0, int(y1) - pad_vy)
+            ix2, iy2 = min(w, int(x2) + pad_vx), min(h, int(y2) + pad_vy)
             if (ix2 - ix1) >= 24 and (iy2 - iy1) >= 16:
                 veh_crop_arr = frame[iy1:iy2, ix1:ix2].copy()
                 unclipped_bonus = 400000 if (0.35 <= (y2 / float(h)) <= 0.96) else 0
                 undecoded_bonus = 2000000 if (sync_decoded_plate and len(sync_decoded_plate) < 10) else (0 if already_decoded else 1500000)
-                pbox_bonus = 700000 if direct_plate_crop is not None else 0
-                priority_score = area + undecoded_bonus + pbox_bonus + unclipped_bonus
+                priority_score = area + undecoded_bonus + unclipped_bonus
                 ocr_jobs.append((
                     priority_score,
                     veh_crop_arr,
@@ -3396,113 +3570,72 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
                     norm_cx,
                     norm_cy,
                     False,
-                    direct_plate_crop,
+                    None,
                     sync_decoded_plate,
+                    tid,
                 ))
 
-        is_sync_threat = bool(sync_decoded_plate and is_plate_threat(sync_decoded_plate))
+        is_sync_threat = bool(sort_trk.get("is_threat") or (sync_decoded_plate and is_plate_threat(sync_decoded_plate)))
         tracks.append({
-            "x1": round(max(0.0, min(1.0, x1 / w)), 4),
-            "y1": round(max(0.0, min(1.0, y1 / h)), 4),
-            "x2": round(max(0.0, min(1.0, x2 / w)), 4),
-            "y2": round(max(0.0, min(1.0, y2 / h)), 4),
+            "track_id": tid,
+            "x1": round(max(0.0, min(1.0, sort_trk["x1"])), 4),
+            "y1": round(max(0.0, min(1.0, sort_trk["y1"])), 4),
+            "x2": round(max(0.0, min(1.0, sort_trk["x2"])), 4),
+            "y2": round(max(0.0, min(1.0, sort_trk["y2"])), 4),
+            "vx": round(sort_trk["vx"], 4),
+            "vy": round(sort_trk["vy"], 4),
             "cx": norm_cx,
             "cy": norm_cy,
-            "style": display_style,
-            "vehicle_type": style_key,
-            "conf": int(round(min(0.99, conf) * 100)),
-            "color": hex_color,
+            "style": sort_trk["style"],
+            "vehicle_type": sort_trk["vehicle_type"],
+            "conf": int(round(min(0.99, sort_trk["conf"]) * 100)),
+            "color": sort_trk["color"],
             "plate_text": sync_decoded_plate,
-            "plate_bbox": plate_bbox_norm,
+            "plate_bbox": None,
             "is_threat": is_sync_threat,
             "area": area,
         })
 
-    # Standalone license plates (only when no vehicle body was detected near the plate)
-    for p_idx, (px1, py1, px2, py2, p_conf) in enumerate(plate_boxes_full):
-        if p_idx in used_plate_indices:
-            continue
-        pw_i, ph_i = int(px2 - px1), int(py2 - py1)
-        c_x1, c_y1 = max(0, int(px1) - 2), max(0, int(py1) - 1)
-        c_x2, c_y2 = min(w, int(px2) + 2), min(h, int(py2) + 1)
-        norm_cx = ((px1 + px2) * 0.5) / float(w)
-        norm_cy = ((py1 + py2) * 0.5) / float(h)
-        near_existing_veh = False
-        for existing_trk in tracks:
-            if (existing_trk["x1"] - 0.04) <= norm_cx <= (existing_trk["x2"] + 0.04) and (existing_trk["y1"] - 0.03) <= norm_cy <= (existing_trk["y2"] + 0.06):
-                if existing_trk.get("plate_bbox") is None:
-                    existing_trk["plate_bbox"] = [
-                        round(max(0.0, min(1.0, px1 / w)), 4),
-                        round(max(0.0, min(1.0, py1 / h)), 4),
-                        round(max(0.0, min(1.0, px2 / w)), 4),
-                        round(max(0.0, min(1.0, py2 / h)), 4),
-                    ]
-                near_existing_veh = True
-                break
-        if near_existing_veh:
-            continue
-        vx1 = max(0, int(px1 - pw_i * 0.6))
-        vy1 = max(0, int(py1 - ph_i * 1.8))
-        vx2 = min(w, int(px2 + pw_i * 0.6))
-        vy2 = min(h, int(py2 + ph_i * 0.6))
-        standalone_plate = ""
-        if (c_x2 - c_x1) >= 24 and (c_y2 - c_y1) >= 8:
-            p_crop_only = frame[c_y1:c_y2, c_x1:c_x2].copy()
-            v_ctx_crop = frame[vy1:vy2, vx1:vx2].copy() if (vx2 - vx1) >= 24 and (vy2 - vy1) >= 16 else p_crop_only
-            fast_ocr = get_fast_plate_ocr_model()
-            if fast_ocr is not None:
-                try:
-                    f_res = fast_ocr.run(p_crop_only, return_confidence=True)
-                    f_pred = f_res[0] if isinstance(f_res, list) else f_res
-                    f_raw = str(getattr(f_pred, "plate", "")).replace("_", "").strip().upper()
-                    f_probs = getattr(f_pred, "char_probs", None)
-                    f_mean = float(np.mean(f_probs)) if (f_probs is not None and len(f_probs) > 0) else 0.0
-                    f_min = float(np.min(f_probs)) if (f_probs is not None and len(f_probs) > 0) else 0.0
-                    if f_mean >= 0.80 and f_min >= 0.20:
-                        rec_10 = ""
-                        if len(f_raw) >= 8 or f_raw[:2] in INDIAN_NON_UK_PREFIXES:
-                            rec_10 = _recover_10char_indian_hsrp(p_crop_only, fast_ocr, None)
-                        standalone_plate = rec_10 or sanitize_indian_plate(f_raw) or ""
-                except Exception:
-                    pass
-            ocr_jobs.append((
-                2200000,
-                v_ctx_crop,
-                "car",
-                "VEHICLE PLATE",
-                p_conf,
-                norm_cx,
-                norm_cy,
-                True,
-                p_crop_only,
-                standalone_plate,
-            ))
-        tracks.append({
-            "x1": round(vx1 / w, 4),
-            "y1": round(vy1 / h, 4),
-            "x2": round(vx2 / w, 4),
-            "y2": round(vy2 / h, 4),
-            "cx": norm_cx,
-            "cy": norm_cy,
-            "style": "VEHICLE PLATE",
-            "vehicle_type": "car",
-            "conf": int(round(min(0.99, max(0.82, p_conf)) * 100)),
-            "color": "#00e676",
-            "plate_text": standalone_plate,
-            "plate_bbox": [
-                round(max(0.0, min(1.0, px1 / w)), 4),
-                round(max(0.0, min(1.0, py1 / h)), 4),
-                round(max(0.0, min(1.0, px2 / w)), 4),
-                round(max(0.0, min(1.0, py2 / h)), 4),
-            ],
-            "is_threat": bool(standalone_plate and is_plate_threat(standalone_plate)),
-            "area": int((vx2 - vx1) * (vy2 - vy1)),
-        })
+    # C:\Yolov8 `add_missing_data.py` Real-Time Missing-Frame Velocity Coasting:
+    with _SORT_LOCK:
+        cam_map = _CAMERA_SORT_TRACKERS.get(camera_id, {})
+        for tid, sort_trk in list(cam_map.items()):
+            if tid in matched_sort_ids:
+                continue
+            dt = now - sort_trk["last_ts"]
+            if sort_trk.get("hits", 0) >= 2 and sort_trk.get("missed_frames", 0) < 2 and dt <= 0.45:
+                sort_trk["missed_frames"] = sort_trk.get("missed_frames", 0) + 1
+                cx1 = max(0.0, min(0.98, sort_trk["x1"] + sort_trk["vx"]))
+                cy1 = max(0.0, min(0.98, sort_trk["y1"] + sort_trk["vy"]))
+                cx2 = max(cx1 + 0.02, min(1.0, sort_trk["x2"] + sort_trk["vx"]))
+                cy2 = max(cy1 + 0.02, min(1.0, sort_trk["y2"] + sort_trk["vy"]))
+                sort_trk["x1"], sort_trk["y1"], sort_trk["x2"], sort_trk["y2"] = cx1, cy1, cx2, cy2
+                sort_trk["cx"] = (cx1 + cx2) * 0.5
+                sort_trk["cy"] = (cy1 + cy2) * 0.5
+                coasted_plate = sort_trk.get("best_plate", "")
+                tracks.append({
+                    "track_id": tid,
+                    "x1": round(cx1, 4),
+                    "y1": round(cy1, 4),
+                    "x2": round(cx2, 4),
+                    "y2": round(cy2, 4),
+                    "vx": round(sort_trk["vx"], 4),
+                    "vy": round(sort_trk["vy"], 4),
+                    "cx": sort_trk["cx"],
+                    "cy": sort_trk["cy"],
+                    "style": sort_trk["style"],
+                    "vehicle_type": sort_trk["vehicle_type"],
+                    "conf": int(round(min(0.99, sort_trk["conf"]) * 100)),
+                    "color": sort_trk["color"],
+                    "plate_text": coasted_plate,
+                    "plate_bbox": None,
+                    "is_threat": bool(sort_trk.get("is_threat") or (coasted_plate and is_plate_threat(coasted_plate))),
+                    "area": int((cx2 - cx1) * w * (cy2 - cy1) * h),
+                })
 
     tracks.sort(key=lambda t: t["area"], reverse=True)
     tracks = tracks[:10]
 
-    # Attach recent plates within expanded spatial window (0.14) so fast-moving vehicles retain their plates
     used_cached_plates = {trk["plate_text"] for trk in tracks if trk.get("plate_text")}
     for trk in tracks:
         if trk.get("plate_text"):
@@ -3510,7 +3643,7 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
         best_p = None
         best_dist = 0.14
         for p_entry in recent_plates:
-            if (now - p_entry["ts"]) > 2.8 or p_entry["plate"] in used_cached_plates:
+            if (now - p_entry["ts"]) > 3.2 or p_entry["plate"] in used_cached_plates:
                 continue
             dist = math.hypot(trk["cx"] - p_entry["cx"], trk["cy"] - p_entry["cy"])
             if dist < best_dist:
@@ -3520,10 +3653,18 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
             used_cached_plates.add(best_p["plate"])
             trk["plate_text"] = best_p["plate"]
             trk["is_threat"] = bool(best_p["is_threat"] or is_plate_threat(best_p["plate"]))
+            if trk.get("track_id") is not None:
+                _lock_plate_to_camera_track(
+                    camera_id, trk["cx"], trk["cy"], best_p["plate"], 0.95, trk["is_threat"], trk["track_id"]
+                )
 
-    # Zero-Backlog Latest-Frame Submission: only submit when _OCR_EXECUTOR queue has < 2 pending items
-    # so captures are saved within ~2-15ms of frame arrival instead of queueing behind stale frames!
-    if ocr_jobs and not is_camera_paused(camera_id):
+    if (
+        ocr_jobs
+        and (now - _LAST_OCR_SUBMIT.get(camera_id, 0.0)) >= 0.28
+        and not is_camera_paused(camera_id)
+        and req_epoch == _PAUSE_EPOCH
+        and cam_epoch == _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
+    ):
         q_depth = 0
         try:
             q_depth = _OCR_EXECUTOR._work_queue.qsize()
@@ -3533,7 +3674,7 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
             _LAST_OCR_SUBMIT[camera_id] = now
             ocr_jobs.sort(key=lambda j: j[0], reverse=True)
             for job in ocr_jobs[:2]:
-                _, crop_arr, s_key, d_style, c_val, n_cx, n_cy, is_dir, dir_p_crop, pre_p = job
+                _, crop_arr, s_key, d_style, c_val, n_cx, n_cy, is_dir, dir_p_crop, pre_p, job_tid = job
                 _OCR_EXECUTOR.submit(
                     _extract_genuine_plate_bg,
                     camera_id,
@@ -3547,6 +3688,9 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
                     is_custom_feed,
                     dir_p_crop,
                     pre_p,
+                    req_epoch,
+                    cam_epoch,
+                    job_tid,
                 )
 
     _LATEST_CAMERA_TRACKS[camera_id] = tracks

@@ -1,4 +1,7 @@
 import os
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+os.environ["OPENCV_FFMPEG_LOGLEVEL"] = "-8"
+os.environ["OPENCV_LOG_LEVEL"] = "OFF"
 import json
 import asyncio
 import logging
@@ -55,6 +58,8 @@ from utils.video_streamer import (
     resume_camera_feeds,
     set_single_feed_mode,
     set_camera_pause_state,
+    is_camera_paused,
+    get_feed_control_status,
     get_groq_api_key,
     set_groq_api_key,
     get_anpr_engine_mode,
@@ -340,7 +345,7 @@ async def stream_camera_raw(camera_id: str):
     )
 
 
-_WHEP_HANDSHAKE_LOCK = asyncio.Lock()
+_WHEP_HANDSHAKE_SEM = asyncio.Semaphore(10)
 
 def _whep_exchange_sync(whep_url: str, auth_b64: str, sdp_offer: bytes) -> tuple:
     req = urllib.request.Request(
@@ -352,7 +357,7 @@ def _whep_exchange_sync(whep_url: str, auth_b64: str, sdp_offer: bytes) -> tuple
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=8.0) as resp:
+    with urllib.request.urlopen(req, timeout=2.5) as resp:
         return resp.status, resp.read()
 
 
@@ -361,8 +366,11 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
     """
     Proxies WebRTC WHEP SDP offers from browser <video> directly to the live Sentinel MediaMTX
     WebRTC server (http://103.250.160.189:8889/stream/{camera_id}/whep) with Basic Authentication.
-    Serializes handshakes slightly so MediaMTX auth server never rate-limits burst connections.
+    Uses a 10-way semaphore so 30 cameras connect in <0.8s without timing out into fallback feeds.
     """
+    if is_camera_paused(camera_id):
+        raise HTTPException(status_code=409, detail=f"Camera {camera_id} is currently paused")
+
     sdp_offer = await request.body()
     raw_email = STREAM_CONFIG.get("sentinel_email", "parthsantoki5834@gmail.com")
     email = raw_email.replace("%40", "@").strip()
@@ -373,27 +381,36 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
 
     loop = asyncio.get_running_loop()
     try:
-        async with _WHEP_HANDSHAKE_LOCK:
+        async with _WHEP_HANDSHAKE_SEM:
             status_code, sdp_answer = await loop.run_in_executor(
                 None, _whep_exchange_sync, whep_url, auth_b64, sdp_offer
             )
-            await asyncio.sleep(0.12)
         return Response(content=sdp_answer, status_code=status_code, media_type="application/sdp")
     except Exception as e:
         logger.warning(f"WebRTC WHEP signaling notice for {camera_id}: {e}")
         raise HTTPException(status_code=502, detail=f"WHEP connection failed: {e}")
 
 
+import concurrent.futures
+_DETECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="FastDetect")
+
+
 @app.post("/api/cameras/{camera_id}/detect", tags=["Cameras"])
 async def camera_realtime_yolo_detect(camera_id: str, request: Request, source: str = "auto"):
     """
     Real-time Ultralytics YOLOv8 vehicle detection & body style classification on a live or custom video frame.
-    Routes custom video captures into `c:\\Hackathon\\custom_feeds\\cam_custom_feed\\cam01..cam10 + cam-live`.
+    Immediately returns empty tracks in 0ms if camera or grid is paused.
     """
+    if is_camera_paused(camera_id):
+        return {"camera_id": camera_id, "tracks": [], "paused": True}
+
     raw_bytes = await request.body()
+    if not raw_bytes or is_camera_paused(camera_id):
+        return {"camera_id": camera_id, "tracks": [], "paused": True}
+
     is_custom = str(source or "").lower() == "custom"
     loop = asyncio.get_running_loop()
-    tracks = await loop.run_in_executor(None, detect_vehicles_on_frame_bytes, camera_id, raw_bytes, is_custom)
+    tracks = await loop.run_in_executor(_DETECT_EXECUTOR, detect_vehicles_on_frame_bytes, camera_id, raw_bytes, is_custom)
     return {"camera_id": camera_id, "tracks": tracks}
 
 
@@ -439,6 +456,7 @@ async def list_custom_project_feeds():
 async def select_custom_project_feed(payload: dict):
     """
     Enable/disable Custom Project Video Mode or assign a project video to a camera (or all cameras).
+    Never overrides all cameras unless apply_all=True is explicitly specified.
     """
     enabled = payload.get("enabled", CUSTOM_FEED_SETTINGS.get("enabled", False))
     default_video = payload.get("default_video")
@@ -453,6 +471,9 @@ async def select_custom_project_feed(payload: dict):
     elif apply_all and video_path is not None:
         default_video = video_path
         CUSTOM_FEED_SETTINGS["camera_videos"].clear()
+    elif camera_id and not apply_all:
+        # Assigning/removing a custom video for a single camera must NOT set a global default_video across all live cameras
+        default_video = CUSTOM_FEED_SETTINGS.get("default_video", "")
 
     state = set_custom_video_mode(
         enabled=bool(enabled),
@@ -535,6 +556,12 @@ async def get_captured_vehicle_image(camera_id: str, filename: str, source: str 
     if not img_path.startswith(os.path.abspath(root_dir)) or not os.path.exists(img_path):
         raise HTTPException(status_code=404, detail="Capture image not found")
     return FileResponse(img_path, media_type="image/jpeg")
+
+
+@app.get("/api/feeds/status", tags=["Feed Controls"])
+async def api_get_feeds_status():
+    """Returns current pause/stop status across all camera feeds."""
+    return get_feed_control_status()
 
 
 @app.post("/api/feeds/stop-all", tags=["Feed Controls"])

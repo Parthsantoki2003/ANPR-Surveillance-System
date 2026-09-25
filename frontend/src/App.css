@@ -3809,10 +3809,12 @@ code,
    ------------------------------------------------------------------------------ */
 .video-grid {
   display: grid;
+  grid-auto-rows: max-content;
   gap: 16px;
-  padding: 16px 20px;
+  padding: 16px 20px 28px;
   overflow-y: auto;
   flex: 1;
+  min-height: 0;
   align-content: start;
 }
 
@@ -3864,7 +3866,9 @@ code,
   overflow: hidden;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
   transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
-  min-height: 0;
+  min-height: 270px;
+  height: auto;
+  flex-shrink: 0;
 }
 
 .camera-card:hover {
@@ -3880,6 +3884,8 @@ code,
 /* Card Header: Fixed 40px Height, Clean Typography & Badges */
 .cam-card-header {
   height: 40px;
+  min-height: 40px;
+  flex-shrink: 0;
   padding: 0 12px;
   background: var(--surface-card-header);
   border-bottom: 1px solid var(--border-subtle);
@@ -3971,8 +3977,9 @@ code,
 /* Video Viewport: Uniform 16:9 Aspect Ratio */
 .video-viewport {
   width: 100%;
-  height: auto;
-  min-height: 185px;
+  height: 195px;
+  min-height: 195px;
+  flex-shrink: 0;
   aspect-ratio: 16 / 9;
   background: radial-gradient(circle at center, #0d1526 0%, #090a0d 100%);
   position: relative;
@@ -3997,6 +4004,7 @@ code,
 .plates-strip {
   height: 40px;
   min-height: 40px;
+  flex-shrink: 0;
   padding: 0 12px;
   background: var(--surface-card-footer);
   border-top: 1px solid var(--border-subtle);

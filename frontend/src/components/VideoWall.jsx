@@ -89,14 +89,22 @@ export function RealTimeAICanvasPlayer({
   onAlertRef.current = onAlertTriggered
   const watchlistSetRef = useRef(watchlistSet)
   watchlistSetRef.current = watchlistSet
+  const pausedRef = useRef(paused)
+  pausedRef.current = paused
+  const pauseDetectionRef = useRef(pauseDetection)
+  pauseDetectionRef.current = pauseDetection
   const lastAlertNotifyRef = useRef(0)
   const lastCropTimeRef = useRef(0)
 
   const isWebcam = cameraId === 'cam-live'
-  // Always try live WebRTC WHEP first; only fall back to backend RTSP stream if WHEP fails
+  // Always try live WebRTC WHEP first; never fall back to local/custom MP4 files for live cameras
   const [useMjpegFallback, setUseMjpegFallback] = useState(false)
   const [streamStatus, setStreamStatus] = useState(
-    customVideoSrc ? 'LOADING PROJECT VIDEO...' : 'CONNECTING LIVE WEBRTC...'
+    paused
+      ? 'FEED PAUSED'
+      : customVideoSrc
+      ? 'LOADING PROJECT VIDEO...'
+      : 'CONNECTING LIVE WEBRTC...'
   )
 
   // Reset MJPEG fallback when camera or customVideoSrc changes
@@ -104,37 +112,61 @@ export function RealTimeAICanvasPlayer({
     setUseMjpegFallback(false)
   }, [cameraId, customVideoSrc, isWebcam])
 
-  // Synchronize HTML5 <video> element and WebRTC tracks with `paused` state so pausing genuinely freezes the video frame
+  // Synchronize HTML5 <video> element and WebRTC tracks with `paused` state so pausing genuinely halts everything
   useEffect(() => {
     const video = videoRef.current
     if (!video) return
     if (paused) {
+      tracksRef.current = []
+      if (abortControllerRef.current) {
+        try {
+          abortControllerRef.current.abort()
+        } catch {}
+        abortControllerRef.current = null
+      }
       try {
         video.pause()
-        if (video.srcObject && typeof video.srcObject.getVideoTracks === 'function') {
-          video.srcObject.getVideoTracks().forEach((t) => {
+        if (video.srcObject && typeof video.srcObject.getTracks === 'function') {
+          video.srcObject.getTracks().forEach((t) => {
             t.enabled = false
+            try { t.stop() } catch {}
           })
         }
-      } catch {}
-    } else {
-      try {
-        if (video.srcObject && typeof video.srcObject.getVideoTracks === 'function') {
-          video.srcObject.getVideoTracks().forEach((t) => {
-            t.enabled = true
-          })
+        video.srcObject = null
+        if (video.src) {
+          video.removeAttribute('src')
+          video.load()
         }
-        video.play().catch(() => {})
       } catch {}
+      setStreamStatus('FEED PAUSED')
     }
   }, [paused])
 
-  // 1. Connect <video> either to Custom Project Video OR to REAL LIVE Sentinel Camera via WebRTC (WHEP)
+  // 1. Connect <video> either to Custom Project Video OR to REAL LIVE Sentinel Camera via WebRTC (WHEP) / Live HLS
   useEffect(() => {
     const video = videoRef.current
     if (!video) return
 
-    // CASE A: Custom Project Video Feed (uses identical YOLOv8 + EasyOCR + Watchlist pipeline!)
+    // If paused, completely halt all network streams and WebRTC connections
+    if (paused) {
+      try {
+        video.pause()
+        if (video.srcObject && typeof video.srcObject.getTracks === 'function') {
+          video.srcObject.getTracks().forEach((t) => {
+            try { t.stop() } catch {}
+          })
+        }
+        video.srcObject = null
+        if (video.src) {
+          video.removeAttribute('src')
+          video.load()
+        }
+      } catch {}
+      setStreamStatus('FEED PAUSED')
+      return
+    }
+
+    // CASE A: Custom Project Video Feed (explicitly selected by user)
     if (customVideoSrc) {
       try {
         if (video.srcObject) {
@@ -145,7 +177,7 @@ export function RealTimeAICanvasPlayer({
         video.muted = true
         video.playsInline = true
         video.crossOrigin = 'anonymous'
-        if (!paused) {
+        if (!pausedRef.current) {
           video.play().catch(() => {})
         } else {
           video.pause()
@@ -169,20 +201,22 @@ export function RealTimeAICanvasPlayer({
     if (useMjpegFallback) return
 
     let pc = null
+    let hlsInstance = null
     let localStream = null
     let cancelled = false
     let retryTimer = null
     let connectTimeoutTimer = null
 
-    const fallbackToCctvStream = () => {
-      if (cancelled || !videoRef.current) return
+    // Live fallback ONLY connects to live HLS stream or retries WebRTC — NEVER switches live cameras to local/custom MP4 files
+    const fallbackToLiveHlsOrRetry = () => {
+      if (cancelled || pausedRef.current || !videoRef.current) return
       try {
         if (pc) {
           try { pc.close() } catch {}
           pc = null
         }
         const v = videoRef.current
-        if (v.srcObject) {
+        if (v && v.srcObject) {
           try {
             if (typeof v.srcObject.getTracks === 'function') {
               v.srcObject.getTracks().forEach((t) => t.stop())
@@ -190,27 +224,18 @@ export function RealTimeAICanvasPlayer({
           } catch {}
           v.srcObject = null
         }
-        const fallbackUrl = `/api/cameras/${cameraId}/video`
-        if (!v.src || !v.src.includes(fallbackUrl)) {
-          v.src = fallbackUrl
-          v.loop = true
-          v.muted = true
-          v.playsInline = true
-          v.crossOrigin = 'anonymous'
-          if (!paused) {
-            v.play().catch(() => {})
-          } else {
-            v.pause()
-          }
+        if (!cancelled && !pausedRef.current) {
+          setUseMjpegFallback(false)
+          setStreamStatus('RECONNECTING LIVE WEBRTC...')
+          retryTimer = setTimeout(() => {
+            if (!cancelled && !pausedRef.current) startWebRTC()
+          }, 3500)
         }
-        setStreamStatus('LIVE CCTV • 60 FPS')
-      } catch (err) {
-        setUseMjpegFallback(true)
-      }
+      } catch {}
     }
 
     const startWebRTC = async () => {
-      if (cancelled) return
+      if (cancelled || pausedRef.current) return
 
       if (isWebcam && navigator.mediaDevices?.getUserMedia) {
         try {
@@ -218,7 +243,7 @@ export function RealTimeAICanvasPlayer({
             video: { width: 1280, height: 720, frameRate: 30 },
             audio: false,
           })
-          if (cancelled) {
+          if (cancelled || pausedRef.current) {
             s.getTracks().forEach((t) => t.stop())
             return
           }
@@ -233,13 +258,17 @@ export function RealTimeAICanvasPlayer({
         }
       }
 
-      // Safety timeout: if WebRTC does not connect within 2.8s, fall back to CCTV video stream immediately
+      // Safety timeout: only clear once actual video frames (videoWidth > 0) are decoded!
+      // In WebRTC, pc.ontrack fires synchronously during setRemoteDescription BEFORE any RTP frame arrives.
       if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
       connectTimeoutTimer = setTimeout(() => {
-        if (!cancelled && (!pc || pc.connectionState !== 'connected')) {
-          fallbackToCctvStream()
+        if (!cancelled && !pausedRef.current) {
+          const hasDecodedFrame = Boolean(videoRef.current && videoRef.current.videoWidth > 0 && !videoRef.current.paused)
+          if (!hasDecodedFrame) {
+            fallbackToLiveHlsOrRetry()
+          }
         }
-      }, 2800)
+      }, 4500)
 
       try {
         setStreamStatus('CONNECTING LIVE WEBRTC...')
@@ -250,34 +279,42 @@ export function RealTimeAICanvasPlayer({
         pc.addTransceiver('video', { direction: 'recvonly' })
 
         pc.ontrack = (event) => {
-          if (cancelled || !videoRef.current) return
-          if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
+          if (cancelled || pausedRef.current || !videoRef.current) return
+          const v = videoRef.current
           if (event.streams && event.streams[0]) {
-            videoRef.current.srcObject = event.streams[0]
+            v.srcObject = event.streams[0]
           } else {
             const inbound = new MediaStream([event.track])
-            videoRef.current.srcObject = inbound
+            v.srcObject = inbound
           }
-          videoRef.current.muted = true
-          videoRef.current.playsInline = true
-          videoRef.current.play().catch(() => {})
-          setStreamStatus('LIVE WEBRTC • 60 FPS')
+          v.muted = true
+          v.playsInline = true
+          v.onloadeddata = () => {
+            if (v.videoWidth > 0 && connectTimeoutTimer) {
+              clearTimeout(connectTimeoutTimer)
+              connectTimeoutTimer = null
+              setStreamStatus('LIVE WEBRTC • 60 FPS')
+            }
+          }
+          if (!pausedRef.current) {
+            v.play().catch(() => {})
+          }
         }
 
         pc.onconnectionstatechange = () => {
-          if (cancelled || !pc) return
-          if (pc.connectionState === 'connected') {
+          if (cancelled || pausedRef.current || !pc) return
+          if (pc.connectionState === 'connected' && videoRef.current?.videoWidth > 0) {
             if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
             setStreamStatus('LIVE WEBRTC • 60 FPS')
           } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-            fallbackToCctvStream()
+            fallbackToLiveHlsOrRetry()
           }
         }
 
         const offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
 
-        // Wait briefly for ICE candidates (max 500ms)
+        // Wait briefly for ICE candidates (max 350ms)
         if (pc.iceGatheringState !== 'complete') {
           await new Promise((resolve) => {
             const checkState = () => {
@@ -290,30 +327,47 @@ export function RealTimeAICanvasPlayer({
             setTimeout(() => {
               pc?.removeEventListener('icegatheringstatechange', checkState)
               resolve()
-            }, 500)
+            }, 350)
           })
         }
 
-        if (cancelled || !pc || !pc.localDescription) return
+        if (cancelled || pausedRef.current || !pc || !pc.localDescription) return
 
         const targetCam = isWebcam ? 'cam01' : cameraId
-        const res = await fetch(`/api/cameras/${targetCam}/whep`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/sdp' },
-          body: pc.localDescription.sdp,
-        })
+        if (!window.__whepSem) {
+          window.__whepSem = { active: 0, queue: [] }
+        }
+        const sem = window.__whepSem
+        if (sem.active >= 3) {
+          await new Promise((r) => sem.queue.push(r))
+        }
+        sem.active += 1
+        let res
+        try {
+          res = await fetch(`/api/cameras/${targetCam}/whep`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/sdp' },
+            body: pc.localDescription.sdp,
+          })
+        } finally {
+          sem.active = Math.max(0, sem.active - 1)
+          if (sem.queue.length > 0) {
+            const next = sem.queue.shift()
+            if (next) next()
+          }
+        }
 
         if (!res.ok) {
           throw new Error(`WHEP HTTP ${res.status}`)
         }
 
         const answerSdp = await res.text()
-        if (!cancelled && pc) {
+        if (!cancelled && !pausedRef.current && pc) {
           await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp })
         }
       } catch (err) {
-        if (!cancelled) {
-          fallbackToCctvStream()
+        if (!cancelled && !pausedRef.current) {
+          fallbackToLiveHlsOrRetry()
         }
       }
     }
@@ -324,6 +378,10 @@ export function RealTimeAICanvasPlayer({
       cancelled = true
       if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
       if (retryTimer) clearTimeout(retryTimer)
+      if (hlsInstance) {
+        try { hlsInstance.destroy() } catch {}
+        hlsInstance = null
+      }
       if (pc) {
         try { pc.close() } catch {}
       }
@@ -331,7 +389,7 @@ export function RealTimeAICanvasPlayer({
         localStream.getTracks().forEach((t) => t.stop())
       }
     }
-  }, [cameraId, isWebcam, useMjpegFallback, customVideoSrc])
+  }, [cameraId, isWebcam, useMjpegFallback, customVideoSrc, paused])
 
   // 2. Real-Time CUDA YOLOv8 Vehicle + License Plate Detection & EasyOCR Loop
   useEffect(() => {
@@ -350,8 +408,8 @@ export function RealTimeAICanvasPlayer({
     let nextTimer = null
     detectInFlightRef.current = false
     const isHdPass = Boolean(highResCapture || customVideoSrc)
-    const capW = isHdPass ? 768 : 576
-    const capH = isHdPass ? 432 : 324
+    const capW = isHdPass ? 960 : 640
+    const capH = isHdPass ? 540 : 360
     if (!offscreenRef.current || offscreenRef.current.width !== capW) {
       const off = document.createElement('canvas')
       off.width = capW
@@ -392,6 +450,21 @@ export function RealTimeAICanvasPlayer({
         if (sourceEl.paused || sourceEl.ended || sourceEl.readyState < 2 || sourceEl.videoWidth === 0) {
           scheduleNextPass(120)
           return
+        }
+      }
+
+      // Fast detection canvas: 960x540 for Expanded Inspector (so background ANPR gets sharp vehicle crops)
+      // and 640x360 for grid tiles (zero CPU/network lag while liveInspectorVehicles still crops directly from native HD sourceEl)
+      const nativeW = isImgMode ? (sourceEl.naturalWidth || capW) : (sourceEl.videoWidth || capW)
+      const nativeH = isImgMode ? (sourceEl.naturalHeight || capH) : (sourceEl.videoHeight || capH)
+      const targetCapW = isHdPass ? 960 : 640
+      const targetCapH = Math.round(targetCapW * (nativeH / Math.max(1, nativeW)))
+      if (offCanvas.width !== targetCapW || offCanvas.height !== targetCapH) {
+        offCanvas.width = targetCapW
+        offCanvas.height = targetCapH
+        if (offCtx) {
+          offCtx.imageSmoothingEnabled = true
+          offCtx.imageSmoothingQuality = 'high'
         }
       }
 
@@ -450,10 +523,13 @@ export function RealTimeAICanvasPlayer({
                     }
 
                     return {
+                      track_id: t.track_id || null,
                       tx1: t.x1 * cw,
                       ty1: t.y1 * ch,
                       tx2: t.x2 * cw,
                       ty2: t.y2 * ch,
+                      vx: (t.vx || 0) * cw,
+                      vy: (t.vy || 0) * ch,
                       norm_x1: t.x1,
                       norm_y1: t.y1,
                       norm_x2: t.x2,
@@ -477,18 +553,21 @@ export function RealTimeAICanvasPlayer({
                     }
                   }
 
+                  const srcW = isImgMode ? (sourceEl.naturalWidth || offCanvas.width) : (sourceEl.videoWidth || offCanvas.width)
+                  const srcH = isImgMode ? (sourceEl.naturalHeight || offCanvas.height) : (sourceEl.videoHeight || offCanvas.height)
+
                   // Crop high-res vehicle & plate ROI thumbnails directly from native HD video element
                   if (onDetectionsRef.current) {
-                    if (!cropCanvasRef.current || cropCanvasRef.current.width !== 240) {
+                    if (!cropCanvasRef.current || cropCanvasRef.current.width !== 480) {
                       const cc = document.createElement('canvas')
-                      cc.width = 240
-                      cc.height = 152
+                      cc.width = 480
+                      cc.height = 304
                       cropCanvasRef.current = cc
                     }
-                    if (!plateCropCanvasRef.current || plateCropCanvasRef.current.width !== 210) {
+                    if (!plateCropCanvasRef.current || plateCropCanvasRef.current.width !== 340) {
                       const pc = document.createElement('canvas')
-                      pc.width = 210
-                      pc.height = 62
+                      pc.width = 340
+                      pc.height = 102
                       plateCropCanvasRef.current = pc
                     }
                     const cCanvas = cropCanvasRef.current
@@ -503,8 +582,6 @@ export function RealTimeAICanvasPlayer({
                       pCtx.imageSmoothingEnabled = true
                       pCtx.imageSmoothingQuality = 'high'
                     }
-                    const srcW = isImgMode ? (sourceEl.naturalWidth || offCanvas.width) : (sourceEl.videoWidth || offCanvas.width)
-                    const srcH = isImgMode ? (sourceEl.naturalHeight || offCanvas.height) : (sourceEl.videoHeight || offCanvas.height)
 
                     const nowMs = Date.now()
                     const shouldGenThumbnails = (nowMs - lastCropTimeRef.current >= 200)
@@ -524,16 +601,22 @@ export function RealTimeAICanvasPlayer({
                         try {
                           cCtx.fillStyle = '#090b10'
                           cCtx.fillRect(0, 0, cCanvas.width, cCanvas.height)
-                          cCtx.drawImage(sourceEl, sx, sy, sw, sh, 0, 0, cCanvas.width, cCanvas.height)
-                          cropUrl = cCanvas.toDataURL('image/jpeg', 0.88)
+                          // Preserve exact vehicle aspect ratio inside 480x304 HD canvas
+                          const vScale = Math.min(cCanvas.width / sw, cCanvas.height / sh)
+                          const dw = Math.round(sw * vScale)
+                          const dh = Math.round(sh * vScale)
+                          const dx = Math.round((cCanvas.width - dw) * 0.5)
+                          const dy = Math.round((cCanvas.height - dh) * 0.5)
+                          cCtx.drawImage(sourceEl, sx, sy, sw, sh, dx, dy, dw, dh)
+                          cropUrl = cCanvas.toDataURL('image/jpeg', 0.94)
 
                           let psx, psy, psw, psh
                           if (det.plate_bbox && det.plate_bbox.length === 4) {
                             const [pbx1, pby1, pbx2, pby2] = det.plate_bbox
-                            psx = Math.max(0, Math.floor(pbx1 * srcW) - 3)
-                            psy = Math.max(0, Math.floor(pby1 * srcH) - 2)
-                            psw = Math.max(16, Math.min(srcW - psx, Math.ceil((pbx2 - pbx1) * srcW) + 6))
-                            psh = Math.max(10, Math.min(srcH - psy, Math.ceil((pby2 - pby1) * srcH) + 4))
+                            psx = Math.max(0, Math.floor(pbx1 * srcW) - 4)
+                            psy = Math.max(0, Math.floor(pby1 * srcH) - 3)
+                            psw = Math.max(16, Math.min(srcW - psx, Math.ceil((pbx2 - pbx1) * srcW) + 8))
+                            psh = Math.max(10, Math.min(srcH - psy, Math.ceil((pby2 - pby1) * srcH) + 6))
                           } else {
                             psx = Math.max(0, Math.floor(sx + sw * 0.14))
                             psy = Math.max(0, Math.floor(sy + sh * 0.52))
@@ -542,13 +625,18 @@ export function RealTimeAICanvasPlayer({
                           }
                           pCtx.fillStyle = '#090b10'
                           pCtx.fillRect(0, 0, pCanvas.width, pCanvas.height)
-                          pCtx.drawImage(sourceEl, psx, psy, psw, psh, 0, 0, pCanvas.width, pCanvas.height)
-                          plateCropUrl = pCanvas.toDataURL('image/jpeg', 0.90)
+                          const pScale = Math.min(pCanvas.width / psw, pCanvas.height / psh)
+                          const pdw = Math.round(psw * pScale)
+                          const pdh = Math.round(psh * pScale)
+                          const pdx = Math.round((pCanvas.width - pdw) * 0.5)
+                          const pdy = Math.round((pCanvas.height - pdh) * 0.5)
+                          pCtx.drawImage(sourceEl, psx, psy, psw, psh, pdx, pdy, pdw, pdh)
+                          plateCropUrl = pCanvas.toDataURL('image/jpeg', 0.95)
                         } catch {}
                       }
 
                       return {
-                        id: `${cameraId}-trk-${idx}-${Math.round(det.tx1 / 18)}`,
+                        id: det.track_id ? `${cameraId}-trk-${det.track_id}` : `${cameraId}-trk-${idx}-${Math.round(det.tx1 / 18)}`,
                         style: det.style,
                         vehicle_type: det.vehicle_type,
                         conf: det.conf,
@@ -567,13 +655,33 @@ export function RealTimeAICanvasPlayer({
                     }
                   }
 
-                  // Global Best-IoU Matching: prevents adjacent vehicles in dense traffic from ever stealing each other's box!
+                  // C:\Yolov8 Persistent `track_id` + Best-IoU Matching:
                   const prev = tracksRef.current
+                  const matchedDetToPrev = new Map()
+                  const usedPrev = new Set()
+
+                  // 1. First match by exact persistent `track_id` (`car_id`) from backend SORT tracker
+                  for (let dIdx = 0; dIdx < detected.length; dIdx++) {
+                    const det = detected[dIdx]
+                    if (det.track_id != null) {
+                      for (let pIdx = 0; pIdx < prev.length; pIdx++) {
+                        if (!usedPrev.has(pIdx) && prev[pIdx].track_id === det.track_id) {
+                          matchedDetToPrev.set(dIdx, pIdx)
+                          usedPrev.add(pIdx)
+                          break
+                        }
+                      }
+                    }
+                  }
+
+                  // 2. Fallback to Global Best-IoU Matching for any remaining unmatched detections
                   const candidatePairs = []
                   for (let dIdx = 0; dIdx < detected.length; dIdx++) {
+                    if (matchedDetToPrev.has(dIdx)) continue
                     const det = detected[dIdx]
                     const dArea = Math.max(1, (det.tx2 - det.tx1) * (det.ty2 - det.ty1))
                     for (let pIdx = 0; pIdx < prev.length; pIdx++) {
+                      if (usedPrev.has(pIdx)) continue
                       const old = prev[pIdx]
                       const ix1 = Math.max(det.tx1, old.tx1)
                       const iy1 = Math.max(det.ty1, old.ty1)
@@ -583,19 +691,40 @@ export function RealTimeAICanvasPlayer({
                       if (inter <= 0) continue
                       const oArea = Math.max(1, (old.tx2 - old.tx1) * (old.ty2 - old.ty1))
                       const iou = inter / (dArea + oArea - inter)
-                      if (iou >= 0.25) {
+                      if (iou >= 0.22) {
                         candidatePairs.push({ dIdx, pIdx, iou })
                       }
                     }
                   }
                   candidatePairs.sort((a, b) => b.iou - a.iou)
-
-                  const matchedDetToPrev = new Map()
-                  const usedPrev = new Set()
                   for (const pair of candidatePairs) {
                     if (!matchedDetToPrev.has(pair.dIdx) && !usedPrev.has(pair.pIdx)) {
                       matchedDetToPrev.set(pair.dIdx, pair.pIdx)
                       usedPrev.add(pair.pIdx)
+                    }
+                  }
+
+                  // Helper to capture `license_crop` mini canvas (`visualize.py` floating plate thumbnail)
+                  const captureMiniPlateCanvas = (det, existingCanvas) => {
+                    if (!det.plate_bbox || det.plate_bbox.length !== 4 || srcW < 32 || srcH < 32) {
+                      return existingCanvas || null
+                    }
+                    try {
+                      const mini = existingCanvas || document.createElement('canvas')
+                      mini.width = 160
+                      mini.height = 48
+                      const mCtx = mini.getContext('2d')
+                      const [pbx1, pby1, pbx2, pby2] = det.plate_bbox
+                      const psx = Math.max(0, Math.floor(pbx1 * srcW) - 2)
+                      const psy = Math.max(0, Math.floor(pby1 * srcH) - 1)
+                      const psw = Math.max(12, Math.min(srcW - psx, Math.ceil((pbx2 - pbx1) * srcW) + 4))
+                      const psh = Math.max(8, Math.min(srcH - psy, Math.ceil((pby2 - pby1) * srcH) + 2))
+                      mCtx.imageSmoothingEnabled = true
+                      mCtx.imageSmoothingQuality = 'high'
+                      mCtx.drawImage(sourceEl, psx, psy, psw, psh, 0, 0, mini.width, mini.height)
+                      return mini
+                    } catch {
+                      return existingCanvas || null
                     }
                   }
 
@@ -608,38 +737,35 @@ export function RealTimeAICanvasPlayer({
                       const old = prev[bestIdx]
                       const hasPlate = Boolean(det.plate_text)
                       const prevPlate = old.plate_text || ''
-                      const finalPlate = hasPlate ? det.plate_text : prevPlate
-                      const finalPlateRel = det.plate_rel || (old.plate_ttl > 0 ? old.plate_rel : null)
+                      let finalPlate = prevPlate
+                      if (hasPlate) {
+                        if (!prevPlate || det.plate_text.length >= prevPlate.length) {
+                          finalPlate = det.plate_text
+                        }
+                      }
 
-                      // Lock directly onto current YOLO coordinates (with <3px deadzone filter so parked cars don't shimmer)
-                      const nx1 = Math.abs(det.tx1 - old.x1) < 3 ? old.x1 + (det.tx1 - old.x1) * 0.5 : det.tx1
-                      const ny1 = Math.abs(det.ty1 - old.y1) < 3 ? old.y1 + (det.ty1 - old.y1) * 0.5 : det.ty1
-                      const nx2 = Math.abs(det.tx2 - old.x2) < 3 ? old.x2 + (det.tx2 - old.x2) * 0.5 : det.tx2
-                      const ny2 = Math.abs(det.ty2 - old.y2) < 3 ? old.y2 + (det.ty2 - old.y2) * 0.5 : det.ty2
-
+                      const jumpDist = Math.hypot(det.tx1 - old.x1, det.ty1 - old.y1)
                       merged.push({
                         ...old,
-                        x1: nx1,
-                        y1: ny1,
-                        x2: nx2,
-                        y2: ny2,
+                        track_id: det.track_id || old.track_id || null,
+                        // Let renderLoop lerp handle all smoothing — direct target update only
                         tx1: det.tx1,
                         ty1: det.ty1,
                         tx2: det.tx2,
                         ty2: det.ty2,
-                        vx: 0,
-                        vy: 0,
-                        style: det.conf >= (old.conf || 0) ? det.style : old.style,
-                        vehicle_type: det.conf >= (old.conf || 0) ? det.vehicle_type : old.vehicle_type,
-                        conf: Math.max(det.conf, old.conf || 0),
-                        color: det.conf >= (old.conf || 0) ? det.color : old.color,
-                        plate_rel: finalPlateRel,
-                        plate_ttl: det.plate_rel ? 12 : Math.max(0, (old.plate_ttl || 0) - 1),
+                        vx: (det.tx1 - old.tx1) * 0.12,
+                        vy: (det.ty1 - old.ty1) * 0.12,
+                        style: det.conf >= (old.conf || 0) - 5 ? det.style : old.style,
+                        vehicle_type: det.conf >= (old.conf || 0) - 5 ? det.vehicle_type : old.vehicle_type,
+                        conf: det.conf,
+                        color: det.conf >= (old.conf || 0) - 5 ? det.color : old.color,
+                        track_ttl: 3,
                         plate_text: finalPlate,
                         is_threat: Boolean(det.is_threat || old.is_threat || (finalPlate && watchlistSetRef.current?.has(finalPlate.replace(/[^A-Z0-9]/g, '')))),
                       })
                     } else {
                       merged.push({
+                        track_id: det.track_id || null,
                         x1: det.tx1,
                         y1: det.ty1,
                         x2: det.tx2,
@@ -648,16 +774,31 @@ export function RealTimeAICanvasPlayer({
                         ty1: det.ty1,
                         tx2: det.tx2,
                         ty2: det.ty2,
-                        vx: 0,
-                        vy: 0,
+                        vx: (det.vx || 0) * cw * 0.15,
+                        vy: (det.vy || 0) * ch * 0.15,
                         style: det.style,
                         vehicle_type: det.vehicle_type,
                         conf: det.conf,
                         color: det.color,
-                        plate_rel: det.plate_rel || null,
-                        plate_ttl: det.plate_rel ? 12 : 0,
+                        track_ttl: 2,
                         plate_text: det.plate_text || '',
                         is_threat: det.is_threat || false,
+                      })
+                    }
+                  }
+
+                  // C:\Yolov8 `add_missing_data.py` client-side missing-frame coasting:
+                  for (let pIdx = 0; pIdx < prev.length; pIdx++) {
+                    if (usedPrev.has(pIdx)) continue
+                    const old = prev[pIdx]
+                    if ((old.track_ttl || 0) > 1 && merged.length < 10) {
+                      merged.push({
+                        ...old,
+                        tx1: Math.max(0, Math.min(cw, old.tx1 + (old.vx || 0))),
+                        ty1: Math.max(0, Math.min(ch, old.ty1 + (old.vy || 0))),
+                        tx2: Math.max(0, Math.min(cw, old.tx2 + (old.vx || 0))),
+                        ty2: Math.max(0, Math.min(ch, old.ty2 + (old.vy || 0))),
+                        track_ttl: old.track_ttl - 1,
                       })
                     }
                   }
@@ -669,19 +810,19 @@ export function RealTimeAICanvasPlayer({
               // Ignore transient fetch errors
             } finally {
               detectInFlightRef.current = false
-              if (!cancelled && !paused && !pauseDetection) {
-                scheduleNextPass(highResCapture ? 8 : 90)
+              if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
+                scheduleNextPass(highResCapture ? 45 : 180)
               }
             }
 
           },
           'image/jpeg',
-          0.75
+          isHdPass ? 0.88 : 0.82
         )
       } catch (e) {
         detectInFlightRef.current = false
-        if (!cancelled && !paused && !pauseDetection) {
-          scheduleNextPass(60)
+        if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
+          scheduleNextPass(150)
         }
       }
     }
@@ -699,78 +840,68 @@ export function RealTimeAICanvasPlayer({
     }
   }, [cameraId, isWebcam, useMjpegFallback, paused, pauseDetection, customVideoSrc, highResCapture])
 
-  // 3. 60 FPS Tactical HUD & YOLOv8 Bounding Box + Plate Sub-Box Canvas (Zero Drift, Locked to Exact Vehicle Coordinates)
+  // 3. 60 FPS Tactical HUD & YOLOv8 Vehicle Bounding Box Overlay (Vehicle Type & Confidence only — no number plates on overlay)
   useEffect(() => {
+    const canvas = canvasRef.current
+    if (paused) {
+      if (canvas) {
+        const ctx = canvas.getContext('2d')
+        ctx.clearRect(0, 0, canvas.width, canvas.height)
+      }
+      return
+    }
+
     let animId = null
 
     const renderLoop = () => {
+      if (pausedRef.current) return
       animId = requestAnimationFrame(renderLoop)
-      const canvas = canvasRef.current
-      if (!canvas) return
+      const canvasEl = canvasRef.current
+      if (!canvasEl) return
 
-      const cw = canvas.width
-      const ch = canvas.height
-      const ctx = canvas.getContext('2d')
+      const cw = canvasEl.width
+      const ch = canvasEl.height
+      const ctx = canvasEl.getContext('2d')
       ctx.clearRect(0, 0, cw, ch)
 
       if (!showAI) return
 
       const activeTracks = tracksRef.current
-      const renderedPlates = new Set()
       const wlSet = watchlistSetRef.current
       activeTracks.forEach((trk) => {
+        // Smooth interpolation toward target (no velocity forward-projection — it accumulates drift)
+        const lerp = 0.38
+        trk.x1 = Math.abs(trk.tx1 - trk.x1) < 0.5 ? trk.tx1 : trk.x1 + (trk.tx1 - trk.x1) * lerp
+        trk.y1 = Math.abs(trk.ty1 - trk.y1) < 0.5 ? trk.ty1 : trk.y1 + (trk.ty1 - trk.y1) * lerp
+        trk.x2 = Math.abs(trk.tx2 - trk.x2) < 0.5 ? trk.tx2 : trk.x2 + (trk.tx2 - trk.x2) * lerp
+        trk.y2 = Math.abs(trk.ty2 - trk.y2) < 0.5 ? trk.ty2 : trk.y2 + (trk.ty2 - trk.y2) * lerp
+
         const { x1, y1, x2, y2, style, conf } = trk
         const bw = x2 - x1
         const bh = y2 - y1
-        let plateToShow = trk.plate_text || ''
-        const normP = String(plateToShow || '').replace(/[^A-Z0-9]/g, '').toUpperCase()
-        if (normP) {
-          if (renderedPlates.has(normP)) {
-            plateToShow = ''
-          } else {
-            renderedPlates.add(normP)
-          }
-        }
-        const inWl = Boolean(wlSet && normP && plateToShow && wlSet.has(normP))
-        const isThreat = Boolean((plateToShow && trk.is_threat) || inWl)
+        const normP = String(trk.plate_text || '').replace(/[^A-Z0-9]/g, '').toUpperCase()
+        const inWl = Boolean(wlSet && normP && wlSet.has(normP))
+        const isThreat = Boolean(trk.is_threat || inWl)
         const boxColor = isThreat ? '#ef4444' : trk.color
 
-        // Main bounding box
+        // Main vehicle bounding box
         ctx.strokeStyle = boxColor
         ctx.lineWidth = isThreat ? 2.6 : 2.0
         ctx.strokeRect(x1, y1, bw, bh)
 
-        // Draw License Plate Sub-Box anchored to the vehicle's live 60 FPS (x1, y1, bw, bh) so it NEVER freezes!
-        if (trk.plate_rel && trk.plate_rel.length === 4) {
-          const [rx, ry, rw, rh] = trk.plate_rel
-          const px = x1 + rx * bw
-          const py = y1 + ry * bh
-          const pw = Math.max(14, rw * bw)
-          const ph = Math.max(7, rh * bh)
-          ctx.strokeStyle = isThreat ? '#ff2a2a' : '#00ff9d'
-          ctx.lineWidth = 1.8
-          ctx.strokeRect(px, py, pw, ph)
-        }
-
-        // Corner brackets
-        const blen = Math.min(13, Math.max(5, bw * 0.22), Math.max(5, bh * 0.22))
+        // Corner brackets (`visualize.py` draw_border style)
+        const blen = Math.min(14, Math.max(5, bw * 0.22), Math.max(5, bh * 0.22))
         ctx.strokeStyle = isThreat ? '#ff0000' : '#ffffff'
         ctx.lineWidth = 2.4
         ctx.beginPath()
-        // Top-left
         ctx.moveTo(x1, y1 + blen); ctx.lineTo(x1, y1); ctx.lineTo(x1 + blen, y1)
-        // Top-right
         ctx.moveTo(x2 - blen, y1); ctx.lineTo(x2, y1); ctx.lineTo(x2, y1 + blen)
-        // Bottom-left
         ctx.moveTo(x1, y2 - blen); ctx.lineTo(x1, y2); ctx.lineTo(x1 + blen, y2)
-        // Bottom-right
         ctx.moveTo(x2 - blen, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - blen)
         ctx.stroke()
 
-        // Classification + Plate Badge
-        const label = plateToShow
-          ? `${isThreat ? '🚨 ' : ''}[${style} ${conf}%] ${plateToShow}`
-          : `[${style} ${conf}%]`
+        // Vehicle Type + Confidence Badge ONLY (number plates are deliberately NOT rendered on the video overlay)
+        const label = `${isThreat ? '🚨 ' : ''}[${style} ${conf}%]`
         ctx.font = 'bold 11px "JetBrains Mono", monospace'
         const textWidth = ctx.measureText(label).width
         const tagY = Math.max(16, y1 - 4)
@@ -790,11 +921,11 @@ export function RealTimeAICanvasPlayer({
     return () => {
       if (animId) cancelAnimationFrame(animId)
     }
-  }, [cameraId, showAI, useMjpegFallback, streamStatus, customVideoSrc])
+  }, [cameraId, showAI, useMjpegFallback, streamStatus, customVideoSrc, paused, highResCapture])
 
   return (
     <div style={{ position: 'relative', width: '100%', height: '100%', backgroundColor: '#070d18', overflow: 'hidden' }}>
-      {useMjpegFallback && !customVideoSrc && !isWebcam ? (
+      {useMjpegFallback && !customVideoSrc && !isWebcam && !paused ? (
         <img
           ref={imgRef}
           crossOrigin="anonymous"
@@ -807,7 +938,7 @@ export function RealTimeAICanvasPlayer({
       ) : (
         <video
           ref={videoRef}
-          autoPlay
+          autoPlay={!paused}
           muted
           playsInline
           className={className}
@@ -934,7 +1065,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [allFeedsStopped, setAllFeedsStopped] = useState(false)
   const [feedMode, setFeedMode] = useState('ai')
   const [currentPage, setCurrentPage] = useState(1)
-  const [pageSize, setPageSize] = useState(31)
+  const [pageSize, setPageSize] = useState(8)
   const lastCaptureTimeRef = useRef(0)
 
   // Custom Project Videos State (uses identical YOLOv8 + Plate Detector + EasyOCR + Watchlist pipeline)
@@ -1096,20 +1227,13 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   }
 
   const getCustomVideoUrlForCamera = (cameraId) => {
+    if (!customVideoMode) return ''
     const specific = cameraCustomVideos[cameraId]
     if (specific) {
       return `/api/custom-feeds/stream?path=${encodeURIComponent(specific)}`
     }
-    if (!customVideoMode) return ''
     if (defaultCustomVideo) {
       return `/api/custom-feeds/stream?path=${encodeURIComponent(defaultCustomVideo)}`
-    }
-    if (projectVideos.length > 0) {
-      const userVids = projectVideos.filter(v => v.is_custom_folder)
-      const pool = userVids.length > 0 ? userVids : projectVideos
-      const num = parseInt(String(cameraId || '1').replace(/\D/g, ''), 10) || 1
-      const chosen = pool[(num - 1) % pool.length]
-      return `/api/custom-feeds/stream?path=${encodeURIComponent(chosen.rel_path)}`
     }
     return ''
   }
@@ -1136,8 +1260,12 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   }, [inspectedCamId])
 
   const openCameraInspector = (cameraId) => {
-    manuallyPausedRef.current.delete(cameraId)
-    setAllFeedsStopped(false)
+    setLiveFrameVehicles([])
+    setInspectedCamId(cameraId)
+    // If all feeds are stopped or this camera was manually paused, do NOT secretly unpause it just by opening the inspector
+    if (allFeedsStopped || manuallyPausedRef.current.has(cameraId)) {
+      return
+    }
     fetch(`/api/feeds/pause?camera_id=${encodeURIComponent(cameraId)}&paused=false`, { method: 'POST' }).catch(() => {})
     if (singleFeedOnly) {
       setSingleFeedCamId(cameraId)
@@ -1150,8 +1278,6 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
         return next
       })
     }
-    setLiveFrameVehicles([])
-    setInspectedCamId(cameraId)
   }
 
   const handleStopAllFeeds = async () => {
@@ -1402,28 +1528,41 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 
   const fetchCameraEvents = async () => {
     if (allFeedsStopped) return
-    const camsToPoll = (inspectedCamId
-      ? cameras.filter(c => c.camera_id === inspectedCamId)
-      : displayCameras
-    ).filter(c => activeStreams.has(c.camera_id))
-    if (camsToPoll.length === 0) return
-    const updates = {}
-    await Promise.all(
-      camsToPoll.map(async (cam) => {
-        try {
-          const res = await fetch(`/api/cameras/${cam.camera_id}/events?limit=25`)
-          if (res.ok) updates[cam.camera_id] = await res.json()
-        } catch { /* ignore */ }
-      })
-    )
-    setCameraEvents(prev => ({ ...prev, ...updates }))
+    try {
+      if (inspectedCamId) {
+        const res = await fetch(`/api/cameras/${inspectedCamId}/events?limit=30`)
+        if (res.ok) {
+          const list = await res.json()
+          setCameraEvents(prev => ({ ...prev, [inspectedCamId]: list }))
+        }
+        return
+      }
+      // Single HTTP request for all cameras instead of 31 parallel HTTP/1.1 requests that block WebRTC & /detect!
+      const res = await fetch('/api/events?limit=150')
+      if (res.ok) {
+        const allList = await res.json()
+        const grouped = {}
+        if (Array.isArray(allList)) {
+          for (const evt of allList) {
+            const cid = evt.camera_id
+            if (!cid) continue
+            if (!grouped[cid]) grouped[cid] = []
+            if (grouped[cid].length < 25) grouped[cid].push(evt)
+          }
+        }
+        setCameraEvents(prev => ({ ...prev, ...grouped }))
+      }
+    } catch {
+      /* ignore */
+    }
   }
 
   useEffect(() => {
+    if (allFeedsStopped) return
     fetchCameraEvents()
     const id = setInterval(fetchCameraEvents, inspectedCamId ? 1500 : 3000)
     return () => clearInterval(id)
-  }, [selectedZone, cameras.length, currentPage, pageSize, inspectedCamId])
+  }, [selectedZone, cameras.length, currentPage, pageSize, inspectedCamId, allFeedsStopped, activeStreams])
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true)

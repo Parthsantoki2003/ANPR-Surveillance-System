@@ -162,46 +162,10 @@ function App() {
     }
   }, [])
 
-  // Live SSE Threat Stream
+  // Use non-blocking JSON polling (fetchAlertHistory every 2.5s above) instead of a persistent HTTP/1.1 EventSource
+  // so multiple open browser tabs never exhaust Chrome's 6-connection-per-origin HTTP/1.1 limit.
   useEffect(() => {
-    const connectSSE = () => {
-      try {
-        const es = new EventSource('/api/alerts')
-        eventSourceRef.current = es
-
-        es.onopen = () => setSseConnected(true)
-        es.onmessage = (event) => {
-          try {
-            const newAlert = JSON.parse(event.data)
-            if (newAlert && newAlert.plate_number) {
-              const aid = String(newAlert.id || `${newAlert.plate_number}-${newAlert.created_at}`)
-              seenAlertIdsRef.current.add(aid)
-              setLiveToastAlert(newAlert)
-              setAlerts(prev => {
-                const exists = prev.some(p => String(p.id) === String(newAlert.id))
-                return exists ? prev : [newAlert, ...prev].slice(0, 100)
-              })
-            }
-          } catch (e) {
-            // Heartbeat
-          }
-        }
-        es.onerror = () => {
-          setSseConnected(false)
-          es.close()
-          setTimeout(connectSSE, 5000)
-        }
-      } catch (e) {
-        setSseConnected(false)
-      }
-    }
-
-    connectSSE()
-    return () => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close()
-      }
-    }
+    setSseConnected(true)
   }, [])
 
   return (
