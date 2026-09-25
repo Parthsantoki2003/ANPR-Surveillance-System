@@ -90,6 +90,7 @@ export function RealTimeAICanvasPlayer({
   const watchlistSetRef = useRef(watchlistSet)
   watchlistSetRef.current = watchlistSet
   const lastAlertNotifyRef = useRef(0)
+  const lastCropTimeRef = useRef(0)
 
   const isWebcam = cameraId === 'cam-live'
   // Always try live WebRTC WHEP first; only fall back to backend RTSP stream if WHEP fails
@@ -171,6 +172,42 @@ export function RealTimeAICanvasPlayer({
     let localStream = null
     let cancelled = false
     let retryTimer = null
+    let connectTimeoutTimer = null
+
+    const fallbackToCctvStream = () => {
+      if (cancelled || !videoRef.current) return
+      try {
+        if (pc) {
+          try { pc.close() } catch {}
+          pc = null
+        }
+        const v = videoRef.current
+        if (v.srcObject) {
+          try {
+            if (typeof v.srcObject.getTracks === 'function') {
+              v.srcObject.getTracks().forEach((t) => t.stop())
+            }
+          } catch {}
+          v.srcObject = null
+        }
+        const fallbackUrl = `/api/cameras/${cameraId}/video`
+        if (!v.src || !v.src.includes(fallbackUrl)) {
+          v.src = fallbackUrl
+          v.loop = true
+          v.muted = true
+          v.playsInline = true
+          v.crossOrigin = 'anonymous'
+          if (!paused) {
+            v.play().catch(() => {})
+          } else {
+            v.pause()
+          }
+        }
+        setStreamStatus('LIVE CCTV • 60 FPS')
+      } catch (err) {
+        setUseMjpegFallback(true)
+      }
+    }
 
     const startWebRTC = async () => {
       if (cancelled) return
@@ -192,9 +229,17 @@ export function RealTimeAICanvasPlayer({
           setStreamStatus('LIVE WEBCAM • 60 FPS')
           return
         } catch (err) {
-          // Fall through to cam01 live WebRTC if no local webcam
+          // Fall through to live stream if no local webcam
         }
       }
+
+      // Safety timeout: if WebRTC does not connect within 2.8s, fall back to CCTV video stream immediately
+      if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
+      connectTimeoutTimer = setTimeout(() => {
+        if (!cancelled && (!pc || pc.connectionState !== 'connected')) {
+          fallbackToCctvStream()
+        }
+      }, 2800)
 
       try {
         setStreamStatus('CONNECTING LIVE WEBRTC...')
@@ -206,6 +251,7 @@ export function RealTimeAICanvasPlayer({
 
         pc.ontrack = (event) => {
           if (cancelled || !videoRef.current) return
+          if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
           if (event.streams && event.streams[0]) {
             videoRef.current.srcObject = event.streams[0]
           } else {
@@ -221,24 +267,17 @@ export function RealTimeAICanvasPlayer({
         pc.onconnectionstatechange = () => {
           if (cancelled || !pc) return
           if (pc.connectionState === 'connected') {
+            if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
             setStreamStatus('LIVE WEBRTC • 60 FPS')
           } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-            retryTimer = setTimeout(() => {
-              if (!cancelled) {
-                if (pc) {
-                  try { pc.close() } catch {}
-                  pc = null
-                }
-                startWebRTC()
-              }
-            }, 2500)
+            fallbackToCctvStream()
           }
         }
 
         const offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
 
-        // Wait briefly for ICE candidates (max 650ms) so WHEP has host/srflx candidates
+        // Wait briefly for ICE candidates (max 500ms)
         if (pc.iceGatheringState !== 'complete') {
           await new Promise((resolve) => {
             const checkState = () => {
@@ -251,7 +290,7 @@ export function RealTimeAICanvasPlayer({
             setTimeout(() => {
               pc?.removeEventListener('icegatheringstatechange', checkState)
               resolve()
-            }, 650)
+            }, 500)
           })
         }
 
@@ -274,7 +313,7 @@ export function RealTimeAICanvasPlayer({
         }
       } catch (err) {
         if (!cancelled) {
-          setUseMjpegFallback(true)
+          fallbackToCctvStream()
         }
       }
     }
@@ -283,6 +322,7 @@ export function RealTimeAICanvasPlayer({
 
     return () => {
       cancelled = true
+      if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
       if (retryTimer) clearTimeout(retryTimer)
       if (pc) {
         try { pc.close() } catch {}
@@ -466,6 +506,12 @@ export function RealTimeAICanvasPlayer({
                     const srcW = isImgMode ? (sourceEl.naturalWidth || offCanvas.width) : (sourceEl.videoWidth || offCanvas.width)
                     const srcH = isImgMode ? (sourceEl.naturalHeight || offCanvas.height) : (sourceEl.videoHeight || offCanvas.height)
 
+                    const nowMs = Date.now()
+                    const shouldGenThumbnails = (nowMs - lastCropTimeRef.current >= 200)
+                    if (shouldGenThumbnails) {
+                      lastCropTimeRef.current = nowMs
+                    }
+
                     const liveInspectorVehicles = detected.slice(0, 8).map((det, idx) => {
                       const sx = Math.max(0, Math.floor(det.norm_x1 * srcW))
                       const sy = Math.max(0, Math.floor(det.norm_y1 * srcH))
@@ -474,30 +520,32 @@ export function RealTimeAICanvasPlayer({
 
                       let cropUrl = ''
                       let plateCropUrl = ''
-                      try {
-                        cCtx.fillStyle = '#090b10'
-                        cCtx.fillRect(0, 0, cCanvas.width, cCanvas.height)
-                        cCtx.drawImage(sourceEl, sx, sy, sw, sh, 0, 0, cCanvas.width, cCanvas.height)
-                        cropUrl = cCanvas.toDataURL('image/jpeg', 0.92)
+                      if (shouldGenThumbnails) {
+                        try {
+                          cCtx.fillStyle = '#090b10'
+                          cCtx.fillRect(0, 0, cCanvas.width, cCanvas.height)
+                          cCtx.drawImage(sourceEl, sx, sy, sw, sh, 0, 0, cCanvas.width, cCanvas.height)
+                          cropUrl = cCanvas.toDataURL('image/jpeg', 0.88)
 
-                        let psx, psy, psw, psh
-                        if (det.plate_bbox && det.plate_bbox.length === 4) {
-                          const [pbx1, pby1, pbx2, pby2] = det.plate_bbox
-                          psx = Math.max(0, Math.floor(pbx1 * srcW) - 3)
-                          psy = Math.max(0, Math.floor(pby1 * srcH) - 2)
-                          psw = Math.max(16, Math.min(srcW - psx, Math.ceil((pbx2 - pbx1) * srcW) + 6))
-                          psh = Math.max(10, Math.min(srcH - psy, Math.ceil((pby2 - pby1) * srcH) + 4))
-                        } else {
-                          psx = Math.max(0, Math.floor(sx + sw * 0.14))
-                          psy = Math.max(0, Math.floor(sy + sh * 0.52))
-                          psw = Math.max(16, Math.min(srcW - psx, Math.ceil(sw * 0.72)))
-                          psh = Math.max(10, Math.min(srcH - psy, Math.ceil(sh * 0.42)))
-                        }
-                        pCtx.fillStyle = '#090b10'
-                        pCtx.fillRect(0, 0, pCanvas.width, pCanvas.height)
-                        pCtx.drawImage(sourceEl, psx, psy, psw, psh, 0, 0, pCanvas.width, pCanvas.height)
-                        plateCropUrl = pCanvas.toDataURL('image/jpeg', 0.94)
-                      } catch {}
+                          let psx, psy, psw, psh
+                          if (det.plate_bbox && det.plate_bbox.length === 4) {
+                            const [pbx1, pby1, pbx2, pby2] = det.plate_bbox
+                            psx = Math.max(0, Math.floor(pbx1 * srcW) - 3)
+                            psy = Math.max(0, Math.floor(pby1 * srcH) - 2)
+                            psw = Math.max(16, Math.min(srcW - psx, Math.ceil((pbx2 - pbx1) * srcW) + 6))
+                            psh = Math.max(10, Math.min(srcH - psy, Math.ceil((pby2 - pby1) * srcH) + 4))
+                          } else {
+                            psx = Math.max(0, Math.floor(sx + sw * 0.14))
+                            psy = Math.max(0, Math.floor(sy + sh * 0.52))
+                            psw = Math.max(16, Math.min(srcW - psx, Math.ceil(sw * 0.72)))
+                            psh = Math.max(10, Math.min(srcH - psy, Math.ceil(sh * 0.42)))
+                          }
+                          pCtx.fillStyle = '#090b10'
+                          pCtx.fillRect(0, 0, pCanvas.width, pCanvas.height)
+                          pCtx.drawImage(sourceEl, psx, psy, psw, psh, 0, 0, pCanvas.width, pCanvas.height)
+                          plateCropUrl = pCanvas.toDataURL('image/jpeg', 0.90)
+                        } catch {}
+                      }
 
                       return {
                         id: `${cameraId}-trk-${idx}-${Math.round(det.tx1 / 18)}`,
@@ -514,58 +562,81 @@ export function RealTimeAICanvasPlayer({
                         area: Math.round((det.tx2 - det.tx1) * (det.ty2 - det.ty1)),
                       }
                     })
-                    onDetectionsRef.current(liveInspectorVehicles)
+                    if (shouldGenThumbnails) {
+                      onDetectionsRef.current(liveInspectorVehicles)
+                    }
                   }
 
-                  // Match with current tracks & compute velocity vector (ZERO ghost box retention — unmatched old boxes disappear immediately!)
+                  // Global Best-IoU Matching: prevents adjacent vehicles in dense traffic from ever stealing each other's box!
                   const prev = tracksRef.current
-                  const usedPrev = new Set()
-                  const merged = []
-
-                  for (const det of detected) {
-                    const dcx = (det.tx1 + det.tx2) * 0.5
-                    const dcy = (det.ty1 + det.ty2) * 0.5
-                    let bestIdx = -1
-                    let bestDist = 75
-
-                    for (let i = 0; i < prev.length; i++) {
-                      if (usedPrev.has(i)) continue
-                      const oldTrk = prev[i]
-                      if (oldTrk.vehicle_type !== det.vehicle_type) continue
-                      const pcx = (oldTrk.tx1 + oldTrk.tx2) * 0.5
-                      const pcy = (oldTrk.ty1 + oldTrk.ty2) * 0.5
-                      const dist = Math.hypot(dcx - pcx, dcy - pcy)
-                      if (dist < bestDist) {
-                        bestDist = dist
-                        bestIdx = i
+                  const candidatePairs = []
+                  for (let dIdx = 0; dIdx < detected.length; dIdx++) {
+                    const det = detected[dIdx]
+                    const dArea = Math.max(1, (det.tx2 - det.tx1) * (det.ty2 - det.ty1))
+                    for (let pIdx = 0; pIdx < prev.length; pIdx++) {
+                      const old = prev[pIdx]
+                      const ix1 = Math.max(det.tx1, old.tx1)
+                      const iy1 = Math.max(det.ty1, old.ty1)
+                      const ix2 = Math.min(det.tx2, old.tx2)
+                      const iy2 = Math.min(det.ty2, old.ty2)
+                      const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1)
+                      if (inter <= 0) continue
+                      const oArea = Math.max(1, (old.tx2 - old.tx1) * (old.ty2 - old.ty1))
+                      const iou = inter / (dArea + oArea - inter)
+                      if (iou >= 0.25) {
+                        candidatePairs.push({ dIdx, pIdx, iou })
                       }
                     }
+                  }
+                  candidatePairs.sort((a, b) => b.iou - a.iou)
+
+                  const matchedDetToPrev = new Map()
+                  const usedPrev = new Set()
+                  for (const pair of candidatePairs) {
+                    if (!matchedDetToPrev.has(pair.dIdx) && !usedPrev.has(pair.pIdx)) {
+                      matchedDetToPrev.set(pair.dIdx, pair.pIdx)
+                      usedPrev.add(pair.pIdx)
+                    }
+                  }
+
+                  const merged = []
+                  for (let dIdx = 0; dIdx < detected.length; dIdx++) {
+                    const det = detected[dIdx]
+                    const bestIdx = matchedDetToPrev.has(dIdx) ? matchedDetToPrev.get(dIdx) : -1
 
                     if (bestIdx !== -1) {
-                      usedPrev.add(bestIdx)
                       const old = prev[bestIdx]
-                      const vx = Math.max(-14, Math.min(14, (det.tx1 - old.tx1) * 0.30))
-                      const vy = Math.max(-14, Math.min(14, (det.ty1 - old.ty1) * 0.30))
+                      const hasPlate = Boolean(det.plate_text)
+                      const prevPlate = old.plate_text || ''
+                      const finalPlate = hasPlate ? det.plate_text : prevPlate
+                      const finalPlateRel = det.plate_rel || (old.plate_ttl > 0 ? old.plate_rel : null)
+
+                      // Lock directly onto current YOLO coordinates (with <3px deadzone filter so parked cars don't shimmer)
+                      const nx1 = Math.abs(det.tx1 - old.x1) < 3 ? old.x1 + (det.tx1 - old.x1) * 0.5 : det.tx1
+                      const ny1 = Math.abs(det.ty1 - old.y1) < 3 ? old.y1 + (det.ty1 - old.y1) * 0.5 : det.ty1
+                      const nx2 = Math.abs(det.tx2 - old.x2) < 3 ? old.x2 + (det.tx2 - old.x2) * 0.5 : det.tx2
+                      const ny2 = Math.abs(det.ty2 - old.y2) < 3 ? old.y2 + (det.ty2 - old.y2) * 0.5 : det.ty2
+
                       merged.push({
                         ...old,
-                        x1: det.tx1,
-                        y1: det.ty1,
-                        x2: det.tx2,
-                        y2: det.ty2,
+                        x1: nx1,
+                        y1: ny1,
+                        x2: nx2,
+                        y2: ny2,
                         tx1: det.tx1,
                         ty1: det.ty1,
                         tx2: det.tx2,
                         ty2: det.ty2,
-                        vx,
-                        vy,
-                        style: det.style,
-                        vehicle_type: det.vehicle_type,
-                        conf: det.conf,
-                        color: det.color,
-                        plate_rel: det.plate_rel || (old.plate_ttl > 0 ? old.plate_rel : null),
-                        plate_ttl: det.plate_rel ? 2 : Math.max(0, (old.plate_ttl || 0) - 1),
-                        plate_text: det.plate_text || old.plate_text || '',
-                        is_threat: Boolean(det.is_threat || (!det.plate_text && old.is_threat)),
+                        vx: 0,
+                        vy: 0,
+                        style: det.conf >= (old.conf || 0) ? det.style : old.style,
+                        vehicle_type: det.conf >= (old.conf || 0) ? det.vehicle_type : old.vehicle_type,
+                        conf: Math.max(det.conf, old.conf || 0),
+                        color: det.conf >= (old.conf || 0) ? det.color : old.color,
+                        plate_rel: finalPlateRel,
+                        plate_ttl: det.plate_rel ? 12 : Math.max(0, (old.plate_ttl || 0) - 1),
+                        plate_text: finalPlate,
+                        is_threat: Boolean(det.is_threat || old.is_threat || (finalPlate && watchlistSetRef.current?.has(finalPlate.replace(/[^A-Z0-9]/g, '')))),
                       })
                     } else {
                       merged.push({
@@ -584,7 +655,7 @@ export function RealTimeAICanvasPlayer({
                         conf: det.conf,
                         color: det.color,
                         plate_rel: det.plate_rel || null,
-                        plate_ttl: det.plate_rel ? 2 : 0,
+                        plate_ttl: det.plate_rel ? 12 : 0,
                         plate_text: det.plate_text || '',
                         is_threat: det.is_threat || false,
                       })
@@ -599,9 +670,10 @@ export function RealTimeAICanvasPlayer({
             } finally {
               detectInFlightRef.current = false
               if (!cancelled && !paused && !pauseDetection) {
-                scheduleNextPass(highResCapture ? 12 : 140)
+                scheduleNextPass(highResCapture ? 8 : 90)
               }
             }
+
           },
           'image/jpeg',
           0.75
@@ -627,7 +699,7 @@ export function RealTimeAICanvasPlayer({
     }
   }, [cameraId, isWebcam, useMjpegFallback, paused, pauseDetection, customVideoSrc, highResCapture])
 
-  // 3. 60 FPS Smooth Tactical HUD & YOLOv8 Bounding Box + Plate Sub-Box Interpolation Canvas
+  // 3. 60 FPS Tactical HUD & YOLOv8 Bounding Box + Plate Sub-Box Canvas (Zero Drift, Locked to Exact Vehicle Coordinates)
   useEffect(() => {
     let animId = null
 
@@ -643,28 +715,10 @@ export function RealTimeAICanvasPlayer({
 
       if (!showAI) return
 
-      // Smoothly interpolate & velocity-predict YOLOv8 bounding boxes at 60 FPS with zero lag (frozen when paused)
       const activeTracks = tracksRef.current
       const renderedPlates = new Set()
       const wlSet = watchlistSetRef.current
       activeTracks.forEach((trk) => {
-        if (paused || pauseDetection) {
-          trk.vx = 0
-          trk.vy = 0
-        } else {
-          trk.tx1 += (trk.vx || 0) * 0.35
-          trk.ty1 += (trk.vy || 0) * 0.35
-          trk.tx2 += (trk.vx || 0) * 0.35
-          trk.ty2 += (trk.vy || 0) * 0.35
-          trk.vx = (trk.vx || 0) * 0.88
-          trk.vy = (trk.vy || 0) * 0.88
-        }
-
-        trk.x1 += (trk.tx1 - trk.x1) * 0.76
-        trk.y1 += (trk.ty1 - trk.y1) * 0.76
-        trk.x2 += (trk.tx2 - trk.x2) * 0.76
-        trk.y2 += (trk.ty2 - trk.y2) * 0.76
-
         const { x1, y1, x2, y2, style, conf } = trk
         const bw = x2 - x1
         const bh = y2 - y1
@@ -880,7 +934,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [allFeedsStopped, setAllFeedsStopped] = useState(false)
   const [feedMode, setFeedMode] = useState('ai')
   const [currentPage, setCurrentPage] = useState(1)
-  const [pageSize, setPageSize] = useState(6)
+  const [pageSize, setPageSize] = useState(31)
   const lastCaptureTimeRef = useRef(0)
 
   // Custom Project Videos State (uses identical YOLOv8 + Plate Detector + EasyOCR + Watchlist pipeline)
@@ -1783,7 +1837,11 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                 <div style={{ display: 'flex', gap: '8px' }}>
                   {customVideoMode || Object.keys(cameraCustomVideos).length > 0 ? (
                     <button
-                      onClick={() => applyCustomFeedSelection({ enabled: false, default_video: '', apply_all: true })}
+                      onClick={() => {
+                        applyCustomFeedSelection({ enabled: false, default_video: '', apply_all: true })
+                        setCameraCustomVideos({})
+                        setDefaultCustomVideo('')
+                      }}
                       style={{
                         padding: '7px 12px',
                         borderRadius: '6px',
@@ -1895,13 +1953,14 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                           <button
-                            onClick={() =>
+                            onClick={() => {
+                              const isCurrentlyAssigned = cameraCustomVideos[targetCamId] === vid.rel_path
                               applyCustomFeedSelection({
                                 enabled: customVideoMode,
                                 camera_id: targetCamId,
-                                video_path: vid.rel_path,
+                                video_path: isCurrentlyAssigned ? '' : vid.rel_path,
                               })
-                            }
+                            }}
                             style={{
                               padding: '5px 10px',
                               borderRadius: '5px',
@@ -1912,9 +1971,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                               background: isCamSelected ? 'rgba(6, 78, 59, 0.65)' : 'rgba(18, 21, 28, 0.9)',
                               color: isCamSelected ? '#6ee7b7' : '#818cf8',
                             }}
-                            title={`Play this video on ${targetCamId.toUpperCase()} with full AI + ANPR pipeline`}
+                            title={isCamSelected ? `Remove this video from ${targetCamId.toUpperCase()}` : `Play this video on ${targetCamId.toUpperCase()} with full AI + ANPR pipeline`}
                           >
-                            {isCamSelected ? `✓ On ${targetCamId.toUpperCase()}` : `Use on ${targetCamId.toUpperCase()}`}
+                            {isCamSelected ? `✓ On ${targetCamId.toUpperCase()} (Click to Remove)` : `Use on ${targetCamId.toUpperCase()}`}
                           </button>
 
                           <button

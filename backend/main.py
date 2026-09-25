@@ -139,20 +139,12 @@ async def lifespan(app: FastAPI):
     kafka_producer = KafkaProducer(KAFKA_BOOTSTRAP)
     await kafka_producer.start()
 
-    # Preload Deep Learning AI models on startup
+    # Preload & Warm up Deep Learning AI models on startup to eliminate cold-start latency
     try:
+        from utils.video_streamer import warmup_cuda_models
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            None,
-            lambda: (
-                get_vehicle_model(),
-                get_plate_model(),
-                get_fast_plate_ocr_model(),
-                get_rapid_ocr_model(),
-                get_ocr_reader(),
-            ),
-        )
-        logger.info("🧠 Preloaded YOLOv8 + License Plate Detector + FastPlateOCR (CCT-XS) + PP-OCRv4 + EasyOCR into hot RAM.")
+        await loop.run_in_executor(None, warmup_cuda_models)
+        logger.info("🧠 Preloaded & warmed up YOLOv8 + License Plate Detector + FastPlateOCR (CCT-XS) + PP-OCRv4 + EasyOCR on GPU.")
     except Exception as e:
         logger.warning(f"AI model preload notice: {e}")
 
@@ -454,7 +446,11 @@ async def select_custom_project_feed(payload: dict):
     video_path = payload.get("video_path")
     apply_all = bool(payload.get("apply_all", False))
 
-    if apply_all and video_path is not None:
+    if not enabled:
+        default_video = ""
+        CUSTOM_FEED_SETTINGS["camera_videos"].clear()
+        CUSTOM_FEED_SETTINGS["default_video"] = ""
+    elif apply_all and video_path is not None:
         default_video = video_path
         CUSTOM_FEED_SETTINGS["camera_videos"].clear()
 
