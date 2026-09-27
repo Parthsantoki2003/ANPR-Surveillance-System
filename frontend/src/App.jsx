@@ -335,7 +335,7 @@ function App() {
             </button>
             <button
               onClick={() => {
-                handleSelectVehicle({ plate: liveToastAlert.plate_number })
+                handleSelectVehicle({ plate: liveToastAlert.plate_number, isThreat: true })
                 setLiveToastAlert(null)
               }}
               style={{

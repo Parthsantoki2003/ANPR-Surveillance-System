@@ -138,7 +138,7 @@ function CameraMarkerItem({ cam, onSelectVehicle }) {
     setPopupOpen(true)
     setLoading(true)
     try {
-      const res = await fetch(`http://127.0.0.1:8000/api/cameras/${cam.camera_id}/events?limit=10`)
+      const res = await fetch(`/api/cameras/${encodeURIComponent(cam.camera_id)}/events?limit=10`)
       if (res.ok) {
         const data = await res.json()
         setVehicles(Array.isArray(data) ? data : [])
@@ -236,7 +236,7 @@ function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, o
 
   useEffect(() => {
     if (selectedVehicle?.plate) {
-      fetch(`http://127.0.0.1:8000/api/vehicle/${encodeURIComponent(selectedVehicle.plate)}`)
+      fetch(`/api/vehicle/${encodeURIComponent(selectedVehicle.plate)}`)
         .then(res => res.ok ? res.json() : null)
         .then(data => {
           if (data && data.coordinates && data.coordinates.length > 0) {
@@ -267,10 +267,7 @@ function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, o
   const hasRoute = coordinates.length > 0
   const latestCoord = hasRoute ? coordinates[coordinates.length - 1] : null
   const latestHop = hasRoute && route?.camera_sequence ? route.camera_sequence[route.camera_sequence.length - 1] : null
-  const isThreat = Boolean(
-    route?.is_threat ||
-    (watchlist && watchlist.some(w => w.plate_number === selectedVehicle?.plate))
-  )
+  const isThreat = Boolean(selectedVehicle?.isThreat || route?.is_threat)
 
   // Map camera_id -> coordinates for plotting live vehicle events on the map
   const camLookup = React.useMemo(() => {
@@ -293,17 +290,13 @@ function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, o
       const cInfo = camLookup[ev.camera_id]
       if (!cInfo) continue
       seen.add(ev.plate_number)
-      // Slight deterministic offset per vehicle so multiple vehicles at the same camera are all visible
-      const hash = ev.plate_number.split('').reduce((a, b) => a + b.charCodeAt(0), 0)
-      const dLat = ((hash % 7) - 3) * 0.0045
-      const dLng = (((hash >> 3) % 7) - 3) * 0.0045
       out.push({
         plate: ev.plate_number,
         vehicle_type: (ev.vehicle_type || 'car').toUpperCase(),
         is_threat: Boolean(ev.is_threat),
         camera_id: ev.camera_id,
         camera_name: cInfo[2] || ev.camera_id,
-        position: [cInfo[0] + dLat, cInfo[1] + dLng],
+        position: [cInfo[0], cInfo[1]],
         detected_at: ev.detected_at,
       })
       if (out.length >= 12) break

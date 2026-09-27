@@ -46,7 +46,7 @@ function WatchlistManager({ onWatchlistUpdated }) {
       })
 
       if (res.ok) {
-        setStatusMsg({ type: 'success', text: `Target [${cleanPlate}] added to hot watchlist & live feeds scanned.` })
+        setStatusMsg({ type: 'success', text: `Target [${cleanPlate}] added. An alert will trigger on its next live camera detection.` })
         setPlate('')
         setReason('')
         fetchWatchlist()

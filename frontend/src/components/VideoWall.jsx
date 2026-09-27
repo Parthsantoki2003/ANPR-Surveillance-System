@@ -1227,7 +1227,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [geminiApiKey, setGeminiApiKey] = useState('')
   const [geminiModel, setGeminiModel] = useState('gemini-2.5-pro')
   const [openaiApiKey, setOpenaiApiKey] = useState('')
-  const [openaiModel, setOpenaiModel] = useState('gpt-4o-mini')
+  const [openaiModel, setOpenaiModel] = useState('gpt-4o')
   const [anprEngineMode, setAnprEngineMode] = useState('hybrid')
   const [visionProvider, setVisionProvider] = useState('groq')
   const [llmQualityFilter, setLlmQualityFilter] = useState(true)
@@ -1821,8 +1821,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 
     for (const ev of inspectedBackendEvents) {
       if (ev.plate_number) seenPlates.add(ev.plate_number)
-      const normP = String(ev.plate_number || '').replace(/[^A-Z0-9]/g, '').toUpperCase()
-      const isThr = Boolean(ev.is_threat || (normP && watchlistSet.has(normP)))
+      const isThr = Boolean(ev.is_threat)
       list.push({
         id: ev.event_id || `ev-${ev.plate_number}-${ev.detected_at}`,
         plate_number: ev.plate_number || '',
@@ -1845,8 +1844,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     for (const sItem of inspectedSessionItems) {
       if (sItem.plate_number && seenPlates.has(sItem.plate_number)) continue
       if (sItem.plate_number) seenPlates.add(sItem.plate_number)
-      const normP = String(sItem.plate_number || '').replace(/[^A-Z0-9]/g, '').toUpperCase()
-      const isThr = Boolean(sItem.is_threat || (normP && watchlistSet.has(normP)))
+      const isThr = Boolean(sItem.is_threat)
       list.push({
         id: sItem.log_id,
         plate_number: sItem.plate_number || '',
@@ -2793,7 +2791,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                       onChange={e => setOpenaiModel(e.target.value)}
                       className="form-input"
                     >
-                      <option value="gpt-4o-mini">gpt-4o-mini — Fast Vision OCR</option>
+                      <option value="gpt-4o">gpt-4o — Recommended: stronger OCR with lower high-detail image token use</option>
+                      <option value="gpt-4o-mini">gpt-4o-mini — low text-token price, high-detail images use ~8,500 tokens each</option>
                       <option value="gpt-4.1-mini">gpt-4.1-mini — Higher-detail Vision OCR</option>
                       <option value="gpt-5-mini">gpt-5-mini — Advanced Vision OCR</option>
                     </select>

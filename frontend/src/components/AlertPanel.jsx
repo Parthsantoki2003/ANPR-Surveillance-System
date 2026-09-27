@@ -87,7 +87,7 @@ function AlertPanel({ alerts = [], onSelectVehicle }) {
                   <span className="camera-tag">Camera: <strong>{alert.camera_id}</strong></span>
                   <button
                     className="btn-track-route"
-                    onClick={() => onSelectVehicle({ plate: alert.plate_number })}
+                    onClick={() => onSelectVehicle({ plate: alert.plate_number, isThreat: true })}
                   >
                     <Navigation size={14} /> Trace Route on Map &rarr;
                   </button>
