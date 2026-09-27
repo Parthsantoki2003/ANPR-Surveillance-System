@@ -601,16 +601,30 @@ export function RealTimeAICanvasPlayer({
                     const leadX = Math.max(-leadLimit, Math.min(leadLimit, rawVx * leadRatio))
                     const leadY = Math.max(-leadLimit, Math.min(leadLimit, rawVy * leadRatio))
                     const boxWidth = (t.x2 - t.x1) * cw
-                    const boxHeight = (t.y2 - t.y1) * ch
+                    const detectedBoxHeight = (t.y2 - t.y1) * ch
                     const tx1 = Math.max(0, Math.min(cw - boxWidth, t.x1 * cw + leadX))
-                    const ty1 = Math.max(0, Math.min(ch - boxHeight, t.y1 * ch + leadY))
+                    const ty1 = Math.max(0, Math.min(ch - detectedBoxHeight, t.y1 * ch + leadY))
+                    // Vehicle classifiers can end a front-facing box at the
+                    // bumper. Keep the full vehicle and its plate inside the
+                    // green HUD frame without changing the OCR source crop.
+                    const detectedPlateBottom = Array.isArray(t.plate_bbox) && t.plate_bbox.length === 4
+                      ? Number(t.plate_bbox[3]) * ch + leadY
+                      : 0
+                    const vehicleBottomMargin = Math.max(
+                      5,
+                      Math.min(24, detectedBoxHeight * (t.vehicle_type === 'motorcycle' ? 0.10 : 0.16))
+                    )
+                    const ty2 = Math.min(
+                      ch,
+                      Math.max(ty1 + detectedBoxHeight + vehicleBottomMargin, detectedPlateBottom + 5)
+                    )
 
                     return {
                       track_id: t.track_id || null,
                       tx1,
                       ty1,
                       tx2: tx1 + boxWidth,
-                      ty2: ty1 + boxHeight,
+                      ty2,
                       vx: Math.max(-leadLimit, Math.min(leadLimit, rawVx * 0.35)),
                       vy: Math.max(-leadLimit, Math.min(leadLimit, rawVy * 0.35)),
                       motion_speed: Number(t.motion_speed || 0),
