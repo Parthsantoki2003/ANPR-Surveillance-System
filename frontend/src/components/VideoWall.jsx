@@ -99,6 +99,7 @@ export function RealTimeAICanvasPlayer({
   pauseDetectionRef.current = pauseDetection
   const lastAlertNotifyRef = useRef(0)
   const lastCropTimeRef = useRef(0)
+  const whepFailCountRef = useRef(0)
 
   const isWebcam = cameraId === 'cam-live'
   // Always try live WebRTC WHEP first; never fall back to local/custom MP4 files for live cameras
@@ -229,11 +230,23 @@ export function RealTimeAICanvasPlayer({
           v.srcObject = null
         }
         if (!cancelled && !pausedRef.current) {
-          setUseMjpegFallback(false)
-          setStreamStatus('RECONNECTING LIVE WEBRTC...')
-          retryTimer = setTimeout(() => {
-            if (!cancelled && !pausedRef.current) startWebRTC()
-          }, 3500)
+          whepFailCountRef.current += 1
+          if (whepFailCountRef.current >= 2) {
+            setUseMjpegFallback(true)
+            setStreamStatus('REAL LIVE RTSP • SENTINEL GRID')
+            retryTimer = setTimeout(() => {
+              if (!cancelled && !pausedRef.current) {
+                whepFailCountRef.current = 0
+                setUseMjpegFallback(false)
+                startWebRTC()
+              }
+            }, 60000)
+          } else {
+            setStreamStatus('RECONNECTING LIVE WEBRTC...')
+            retryTimer = setTimeout(() => {
+              if (!cancelled && !pausedRef.current) startWebRTC()
+            }, 3000)
+          }
         }
       } catch {}
     }
@@ -272,7 +285,7 @@ export function RealTimeAICanvasPlayer({
             fallbackToLiveHlsOrRetry()
           }
         }
-      }, 4500)
+      }, 7500)
 
       try {
         setStreamStatus('CONNECTING LIVE WEBRTC...')
@@ -297,6 +310,7 @@ export function RealTimeAICanvasPlayer({
             if (v.videoWidth > 0 && connectTimeoutTimer) {
               clearTimeout(connectTimeoutTimer)
               connectTimeoutTimer = null
+              whepFailCountRef.current = 0
               setStreamStatus('LIVE WEBRTC • 60 FPS')
             }
           }
@@ -342,7 +356,7 @@ export function RealTimeAICanvasPlayer({
           window.__whepSem = { active: 0, queue: [] }
         }
         const sem = window.__whepSem
-        if (sem.active >= 3) {
+        if (sem.active >= 6) {
           await new Promise((r) => sem.queue.push(r))
         }
         sem.active += 1

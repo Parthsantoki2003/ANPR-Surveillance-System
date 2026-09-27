@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SENTINEL v3.0 — Functional Demonstration Runbook & Video Guide</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <nav class="nav">
+    <a href="index.html">← Submission Pack</a>
+    <button onclick="window.print()">Save as PDF</button>
+  </nav>
+
+  <!-- PAGE 1: Pre-Flight Checklist & Setup -->
+  <main class="page">
+    <p class="kicker">Government of Gujarat · Hackathon 2026 Evaluation</p>
+    <h1 class="doc-title">Functional Demonstration Runbook (2–3 Min)</h1>
+    <p class="doc-subtitle">Evaluation recording guide & live operator script · SENTINEL v3.0</p>
+
+    <div class="report-banner">
+      <strong>Video Submission Requirement:</strong> The hackathon requires one continuous, uninterrupted 2–3 minute screen recording demonstrating live camera onboarding, dual-tier ANPR, government database lookup, watchlist threat alerting, and GIS route reconstruction.
+    </div>
+
+    <section class="section">
+      <h2>1. Pre-Recording Pre-Flight Checklist</h2>
+      <p>Execute and confirm every pre-flight check prior to launching the screen recorder (OBS Studio / Xbox Game Bar / Loom):</p>
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Subsystem</th>
+            <th>Verification Command / Action</th>
+            <th>Expected State</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Backend Core</strong></td>
+            <td><code>python backend/main.py</code> (or <code>run_server.py</code>)</td>
+            <td>FastAPI server listening on <code>http://127.0.0.1:8000</code></td>
+            <td><span class="tag live">READY</span></td>
+          </tr>
+          <tr>
+            <td><strong>Frontend UI</strong></td>
+            <td><code>npm run dev</code> inside <code>frontend/</code></td>
+            <td>Vite dev server running on <code>http://localhost:5173</code></td>
+            <td><span class="tag live">READY</span></td>
+          </tr>
+          <tr>
+            <td><strong>System Health</strong></td>
+            <td>Open <code>http://127.0.0.1:8000/api/health/detailed</code></td>
+            <td>Returns <code>{"status":"healthy","ocr_engines":["fastplateocr","gemini"]}</code></td>
+            <td><span class="tag live">VERIFIED</span></td>
+          </tr>
+          <tr>
+            <td><strong>Government Feed</strong></td>
+            <td>Check CAM06 stream tile on the Video Wall</td>
+            <td>Smooth 25fps video playback of Junagadh junction</td>
+            <td><span class="tag live">STREAMING</span></td>
+          </tr>
+          <tr>
+            <td><strong>Secondary Feed</strong></td>
+            <td>Check CAM01 / Personal CCTV / Webcam stream</td>
+            <td>Active secondary tile proving multi-source ingestion</td>
+            <td><span class="tag live">STREAMING</span></td>
+          </tr>
+          <tr>
+            <td><strong>Audio Setup</strong></td>
+            <td>Test system sound & microphone</td>
+            <td>Loudspeaker chimes audible on live threat alert</td>
+            <td><span class="tag live">ENABLED</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="section">
+      <h2>2. Demonstration Objectives & Scoring Rubric Alignment</h2>
+      <div class="grid-3">
+        <div class="card highlight">
+          <h3>1. Feed Ingestion</h3>
+          <p>Prove onboarding of both government (allotted CAM06) and authorized personal/own CCTV feeds into one unified interface without hardware changes.</p>
+        </div>
+        <div class="card highlight">
+          <h3>2. Dual-Tier ANPR</h3>
+          <p>Demonstrate real-time vehicle detection, ByteTrack tracking, local FastPlateOCR, and cloud vision fallback extracting rich attributes.</p>
+        </div>
+        <div class="card highlight">
+          <h3>3. Threat Alerting & GIS</h3>
+          <p>Show live watchlist matching with zero false retroactive triggers, audio alert, and interactive chronological route tracing on the GIS map.</p>
+        </div>
+      </div>
+    </section>
+    <div class="page-num">Page 1 of 4</div>
+  </main>
+
+  <!-- PAGE 2: Minute-by-Minute Recording Script -->
+  <main class="page">
+    <p class="kicker">Evaluator Walkthrough</p>
+    <h1 class="doc-title">2–3 Minute Continuous Recording Script</h1>
+    <p class="doc-subtitle">Exact second-by-second timeline, actions, and spoken narration</p>
+
+    <section class="section">
+      <h2>1. Timeline Breakdown</h2>
+      <table class="table">
+        <thead>
+          <tr>
+            <th style="width: 14%;">Timestamp</th>
+            <th style="width: 38%;">Operator Action on Screen</th>
+            <th style="width: 48%;">Spoken Narration & Evaluator Focus</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>0:00 &ndash; 0:25</strong></td>
+            <td>
+              Start on the <strong>Unified Video Wall</strong> showing the multi-camera grid.<br>
+              Highlight <strong>CAM06</strong> (Government Timbavadi Gate) and <strong>CAM01</strong> (Personal/Own Feed).
+            </td>
+            <td>
+              <em>"Welcome to SENTINEL. Here we see our unified command video wall bringing heterogeneous government and commercial CCTV feeds into one standard WebRTC workspace without replacing existing NVRs."</em>
+            </td>
+          </tr>
+          <tr>
+            <td><strong>0:25 &ndash; 0:55</strong></td>
+            <td>
+              Zoom into CAM06 live stream. Show green bounding boxes and tracking IDs on passing cars.<br>
+              Point to the live <strong>ANPR Sightings Feed</strong> updating in real time.
+            </td>
+            <td>
+              <em>"As vehicles enter the frame, YOLOv8 and ByteTrack maintain persistent IDs. Our Temporal Peak Buffer selects the sharpest frame, passing it to our Dual-Tier ANPR: local FastPlateOCR runs in 12ms, while multimodal Vision LLMs extract rich vehicle attributes."</em>
+            </td>
+          </tr>
+          <tr>
+            <td><strong>0:55 &ndash; 1:25</strong></td>
+            <td>
+              Click on a live sighting card (e.g. <code>GJ11CH0340</code>).<br>
+              Show the expanded modal with <strong>VAHAN</strong> and <strong>eGujCop</strong> database details.
+            </td>
+            <td>
+              <em>"Clicking any sighting reveals instant state database cross-referencing: VAHAN provides registration and masked owner details, while eGujCop flags stolen vehicle records and active FIRs."</em>
+            </td>
+          </tr>
+          <tr>
+            <td><strong>1:25 &ndash; 1:55</strong></td>
+            <td>
+              Open the <strong>Watchlist Console</strong>.<br>
+              Add target registration <code>GJ11CH0340</code> (Severity: HIGH, Reason: 'Stolen Vehicle').<br>
+              Return to live feed. When the vehicle re-appears, trigger live detection.
+            </td>
+            <td>
+              <em>"We now add the target vehicle to the live Watchlist. Notice that SENTINEL enforces a strict anti-retroactive rule: no false alerts are generated for past history. As soon as the vehicle passes CAM06 live, an instant audible and visual tactical alert fires!"</em>
+            </td>
+          </tr>
+          <tr>
+            <td><strong>1:55 &ndash; 2:30</strong></td>
+            <td>
+              Click the Alert notification or switch to the <strong>GIS Route Map tab</strong>.<br>
+              Search for <code>GJ11CH0340</code>. Watch the animated corridor trajectory plot across Junagadh.
+            </td>
+            <td>
+              <em>"Switching to GIS view, operators can reconstruct the suspect's entire journey across Junagadh corridor nodes—CAM01, CAM04, CAM06, and CAM08—with segment speeds and timestamped forensic proof."</em>
+            </td>
+          </tr>
+          <tr>
+            <td><strong>2:30 &ndash; 3:00</strong></td>
+            <td>
+              Open <strong>System Health / Cloud Settings</strong>.<br>
+              Show the Provider Selector (Gemini 3.1 Pro / GPT-4o / Groq) and click <strong>Export CSV Report</strong>.
+            </td>
+            <td>
+              <em>"With seamless fallback across Google Gemini and local offline models, and scalable edge processing ready for Gujarat's 80,000 cameras, SENTINEL delivers complete situational intelligence. Thank you."</em>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+    <div class="page-num">Page 2 of 4</div>
+  </main>
+
+  <!-- PAGE 3: Key UI Operations & Feature Cues -->
+  <main class="page">
+    <p class="kicker">Step-by-Step Operator Guide</p>
+    <h1 class="doc-title">Platform Features & Visual Verification Cues</h1>
+    <p class="doc-subtitle">Specific UI elements to highlight for maximum evaluation score</p>
+
+    <section class="section">
+      <h2>1. Key UI Features & How to Demonstrate Them</h2>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Vision Engine Provider Selector</h3>
+          <p>
+            <strong>Where:</strong> Top navigation bar or Settings modal.<br>
+            <strong>What to Show:</strong> Show the dropdown supporting <em>Google Gemini 3.1 Pro</em>, <em>Gemini 2.5 Pro</em>, <em>GPT-4o</em>, <em>Groq LPU</em>, and <em>Local FastPlateOCR</em>.<br>
+            <strong>Why it Matters:</strong> Proves flexibility and resilience against vendor outage.
+          </p>
+        </div>
+        <div class="card">
+          <h3>Multi-Attribute Vehicle Card</h3>
+          <p>
+            <strong>Where:</strong> Live Sighting sidebar or event card.<br>
+            <strong>What to Show:</strong> Highlight that the system outputs not just plate characters, but <em>Vehicle Make (Hyundai)</em>, <em>Model (Creta)</em>, <em>Type (SUV)</em>, and <em>Color (White)</em>.<br>
+            <strong>Why it Matters:</strong> Essential for intercepting vehicles with swapped or fake plates.
+          </p>
+        </div>
+        <div class="card">
+          <h3>VAHAN & eGujCop Integration Badges</h3>
+          <p>
+            <strong>Where:</strong> Inside Sighting Inspector modal.<br>
+            <strong>What to Show:</strong> Point out green <span class="tag live">VAHAN VERIFIED</span> and red <span class="tag red">eGujCop STOLEN</span> badges.<br>
+            <strong>Why it Matters:</strong> Demonstrates real inter-departmental data fusion required by Gujarat Police.
+          </p>
+        </div>
+        <div class="card">
+          <h3>One-Click Sighting & CSV Export</h3>
+          <p>
+            <strong>Where:</strong> Top-right of Events table.<br>
+            <strong>What to Show:</strong> Click "Export CSV" or "Print PDF" to instantly generate an official government evidence report.<br>
+            <strong>Why it Matters:</strong> Fulfills the hackathon requirement for exportable feed reports.
+          </p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>2. Live Alerting Best Practice</h2>
+      <div class="callout alert">
+        <strong>Critical Evaluator Note:</strong> Ensure the target plate is entered into the Watchlist <strong>prior to its appearance in the live segment</strong>. Evaluators look for the live siren banner and event card appearing instantaneously (&lt; 1.5s) upon vehicle passage.
+      </div>
+    </section>
+    <div class="page-num">Page 3 of 4</div>
+  </main>
+
+  <!-- PAGE 4: Contingency & Submission Checklist -->
+  <main class="page">
+    <p class="kicker">Contingency & Final Submission</p>
+    <h1 class="doc-title">Contingency Procedures & Submission Pack</h1>
+    <p class="doc-subtitle">Ensuring a flawless evaluation session under all conditions</p>
+
+    <section class="section">
+      <h2>1. Live Evaluation Contingency & Fallback Procedures</h2>
+      <p>If unexpected network or infrastructure issues arise during the live judges' evaluation, execute these immediate recovery steps:</p>
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Scenario / Failure</th>
+            <th>Immediate Fallback Action</th>
+            <th>Command / Mechanism</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>External Cloud API Latency</strong></td>
+            <td>Toggle OCR Provider to 100% Offline Local Engine.</td>
+            <td>Select <code>Local FastPlateOCR</code> in the UI dropdown. Zero internet required; 12ms latency.</td>
+          </tr>
+          <tr>
+            <td><strong>RTSP / Camera Stream Drop</strong></td>
+            <td>Activate local loopback video streamer.</td>
+            <td>Run <code>python backend/utils/video_streamer.py</code> to stream high-res CAM06 loop locally.</td>
+          </tr>
+          <tr>
+            <td><strong>Simulate Test Sighting</strong></td>
+            <td>Trigger one-click mock scenario for live judges.</td>
+            <td>POST to <code>/api/demo/scenario</code> with payload <code>{"scenario":"stolen_vehicle_intercept"}</code>.</td>
+          </tr>
+          <tr>
+            <td><strong>Database Unresponsive</strong></td>
+            <td>In-memory fallback cache activates automatically.</td>
+            <td>Redis/LRU cache serves the last 10,000 sightings and watchlist entries seamlessly.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="section">
+      <h2>2. Final Submission Package Checklist</h2>
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Submission Item</th>
+            <th>Source File / Format</th>
+            <th>Verification Criteria</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Solution Deck PDF</strong></td>
+            <td><code>SENTINEL_Presentation.pdf</code> (from <code>01_solution_presentation.html</code>)</td>
+            <td>12 slides landscape; 16:9; crisp diagrams.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Technical HLD PDF</strong></td>
+            <td><code>SENTINEL_Technical_HLD.pdf</code> (from <code>02_technical_proposal_hld.html</code>)</td>
+            <td>8 pages A4 portrait; architecture, 80k sizing, security.</td>
+          </tr>
+          <tr>
+            <td><strong>3. Govt Feed Report PDF</strong></td>
+            <td><code>SENTINEL_GovtFeed_Report.pdf</code> (from <code>03_government_feed_output_report.html</code>)</td>
+            <td>4 pages A4 portrait; CAM06 detections, route trace, SHA-256 hashes.</td>
+          </tr>
+          <tr>
+            <td><strong>4. Demo Runbook PDF</strong></td>
+            <td><code>SENTINEL_Demo_Runbook.pdf</code> (from <code>04_demo_runbook.html</code>)</td>
+            <td>4 pages A4 portrait; recording timeline and cues.</td>
+          </tr>
+          <tr>
+            <td><strong>5. 2–3 Min MP4 Video</strong></td>
+            <td><code>SENTINEL_Functional_Demo.mp4</code></td>
+            <td>Continuous recording showing Video Wall, ANPR, Watchlist, and GIS.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="section">
+      <h2>3. Quick PDF Generation Instructions</h2>
+      <p>
+        To convert any of the submission documents to PDF: Open the corresponding HTML file in Google Chrome or Microsoft Edge, press <kbd>Ctrl+P</kbd>, set <strong>Destination</strong> to <em>Save as PDF</em>, set <strong>Margins</strong> to <em>None</em> or <em>Default</em>, check <strong>Background graphics</strong>, and click <strong>Save</strong>.
+      </p>
+    </section>
+    <div class="page-num">Page 4 of 4</div>
+  </main>
+</body>
+</html>

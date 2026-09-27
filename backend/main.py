@@ -9,7 +9,7 @@ import json
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import List, Optional, AsyncGenerator
+from typing import List, Optional, AsyncGenerator, Dict, Any
 from contextlib import asynccontextmanager
 
 import base64
@@ -312,6 +312,7 @@ async def stream_camera_raw(camera_id: str):
 
 
 _WHEP_HANDSHAKE_SEM = asyncio.Semaphore(10)
+_LAST_WHEP_WARN: Dict[str, float] = {}
 
 def _whep_exchange_sync(whep_url: str, auth_b64: str, sdp_offer: bytes) -> tuple:
     req = urllib.request.Request(
@@ -323,7 +324,7 @@ def _whep_exchange_sync(whep_url: str, auth_b64: str, sdp_offer: bytes) -> tuple
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=2.5) as resp:
+    with urllib.request.urlopen(req, timeout=4.5) as resp:
         return resp.status, resp.read()
 
 
@@ -353,7 +354,10 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
             )
         return Response(content=sdp_answer, status_code=status_code, media_type="application/sdp")
     except Exception as e:
-        logger.warning(f"WebRTC WHEP signaling notice for {camera_id}: {e}")
+        now = time.time()
+        if now - _LAST_WHEP_WARN.get(camera_id, 0.0) > 20.0:
+            logger.warning(f"WebRTC WHEP signaling notice for {camera_id}: {e}")
+            _LAST_WHEP_WARN[camera_id] = now
         raise HTTPException(status_code=502, detail=f"WHEP connection failed: {e}")
 
 
