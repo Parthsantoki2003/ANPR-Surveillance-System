@@ -1828,6 +1828,10 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
         plate_number: ev.plate_number || '',
         style: ev.model ? ev.model.split('(')[0].trim() : getVehicleBadge(ev.vehicle_type).label,
         vehicle_type: ev.vehicle_type || 'car',
+        vehicle_brand: ev.vehicle_brand || '',
+        vehicle_model_name: ev.vehicle_model_name || '',
+        plate_country: ev.plate_country || '',
+        vision_vehicle_type: ev.vision_vehicle_type || '',
         conf: ev.confidence ? Math.round(ev.confidence * 100) : 92,
         speed_kmh: ev.speed_kmh || 48,
         is_threat: isThr,
@@ -1848,6 +1852,10 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
         plate_number: sItem.plate_number || '',
         style: sItem.style,
         vehicle_type: sItem.vehicle_type,
+        vehicle_brand: sItem.vehicle_brand || '',
+        vehicle_model_name: sItem.vehicle_model_name || '',
+        plate_country: sItem.plate_country || '',
+        vision_vehicle_type: sItem.vision_vehicle_type || '',
         conf: sItem.conf,
         speed_kmh: null,
         is_threat: isThr,
@@ -2639,6 +2647,11 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                             Saved in <code>{item.camera_id}/</code> • 4x Plate Strip Ready
                           </div>
                         )}
+                        {(item.vehicle_brand || item.vehicle_model || item.vision_vehicle_type || item.plate_country) && (
+                          <div style={{ fontSize: '10.5px', color: '#93c5fd', lineHeight: 1.35 }}>
+                            {[item.vehicle_brand, item.vehicle_model, item.vision_vehicle_type, item.plate_country].filter(Boolean).join(' • ')}
+                          </div>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -3257,6 +3270,11 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                                 </button>
                               )}
                             </div>
+                            {(item.vehicle_brand || item.vehicle_model_name || item.vision_vehicle_type || item.plate_country) && (
+                              <div style={{ fontSize: '10px', color: '#93c5fd', marginTop: '3px' }}>
+                                {[item.vehicle_brand, item.vehicle_model_name, item.vision_vehicle_type, item.plate_country].filter(Boolean).join(' • ')}
+                              </div>
+                            )}
                           </div>
                         </div>
                       )
