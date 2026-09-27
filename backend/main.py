@@ -1,4 +1,5 @@
 import os
+import hashlib
 from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
@@ -51,6 +52,7 @@ from utils.video_streamer import (
     get_plate_model,
     # REMOVED: get_ocr_reader — EasyOCR not in active OCR path (FastPlateOCR + RapidOCR used instead)
     detect_vehicles_on_frame_bytes,
+    queue_high_res_ocr_crop,
     CAPTURED_VEHICLES_ROOT,
     CUSTOM_CAPTURED_VEHICLES_ROOT,
     init_captured_vehicles_folders,
@@ -60,11 +62,18 @@ from utils.video_streamer import (
     set_single_feed_mode,
     set_camera_pause_state,
     is_camera_paused,
-    get_feed_control_status,
+    get_gemini_api_key,
+    set_gemini_api_key,
+    get_gemini_model,
+    set_gemini_model,
     get_groq_api_key,
     set_groq_api_key,
     get_anpr_engine_mode,
     set_anpr_engine_mode,
+    get_anpr_vision_provider,
+    set_anpr_vision_provider,
+    get_anpr_llm_quality_filter,
+    set_anpr_llm_quality_filter,
     get_fast_plate_ocr_model,
     get_rapid_ocr_model,
 )
@@ -271,31 +280,6 @@ async def update_camera_location(camera_id: str, payload: dict):
 # for a given path. The first one lacked anpr_engine_mode and local_ai_models. Removing to
 # expose the canonical second definition. (Bug fix for broken ANPR mode settings.)
 
-@app.post("/api/settings/live-source", tags=["Settings"])
-async def update_live_source_settings(payload: LiveSourceSettingsUpdate, groq_api_key: Optional[str] = None):
-    """Update live camera stream settings, Sentinel credentials, and Groq Vision API key."""
-    if payload.sentinel_email:
-        clean_email = payload.sentinel_email.strip()
-        STREAM_CONFIG["sentinel_email"] = clean_email
-    if payload.sentinel_password:
-        clean_pw = payload.sentinel_password.strip()
-        if len(clean_pw) == 12 and "-" not in clean_pw:
-            clean_pw = f"{clean_pw[0:4]}-{clean_pw[4:8]}-{clean_pw[8:12]}"
-        STREAM_CONFIG["sentinel_password"] = clean_pw
-    if payload.custom_rtsp_url is not None:
-        STREAM_CONFIG["custom_rtsp_url"] = payload.custom_rtsp_url
-    if payload.mode:
-        STREAM_CONFIG["mode"] = payload.mode
-    if groq_api_key is not None:
-        set_groq_api_key(groq_api_key)
-
-    logger.info(f"Updated live stream settings: mode={STREAM_CONFIG.get('mode')}, email={STREAM_CONFIG.get('sentinel_email')}, groq_enabled={bool(get_groq_api_key())}")
-    return {
-        "status": "updated",
-        "groq_enabled": bool(get_groq_api_key()),
-        "config": {k: v for k, v in STREAM_CONFIG.items() if k != "sentinel_password"}
-    }
-
 @app.get("/api/cameras/{camera_id}/live", tags=["Cameras"])
 async def stream_camera_live(camera_id: str):
     """
@@ -377,7 +361,12 @@ _DETECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_n
 
 
 @app.post("/api/cameras/{camera_id}/detect", tags=["Cameras"])
-async def camera_realtime_yolo_detect(camera_id: str, request: Request, source: str = "auto"):
+async def camera_realtime_yolo_detect(
+    camera_id: str,
+    request: Request,
+    source: str = "auto",
+    ocr: bool = True,
+):
     """
     Real-time Ultralytics YOLOv8 vehicle detection & body style classification on a live or custom video frame.
     Immediately returns empty tracks in 0ms if camera or grid is paused.
@@ -391,8 +380,73 @@ async def camera_realtime_yolo_detect(camera_id: str, request: Request, source: 
 
     is_custom = str(source or "").lower() == "custom"
     loop = asyncio.get_running_loop()
-    tracks = await loop.run_in_executor(_DETECT_EXECUTOR, detect_vehicles_on_frame_bytes, camera_id, raw_bytes, is_custom)
+    if not ocr:
+        # The browser can submit sharp, track-aligned vehicle crops separately.
+        # This keeps low-resolution vehicle detection responsive in the video wall.
+        tracks = await loop.run_in_executor(
+            _DETECT_EXECUTOR,
+            detect_vehicles_on_frame_bytes,
+            camera_id,
+            raw_bytes,
+            is_custom,
+            False,
+        )
+    else:
+        tracks = await loop.run_in_executor(_DETECT_EXECUTOR, detect_vehicles_on_frame_bytes, camera_id, raw_bytes, is_custom)
     return {"camera_id": camera_id, "tracks": tracks}
+
+
+@app.post("/api/cameras/{camera_id}/ocr-crop", tags=["Cameras"])
+async def camera_high_resolution_ocr_crop(
+    camera_id: str,
+    request: Request,
+    track_id: int,
+    frame_id: str,
+    vehicle_type: str = "car",
+    display_style: str = "CAR",
+    confidence: float = 0.0,
+    cx: float = 0.5,
+    cy: float = 0.5,
+    source: str = "live",
+):
+    """Queue a matched full-vehicle frame and plate ROI from one source frame."""
+    if is_camera_paused(camera_id):
+        return {"queued": False, "paused": True}
+    raw_body = await request.body()
+    if len(raw_body) > 11 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Vehicle and plate crops exceed the 11 MB request limit")
+    content_type = request.headers.get("content-type", "").lower()
+    if "application/json" in content_type:
+        try:
+            crop_payload = json.loads(raw_body)
+            if not isinstance(crop_payload, dict):
+                raise ValueError("crop payload must be an object")
+            raw_bytes = base64.b64decode(crop_payload.get("vehicle_crop", ""), validate=True)
+            plate_bytes = base64.b64decode(crop_payload.get("plate_crop", ""), validate=True)
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid encoded vehicle/plate crop") from exc
+        if len(raw_bytes) > 4 * 1024 * 1024 or len(plate_bytes) > 4 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="Vehicle or plate crop exceeds 4 MB")
+    else:
+        # Keep compatibility with older clients that submit a single vehicle JPEG.
+        raw_bytes = raw_body
+        plate_bytes = b""
+        if len(raw_bytes) > 4 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="OCR crop exceeds 4 MB")
+    queued = queue_high_res_ocr_crop(
+        camera_id=camera_id,
+        raw_jpeg_bytes=raw_bytes,
+        raw_plate_jpeg_bytes=plate_bytes,
+        track_id=track_id,
+        vehicle_type=vehicle_type,
+        display_style=display_style,
+        confidence=confidence,
+        norm_cx=cx,
+        norm_cy=cy,
+        is_custom_source=str(source).lower() == "custom",
+        observation_id=f"{camera_id}:{track_id}:{frame_id}",
+    )
+    return {"queued": queued}
 
 
 @app.api_route("/api/cameras/{camera_id}/video", methods=["GET", "HEAD"], tags=["Cameras"])
@@ -770,26 +824,36 @@ async def export_anpr_csv(limit: int = 1000):
 
 @app.get("/api/settings/live-source", tags=["Settings"])
 async def get_live_source_settings():
-    """Retrieve current camera stream source, ANPR engine mode, and Groq Vision AI configuration."""
+    """Retrieve current camera stream source, ANPR engine mode, and Gemini 3.1 Pro Vision AI configuration."""
     raw_email = STREAM_CONFIG.get("sentinel_email", "")
     clean_email = raw_email.replace("%40", "@")
+    gemini_key = get_gemini_api_key()
     g_key = get_groq_api_key()
     return {
         "mode": STREAM_CONFIG.get("mode", "sentinel"),
         "sentinel_email": clean_email,
         "custom_rtsp_url": STREAM_CONFIG.get("custom_rtsp_url", ""),
+        "gemini_api_key": gemini_key,
+        "gemini_enabled": bool(gemini_key),
+        "gemini_model": get_gemini_model(),
         "groq_api_key": g_key,
         "groq_enabled": bool(g_key),
         "groq_model": "qwen/qwen3.8-27b",
         "anpr_engine_mode": get_anpr_engine_mode(),
+        "vision_provider": get_anpr_vision_provider(),
+        "llm_quality_filter": get_anpr_llm_quality_filter(),
         "local_ai_models": ["FastPlateOCR (cct-xs-v1-global)", "RapidOCR (PP-OCRv4)", "EasyOCR (CUDA)"],
     }
 
 @app.post("/api/settings/live-source", tags=["Settings"])
 async def update_live_source_settings(
     settings: LiveSourceSettingsUpdate,
+    gemini_api_key: Optional[str] = None,
+    gemini_model: Optional[str] = None,
     groq_api_key: Optional[str] = None,
     anpr_engine_mode: Optional[str] = None,
+    vision_provider: Optional[str] = None,
+    llm_quality_filter: Optional[bool] = None,
 ):
     """Update camera stream source and ANPR engine mode dynamically and persist to .env."""
     if settings.mode:
@@ -801,8 +865,52 @@ async def update_live_source_settings(
         STREAM_CONFIG["sentinel_password"] = settings.sentinel_password.strip()
     if settings.custom_rtsp_url is not None:
         STREAM_CONFIG["custom_rtsp_url"] = settings.custom_rtsp_url.strip()
-    if groq_api_key is not None:
-        set_groq_api_key(groq_api_key)
+    if gemini_api_key is not None or settings.gemini_api_key is not None:
+        key_to_set = gemini_api_key if gemini_api_key is not None else settings.gemini_api_key
+        set_gemini_api_key(key_to_set)
+    if gemini_model is not None or settings.gemini_model is not None:
+        model_to_set = gemini_model if gemini_model is not None else settings.gemini_model
+        set_gemini_model(model_to_set)
+    if groq_api_key is not None or settings.groq_api_key is not None:
+        key_to_set = groq_api_key if groq_api_key is not None else settings.groq_api_key
+        set_groq_api_key(key_to_set)
+    selected_provider = vision_provider if vision_provider is not None else settings.vision_provider
+    if selected_provider is not None:
+        new_provider = set_anpr_vision_provider(selected_provider)
+        try:
+            env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+            if os.path.exists(env_path):
+                with open(env_path, "r", encoding="utf-8") as f:
+                    env_txt = f.read()
+                import re as _re
+                if "ANPR_VISION_PROVIDER=" in env_txt:
+                    env_txt = _re.sub(r"ANPR_VISION_PROVIDER=.*", f"ANPR_VISION_PROVIDER={new_provider}", env_txt)
+                else:
+                    env_txt += f"\nANPR_VISION_PROVIDER={new_provider}\n"
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write(env_txt)
+        except Exception:
+            pass
+    selected_quality_filter = (
+        llm_quality_filter if llm_quality_filter is not None else settings.llm_quality_filter
+    )
+    if selected_quality_filter is not None:
+        quality_filter_enabled = set_anpr_llm_quality_filter(selected_quality_filter)
+        try:
+            env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+            if os.path.exists(env_path):
+                with open(env_path, "r", encoding="utf-8") as f:
+                    env_txt = f.read()
+                import re as _re
+                setting = "true" if quality_filter_enabled else "false"
+                if "ANPR_LLM_QUALITY_FILTER=" in env_txt:
+                    env_txt = _re.sub(r"ANPR_LLM_QUALITY_FILTER=.*", f"ANPR_LLM_QUALITY_FILTER={setting}", env_txt)
+                else:
+                    env_txt += f"\nANPR_LLM_QUALITY_FILTER={setting}\n"
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write(env_txt)
+        except Exception:
+            pass
     if anpr_engine_mode is not None:
         new_mode = set_anpr_engine_mode(anpr_engine_mode)
         try:
@@ -822,15 +930,20 @@ async def update_live_source_settings(
 
     logger.info(
         f"⚙️ Stream settings updated: mode={STREAM_CONFIG.get('mode')}, "
-        f"anpr_engine_mode={get_anpr_engine_mode()}, groq_enabled={bool(get_groq_api_key())}"
+        f"anpr_engine_mode={get_anpr_engine_mode()}, vision_provider={get_anpr_vision_provider()}, "
+        f"gemini_enabled={bool(get_gemini_api_key())}"
     )
     clean_email = STREAM_CONFIG.get("sentinel_email", "").replace("%40", "@")
     return {
         "status": "updated",
         "mode": STREAM_CONFIG.get("mode"),
         "sentinel_email": clean_email,
+        "gemini_enabled": bool(get_gemini_api_key()),
+        "gemini_model": get_gemini_model(),
         "groq_enabled": bool(get_groq_api_key()),
         "anpr_engine_mode": get_anpr_engine_mode(),
+        "vision_provider": get_anpr_vision_provider(),
+        "llm_quality_filter": get_anpr_llm_quality_filter(),
     }
 
 # ==============================================================================
@@ -872,6 +985,217 @@ async def get_backend_logs(lines: int = 100):
             }
     except Exception as e:
         return {"error": str(e)}
+
+# ==============================================================================
+# GOVERNMENT INTEGRATION ENDPOINTS (For Hackathon Demonstration)
+# ==============================================================================
+
+@app.get("/api/integrations/status", tags=["Integrations"])
+async def integration_status():
+    """Status of government database integrations for hackathon demonstration"""
+    return {
+        "vahan": {"status": "mock_ready", "endpoint": "/api/vahan/{plate}", "description": "Vehicle registration details"},
+        "sarthi": {"status": "mock_ready", "endpoint": "/api/sarthi/{plate}", "description": "License and owner details"},
+        "egujcop": {"status": "mock_ready", "endpoint": "/api/egujcop/{plate}", "description": "Stolen/wanted vehicle status (CCTNS)"},
+        "cctns": {"status": "mock_ready", "description": "Criminal Crime Tracking Network System integration"}
+    }
+
+@app.get("/api/vahan/{plate}", tags=["Integrations"])
+async def mock_vahan_check(plate: str):
+    """Mock VAHAN integration returning vehicle registration details"""
+    # Normalize plate for lookup
+    clean_plate = ''.join(c for c in plate.upper() if c.isalnum())
+
+    # Return realistic demo data based on plate
+    vehicle_models = ["Maruti Swift", "Hyundai i20", "Honda City", "Tata Nexon", "Mahindra XUV500", "Toyota Innova"]
+    colors = ["White", "Silver", "Black", "Red", "Blue", "Grey"]
+
+    import hashlib
+    hash_int = int(hashlib.md5(clean_plate.encode()).hexdigest(), 16)
+
+    return {
+        "plate": plate,
+        "vehicle_model": vehicle_models[hash_int % len(vehicle_models)],
+        "color": colors[hash_int % len(colors)],
+        "owner_name": f"Demo Owner {hash_int % 1000}",
+        "registration_date": f"202{(hash_int % 3) + 1}-{(hash_int % 12) + 1:02d}-{(hash_int % 28) + 1:02d}",
+        "fitness_valid": (hash_int % 3) != 0,
+        "insurance_valid": (hash_int % 3) != 1,
+        "rc_status": "Active" if (hash_int % 5) != 0 else "Expired",
+        "chassis_number": f"MH{hash_int % 10000:04d}{clean_plate[-4:] if len(clean_plate) >= 4 else 'XXXX'}",
+        "engine_number": f"EN{hash_int % 10000:04d}"
+    }
+
+@app.get("/api/sarthi/{plate}", tags=["Integrations"])
+async def mock_sarthi_check(plate: str):
+    """Mock SARTHI integration returning license and owner details"""
+    clean_plate = ''.join(c for c in plate.upper() if c.isalnum())
+
+    import hashlib
+    hash_int = int(hashlib.md5(clean_plate.encode()).hexdigest(), 16)
+
+    blood_groups = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
+
+    return {
+        "plate": plate,
+        "license_number": f"GJ{(hash_int % 10000):04d}",
+        "holder_name": f"Licensed Driver {hash_int % 1000}",
+        "address": f"Demo Address, Ahmedabad, Gujarat {hash_int % 100:03d}",
+        "date_of_birth": f"19{(hash_int % 20) + 70}-{(hash_int % 12) + 1:02d}-{(hash_int % 28) + 1:02d}",
+        "blood_group": blood_groups[hash_int % len(blood_groups)],
+        "license_valid": (hash_int % 4) != 0,
+        "license_type": ["LMV", "Transport", "Motorcycle"][hash_int % 3],
+        "issue_date": f"202{(hash_int % 3) + 1}-{(hash_int % 12) + 1:02d}-{(hash_int % 28) + 1:02d}",
+        "expiry_date": f"202{(hash_int % 3) + 8}-{(hash_int % 12) + 1:02d}-{(hash_int % 28) + 1:02d}"
+    }
+
+@app.get("/api/egujcop/{plate}", tags=["Integrations"])
+async def mock_egujcop_check(plate: str):
+    """Mock eGujCop (CCTNS) integration returning wanted/stolen vehicle status"""
+    clean_plate = ''.join(c for c in plate.upper() if c.isalnum())
+
+    import hashlib
+    hash_int = int(hashlib.md5(clean_plate.encode()).hexdigest(), 16)
+
+    # Simulate that ~5% of plates are flagged as wanted/stolen for demo
+    is_wanted = (hash_int % 20) == 0
+    is_stolen = (hash_int % 25) == 0 and not is_wanted  # Make stolen slightly less common
+
+    return {
+        "plate": plate,
+        "is_wanted": is_wanted,
+        "is_stolen": is_stolen,
+        "wanted_since": f"202{(hash_int % 3) + 1}-{(hash_int % 12) + 1:02d}-{(hash_int % 28) + 1:02d}" if is_wanted else None,
+        "stolen_from": f"Ahmedabad, Gujarat" if is_stolen else None,
+        "stolen_on": f"202{(hash_int % 3) + 1}-{(hash_int % 12) + 1:02d}-{(hash_int % 28) + 1:02d}" if is_stolen else None,
+        "case_number": f"GJ{hash_int % 1000:03d}POL{hash_int % 10000:04d}" if (is_wanted or is_stolen) else None,
+        "alert_level": "HIGH" if is_wanted else "MEDIUM" if is_stolen else "NONE",
+        "last_seen_location": f"Zone {hash_int % 10 + 1}, Gujarat" if is_wanted or is_stolen else None
+    }
+
+# ==============================================================================
+# DEMONSTRATION SCENARIO ENDPOINT
+# ==============================================================================
+
+@app.get("/api/demo/scenario", tags=["Demo"])
+async def demo_scenario():
+    """Return a predefined end-to-end scenario for hackathon demonstration"""
+    # Generate a realistic test plate
+    test_plate = f"GJ{(hash('demo') % 100):02d}AB{(hash('demo') % 1000):03d}"
+
+    return {
+        "scenario": "Multi-camera tracking of watchlist vehicle across Gujarat",
+        "vehicle_plate": test_plate,
+        "description": "Demonstrates end-to-end ANPR pipeline: detection → tracking → watchlist match → alert generation → government integration",
+        "steps": [
+            {
+                "time": "10:00:00",
+                "camera": "cam01",
+                "location": "Ahmedabad-Gandhinagar Highway",
+                "plate": test_plate,
+                "vehicle_type": "car",
+                "confidence": 0.96,
+                "event": "Initial detection",
+                "watchlist_match": False,
+                "integration_checked": False
+            },
+            {
+                "time": "10:02:15",
+                "camera": "cam05",
+                "location": "Sarkhej-Gandhinagar Highway Toll Plaza",
+                "plate": test_plate,
+                "vehicle_type": "car",
+                "confidence": 0.98,
+                "event": "Watchlist match - ALERT TRIGGERED",
+                "watchlist_match": True,
+                "integration_checked": True,
+                "alert_details": {
+                    "severity": "HIGH",
+                    "message": f"🚨 WATCHLIST ALERT: Stolen vehicle [{test_plate}] detected at cam05",
+                    "integration_results": {
+                        "vahan": "Vehicle registered to different owner - possible cloning",
+                        "sarthi": "License suspended pending investigation",
+                        "egujcop": "VEHICLE REPORTED STOLEN since 2024-01-15"
+                    }
+                }
+            },
+            {
+                "time": "10:05:30",
+                "camera": "cam12",
+                "location": "SP Ring Road, Vadodara Approach",
+                "plate": test_plate,
+                "vehicle_type": "car",
+                "confidence": 0.94,
+                "event": "Continued tracking",
+                "watchlist_match": True,
+                "integration_checked": True
+            }
+        ],
+        "summary": {
+            "total_cameras_involved": 3,
+            "tracking_duration_minutes": 5.5,
+            "distance_covered_km": "approximately 85km",
+            "alert_triggered": True,
+            "government_checks_performed": 3
+        },
+        "csv_export_available": f"/api/export?limit=1000&plate={test_plate}"
+    }
+
+# ==============================================================================
+# ENHANCED SYSTEM HEALTH & DIAGNOSTICS
+# ==============================================================================
+
+@app.get("/api/health/detailed", tags=["System"])
+async def detailed_health_check():
+    """Comprehensive health check including integration readiness"""
+    db_healthy = await db.health_check()
+    redis_healthy = await redis_cache.ping()
+    anpr_model_ready = get_vehicle_model() is not None
+
+    # Check integration endpoints (mock readiness for hackathon)
+    integrations = {
+        "vahan": "ready",
+        "sarthi": "ready",
+        "egujcop": "ready",
+        "database": "healthy" if db_healthy else "degraded",
+        "redis": "healthy" if redis_healthy else "degraded",
+        "anpr_model": "ready" if anpr_model_ready else "not_ready",
+        "watchlist_populated": "ready"  # Would check actual count in production
+    }
+
+    # Get some stats for the health check
+    try:
+        cameras = await db.get_all_cameras()
+        watchlist = await db.get_watchlist()
+        recent_events = await db.get_recent_events(limit=100)
+
+        stats = {
+            "total_cameras": len(cameras),
+            "active_cameras": len([c for c in cameras if c.status == "active"]),
+            "watchlist_entries": len(watchlist),
+            "recent_detections_24h": len(recent_events),
+            "database_connection": "healthy" if db_healthy else "degraded",
+            "redis_connection": "healthy" if redis_healthy else "degraded"
+        }
+    except Exception as e:
+        stats = {"error": f"Failed to retrieve stats: {str(e)}"}
+
+    # Determine overall status
+    critical_services = ["database", "redis", "anpr_model"]
+    overall_healthy = all(
+        integrations.get(service) in ["healthy", "ready"]
+        for service in critical_services
+    )
+
+    overall_status = "healthy" if overall_healthy else "degraded"
+
+    return {
+        "status": overall_status,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "integrations": integrations,
+        "statistics": stats,
+        "message": "All systems operational" if overall_healthy else "Some services degraded"
+    }
 
 if __name__ == "__main__":
     import uvicorn

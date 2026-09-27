@@ -119,9 +119,12 @@ class LiveSourceSettingsUpdate(BaseModel):
     sentinel_email: Optional[str] = None
     sentinel_password: Optional[str] = None
     custom_rtsp_url: Optional[str] = None
-    vision_provider: Optional[str] = None  # "openai" | "groq"
+    vision_provider: Optional[str] = None  # "groq" | "gemini"
     openai_api_key: Optional[str] = None
     openai_model: Optional[str] = None
     groq_api_key: Optional[str] = None
     groq_model: Optional[str] = None
+    gemini_api_key: Optional[str] = None
+    gemini_model: Optional[str] = None
     anpr_engine_mode: Optional[str] = None
+    llm_quality_filter: Optional[bool] = None

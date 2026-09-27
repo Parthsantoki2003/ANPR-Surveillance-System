@@ -77,6 +77,10 @@ export function RealTimeAICanvasPlayer({
   const imgRef = useRef(null)
   const canvasRef = useRef(null)
   const offscreenRef = useRef(null)
+  const ocrFrameCanvasRef = useRef(null)
+  const ocrTrackLastSubmitRef = useRef(new Map())
+  const ocrCaptureBudgetRef = useRef({ windowStart: 0, used: 0 })
+  const frameSequenceRef = useRef(0)
   const cropCanvasRef = useRef(null)
   const plateCropCanvasRef = useRef(null)
   const tracksRef = useRef([])
@@ -470,6 +474,18 @@ export function RealTimeAICanvasPlayer({
 
       detectInFlightRef.current = true
       try {
+        // Keep a higher-detail copy of this exact frame for OCR crops. The detector
+        // request remains small so inference and frame sampling stay responsive.
+        const ocrFrame = ocrFrameCanvasRef.current || document.createElement('canvas')
+        const ocrW = Math.min(1920, Math.max(960, nativeW))
+        const ocrH = Math.round(ocrW * (nativeH / Math.max(1, nativeW)))
+        if (ocrFrame.width !== ocrW || ocrFrame.height !== ocrH) {
+          ocrFrame.width = ocrW
+          ocrFrame.height = ocrH
+        }
+        ocrFrameCanvasRef.current = ocrFrame
+        ocrFrame.getContext('2d')?.drawImage(sourceEl, 0, 0, ocrW, ocrH)
+        const frameId = `${Date.now()}-${++frameSequenceRef.current}`
         offCtx.drawImage(sourceEl, 0, 0, offCanvas.width, offCanvas.height)
         offCanvas.toBlob(
           async (blob) => {
@@ -482,7 +498,7 @@ export function RealTimeAICanvasPlayer({
             try {
               const targetCam = isWebcam ? 'cam-live' : cameraId
               const srcMode = customVideoSrc ? 'custom' : 'live'
-              const resp = await fetch(`/api/cameras/${targetCam}/detect?source=${srcMode}`, {
+              const resp = await fetch(`/api/cameras/${targetCam}/detect?source=${srcMode}&ocr=false`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'image/jpeg' },
                 body: blob,
@@ -555,6 +571,142 @@ export function RealTimeAICanvasPlayer({
 
                   const srcW = isImgMode ? (sourceEl.naturalWidth || offCanvas.width) : (sourceEl.videoWidth || offCanvas.width)
                   const srcH = isImgMode ? (sourceEl.naturalHeight || offCanvas.height) : (sourceEl.videoHeight || offCanvas.height)
+
+                  // Queue sharp per-vehicle crops from the same source frame used for
+                  // detection. This avoids blurring plates by resizing the entire feed.
+                  const ocrSource = ocrFrameCanvasRef.current
+                  if (ocrSource && ocrSource.width > 0 && ocrSource.height > 0) {
+                    const nowForOcr = Date.now()
+                    const captureBudget = ocrCaptureBudgetRef.current
+                    if (nowForOcr - captureBudget.windowStart >= 1000) {
+                      captureBudget.windowStart = nowForOcr
+                      captureBudget.used = 0
+                    }
+                    for (const det of detected) {
+                      if (det.track_id == null || det.plate_text) continue
+                      const trackKey = String(det.track_id)
+                      const trackState = ocrTrackLastSubmitRef.current.get(trackKey) || {
+                        hits: 0, lastSeen: 0, lastSent: 0, pending: false, submitted: false,
+                      }
+                      if (nowForOcr - trackState.lastSeen > 1200) trackState.hits = 0
+                      trackState.hits += 1
+                      trackState.lastSeen = nowForOcr
+                      ocrTrackLastSubmitRef.current.set(trackKey, trackState)
+
+                      // Ignore one-frame noise and small distant boxes; wait for a
+                      // stable, large enough vehicle crop before spending an OCR call.
+                      const vehicleW = (det.norm_x2 - det.norm_x1) * ocrSource.width
+                      const vehicleH = (det.norm_y2 - det.norm_y1) * ocrSource.height
+                      if (trackState.hits < 4 || (det.conf || 0) < 55 || vehicleW < 88 || vehicleH < 48) continue
+                      // Leave YOLO's live detection cadence unchanged, but submit
+                      // at most two clear vehicle crops per camera each second.
+                      // One upload per track prevents repeated frames of the same car.
+                      if (trackState.pending || trackState.submitted || captureBudget.used >= 2) continue
+                      const padX = Math.max(10, Math.round((det.norm_x2 - det.norm_x1) * ocrSource.width * 0.14))
+                      const padY = Math.max(8, Math.round((det.norm_y2 - det.norm_y1) * ocrSource.height * 0.14))
+                      const sx = Math.max(0, Math.floor(det.norm_x1 * ocrSource.width) - padX)
+                      const sy = Math.max(0, Math.floor(det.norm_y1 * ocrSource.height) - padY)
+                      const sw = Math.min(ocrSource.width - sx, Math.ceil((det.norm_x2 - det.norm_x1) * ocrSource.width) + 2 * padX)
+                      const sh = Math.min(ocrSource.height - sy, Math.ceil((det.norm_y2 - det.norm_y1) * ocrSource.height) + 2 * padY)
+                      if (sw < 48 || sh < 28) continue
+
+                      // Keep the native crop detail for plate characters. A 768px
+                      // cap was shrinking many vehicle crops before Gemini saw them.
+                      const scale = Math.min(1, 1280 / Math.max(sw, sh))
+                      const cropCanvas = document.createElement('canvas')
+                      cropCanvas.width = Math.max(1, Math.round(sw * scale))
+                      cropCanvas.height = Math.max(1, Math.round(sh * scale))
+                      cropCanvas.getContext('2d')?.drawImage(
+                        ocrSource, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height
+                      )
+                      if (ocrTrackLastSubmitRef.current.size > 256) {
+                        for (const [key, state] of ocrTrackLastSubmitRef.current) {
+                          if (nowForOcr - state.lastSeen > 8000) ocrTrackLastSubmitRef.current.delete(key)
+                        }
+                      }
+                      // Send the same plate-search crop shown in the live inspector,
+                      // at source resolution, paired with its full-vehicle frame.
+                      let psx, psy, psw, psh
+                      if (det.plate_bbox && det.plate_bbox.length === 4) {
+                        const [pbx1, pby1, pbx2, pby2] = det.plate_bbox
+                        psx = Math.max(0, Math.floor(pbx1 * ocrSource.width) - 4)
+                        psy = Math.max(0, Math.floor(pby1 * ocrSource.height) - 3)
+                        psw = Math.max(16, Math.min(ocrSource.width - psx, Math.ceil((pbx2 - pbx1) * ocrSource.width) + 8))
+                        psh = Math.max(10, Math.min(ocrSource.height - psy, Math.ceil((pby2 - pby1) * ocrSource.height) + 6))
+                      } else {
+                        psx = Math.max(0, Math.floor(sx + sw * 0.14))
+                        psy = Math.max(0, Math.floor(sy + sh * 0.52))
+                        psw = Math.max(16, Math.min(ocrSource.width - psx, Math.ceil(sw * 0.72)))
+                        psh = Math.max(10, Math.min(ocrSource.height - psy, Math.ceil(sh * 0.42)))
+                      }
+                      if (psw < 56 || psh < 18) continue
+                      const plateScale = Math.min(1, 1280 / Math.max(psw, psh))
+                      const plateCanvas = document.createElement('canvas')
+                      plateCanvas.width = Math.max(1, Math.round(psw * plateScale))
+                      plateCanvas.height = Math.max(1, Math.round(psh * plateScale))
+                      plateCanvas.getContext('2d')?.drawImage(
+                        ocrSource, psx, psy, psw, psh, 0, 0, plateCanvas.width, plateCanvas.height
+                      )
+
+                      trackState.pending = true
+                      captureBudget.used += 1
+                      ocrTrackLastSubmitRef.current.set(trackKey, trackState)
+                      const finishCapture = (accepted) => {
+                        trackState.pending = false
+                        if (accepted) {
+                          trackState.submitted = true
+                          trackState.lastSent = Date.now()
+                        }
+                        ocrTrackLastSubmitRef.current.set(trackKey, trackState)
+                      }
+                      cropCanvas.toBlob((vehicleBlob) => {
+                        if (!vehicleBlob || cancelled) {
+                          finishCapture(false)
+                          return
+                        }
+                        plateCanvas.toBlob((plateBlob) => {
+                          if (!plateBlob || cancelled) {
+                            finishCapture(false)
+                            return
+                          }
+                          const params = new URLSearchParams({
+                            track_id: trackKey,
+                            frame_id: frameId,
+                            vehicle_type: det.vehicle_type || 'car',
+                            display_style: det.style || 'CAR',
+                            confidence: String((det.conf || 0) / 100),
+                            cx: String((det.norm_x1 + det.norm_x2) * 0.5),
+                            cy: String((det.norm_y1 + det.norm_y2) * 0.5),
+                            source: srcMode,
+                          })
+                          const toDataUrl = (blob) => new Promise((resolve, reject) => {
+                            const reader = new FileReader()
+                            reader.onload = () => resolve(String(reader.result || ''))
+                            reader.onerror = () => reject(reader.error || new Error('Crop encoding failed'))
+                            reader.readAsDataURL(blob)
+                          })
+                          Promise.all([toDataUrl(vehicleBlob), toDataUrl(plateBlob)])
+                            .then(([vehicleData, plateData]) => fetch(`/api/cameras/${targetCam}/ocr-crop?${params}`, {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                vehicle_crop: vehicleData.split(',').pop(),
+                                plate_crop: plateData.split(',').pop(),
+                              }),
+                            }))
+                            .then(async (resp) => {
+                              const result = await resp.json().catch(() => null)
+                              finishCapture(Boolean(resp && resp.ok && result?.queued))
+                              if (resp && !resp.ok) console.warn(`ANPR crop upload failed (${resp.status})`)
+                            })
+                            .catch((err) => {
+                              finishCapture(false)
+                              console.warn('ANPR crop upload failed', err)
+                            })
+                        }, 'image/jpeg', 0.97)
+                      }, 'image/jpeg', 0.94)
+                    }
+                  }
 
                   // Crop high-res vehicle & plate ROI thumbnails directly from native HD video element
                   if (onDetectionsRef.current) {
@@ -1072,7 +1224,11 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [sentinelPassword, setSentinelPassword] = useState('9D4P-2WNN-ZFG2')
   const [customRtspUrl, setCustomRtspUrl] = useState('')
   const [groqApiKey, setGroqApiKey] = useState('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')
+  const [geminiApiKey, setGeminiApiKey] = useState('')
+  const [geminiModel, setGeminiModel] = useState('gemini-2.5-pro')
   const [anprEngineMode, setAnprEngineMode] = useState('hybrid')
+  const [visionProvider, setVisionProvider] = useState('groq')
+  const [llmQualityFilter, setLlmQualityFilter] = useState(true)
   const [saveStatus, setSaveStatus] = useState('')
   const [activeStreams, setActiveStreams] = useState(new Set())
   const [multiStreamEnabled, setMultiStreamEnabled] = useState(true)
@@ -1592,6 +1748,10 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
       .then(r => (r.ok ? r.json() : null))
       .then(d => {
         if (d?.anpr_engine_mode) setAnprEngineMode(d.anpr_engine_mode)
+        if (d?.vision_provider) setVisionProvider(d.vision_provider)
+        if (typeof d?.llm_quality_filter === 'boolean') setLlmQualityFilter(d.llm_quality_filter)
+        if (d?.gemini_api_key) setGeminiApiKey(d.gemini_api_key)
+        if (d?.gemini_model) setGeminiModel(d.gemini_model)
         if (d?.groq_api_key) setGroqApiKey(d.groq_api_key)
       })
       .catch(() => {})
@@ -1602,16 +1762,26 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     const cleanEmail = sentinelEmail.replace('%40', '@').trim()
     try {
       const res = await fetch(
-        `/api/settings/live-source?groq_api_key=${encodeURIComponent(groqApiKey.trim())}&anpr_engine_mode=${encodeURIComponent(anprEngineMode)}`,
+        `/api/settings/live-source?gemini_api_key=${encodeURIComponent(geminiApiKey.trim())}&gemini_model=${encodeURIComponent(geminiModel.trim())}&groq_api_key=${encodeURIComponent(groqApiKey.trim())}&anpr_engine_mode=${encodeURIComponent(anprEngineMode)}&vision_provider=${encodeURIComponent(visionProvider)}&llm_quality_filter=${encodeURIComponent(llmQualityFilter)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode, sentinel_email: cleanEmail, sentinel_password: sentinelPassword, custom_rtsp_url: customRtspUrl }),
+          body: JSON.stringify({
+            mode,
+            sentinel_email: cleanEmail,
+            sentinel_password: sentinelPassword,
+            custom_rtsp_url: customRtspUrl,
+            gemini_api_key: geminiApiKey.trim(),
+            gemini_model: geminiModel.trim(),
+            groq_api_key: groqApiKey.trim(),
+            vision_provider: visionProvider,
+            llm_quality_filter: llmQualityFilter,
+          }),
         }
       )
       if (res.ok) {
         setSentinelEmail(cleanEmail)
-        setSaveStatus(`Saved! Active ANPR Engine: ${anprEngineMode.toUpperCase()} (.env updated)`)
+        setSaveStatus(`Saved! ${anprEngineMode.toUpperCase()} • ${visionProvider.toUpperCase()} first (.env updated)`)
         setActiveStreams(new Set(filteredCameras.map(c => c.camera_id)))
         setTimeout(() => { setSaveStatus(''); setShowSettingsModal(false) }, 950)
       } else {
@@ -2506,15 +2676,15 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
         <div className="modal-overlay" onClick={() => setShowSettingsModal(false)}>
           <div className="modal-card" onClick={e => e.stopPropagation()}>
             <div className="modal-header">
-              <span className="modal-title">Camera Feed Source &amp; Groq Vision AI</span>
+              <span className="modal-title">Camera Feed Source &amp; Gemini 3.1 Pro Vision AI</span>
               <button className="btn-icon-ghost" onClick={() => setShowSettingsModal(false)}>
                 <X size={16} />
               </button>
             </div>
             <div className="modal-tabs">
-              {['groq', 'sentinel', 'webcam', 'custom'].map(t => (
+              {['gemini', 'sentinel', 'webcam', 'custom'].map(t => (
                 <button key={t} className={`modal-tab ${activeTab === t ? 'active' : ''}`} onClick={() => setActiveTab(t)}>
-                  {t === 'groq' ? <><Sparkles size={12} /> Groq Vision AI</> :
+                  {t === 'gemini' ? <><Sparkles size={12} /> Gemini 3.1 Pro Vision AI</> :
                    t === 'sentinel' ? <><Globe size={12} /> Sentinel Grid</> :
                    t === 'webcam' ? <><Camera size={12} /> Webcam</> :
                    <><Radio size={12} /> Custom RTSP</>}
@@ -2522,10 +2692,10 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
               ))}
             </div>
             <div className="modal-body">
-              {activeTab === 'groq' && (
+              {activeTab === 'gemini' && (
                 <div className="tab-pane">
                   <p className="tab-desc">
-                    Configure <code>ANPR_ENGINE_MODE</code> in <code>.env</code>: choose between <strong>Hybrid</strong> (Groq Vision AI + Local <code>FastPlateOCR CCT-XS</code> &amp; <code>PP-OCRv4</code>), <strong>100% Local AI Model Only</strong> (0 API tokens, unlimited FPS), or <strong>Groq LLM Primary</strong>.
+                    Choose a cloud reader order for live OCR, or use Local AI Only for fully offline plate reading.
                   </p>
                   <div className="form-group">
                     <label>ANPR Engine Mode (<code>ANPR_ENGINE_MODE</code> in <code>.env</code>)</label>
@@ -2534,13 +2704,60 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                       onChange={e => setAnprEngineMode(e.target.value)}
                       className="form-input"
                     >
-                      <option value="hybrid">HYBRID — Groq Vision AI (Primary) + Local FastPlateOCR &amp; PP-OCRv4 (Fallback)</option>
+                      <option value="hybrid">HYBRID — Selected cloud reader + Local FastPlateOCR &amp; PP-OCRv4</option>
                       <option value="local">LOCAL AI ONLY — 100% Local FastPlateOCR CCT-XS + PP-OCRv4 (0 Tokens, Unlimited)</option>
-                      <option value="llm">LLM PRIMARY — Groq LPU Vision (qwen/qwen3.8-27b)</option>
+                      <option value="llm">CLOUD PRIMARY — Selected cloud reader, then local fallback</option>
                     </select>
                   </div>
                   <div className="form-group">
-                    <label>Groq API Key (<code>GROQ_API_KEY</code>)</label>
+                    <label>Cloud Vision Provider (first choice for live OCR)</label>
+                    <select
+                      value={visionProvider}
+                      onChange={e => setVisionProvider(e.target.value)}
+                      className="form-input"
+                      disabled={anprEngineMode === 'local'}
+                    >
+                      <option value="groq">Groq Vision first — higher live request capacity</option>
+                      <option value="gemini">Google Gemini Vision first — higher-detail fallback</option>
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={llmQualityFilter}
+                        onChange={e => setLlmQualityFilter(e.target.checked)}
+                        disabled={anprEngineMode === 'local'}
+                      />
+                      Send only qualified plate crops to cloud OCR
+                    </label>
+                    <p className="tab-desc">Requires a localized plate with adequate size, focus, and contrast. Filtered frames are saved and still receive local OCR.</p>
+                  </div>
+                  <div className="form-group">
+                    <label>Google Gemini API Key (<code>GEMINI_API_KEY</code> from Google AI Studio)</label>
+                    <input
+                      type="text"
+                      placeholder="AIzaSy..."
+                      value={geminiApiKey}
+                      onChange={e => setGeminiApiKey(e.target.value)}
+                      className="form-input"
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>Gemini Vision Model (<code>GEMINI_MODEL</code>)</label>
+                    <select
+                      value={geminiModel}
+                      onChange={e => setGeminiModel(e.target.value)}
+                      className="form-input"
+                    >
+                      <option value="gemini-2.5-pro">gemini-2.5-pro (High Accuracy &amp; Quality)</option>
+                      <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Gemini 3.1 Pro Preview)</option>
+                      <option value="gemini-2.5-flash">gemini-2.5-flash (Low Latency / High RPM)</option>
+                      <option value="gemini-2.0-flash">gemini-2.0-flash (Fast &amp; Efficient)</option>
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label>Groq API Key (<code>GROQ_API_KEY</code> — Live Vision Provider)</label>
                     <input
                       type="text"
                       placeholder="gsk_..."

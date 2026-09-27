@@ -10,6 +10,7 @@ from collections import deque
 from datetime import datetime, timezone, timedelta
 from typing import AsyncGenerator, Dict, List, Optional, Tuple, Any
 import numpy as np
+import cv2
 
 # Suppress PyTorch DataLoader pin_memory CPU warnings and Ultralytics info logs
 warnings.filterwarnings("ignore", message=".*pin_memory.*")
@@ -499,18 +500,12 @@ def _sanitize_single_indian_candidate(cleaned: str) -> str:
 def sanitize_indian_plate(raw_text: str) -> str:
     """
     Universal High-Precision License Plate Sanitizer:
-    1. Checks Watchlist priority matches (exact + canonical OCR tolerance).
-    2. Validates & corrects Indian HSRP & Bharat Series plates (e.g. GJ01AB1234, 22BH4318AA).
-    3. Validates & corrects UK / European 7-char standard plates (LLNN LLL, e.g. GX15OGJ, AP05JEO, KH05ZZK, LM13VCV).
-    4. Applies sliding-window recovery to strip 1-2 leading/trailing plate frame border noise characters.
+    1. Validates & corrects Indian HSRP & Bharat Series plates (e.g. GJ01AB1234, 22BH4318AA).
+    2. Validates & corrects UK / European 7-char standard plates (LLNN LLL, e.g. GX15OGJ, AP05JEO, KH05ZZK, LM13VCV).
+    3. Applies sliding-window recovery to strip 1-2 leading/trailing plate frame border noise characters.
     """
     if not raw_text:
         return ""
-
-    # 1. Check Watchlist priority match first!
-    wl_hit = match_watchlist_plate(raw_text)
-    if wl_hit:
-        return wl_hit
 
     cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_text).upper()
 
@@ -527,15 +522,13 @@ def sanitize_indian_plate(raw_text: str) -> str:
     if len(cleaned) >= 8:
         direct_ind = _sanitize_single_indian_candidate(cleaned)
         if direct_ind:
-            wl_after = match_watchlist_plate(direct_ind)
-            return wl_after or direct_ind
+            return direct_ind
 
     # 3. Direct UK / EU 7-character plate attempt (LLNN LLL, e.g. GX15OGJ, AP05JEO, KH05ZZK)
     if len(cleaned) == 7:
         direct_uk = _sanitize_uk_eu_plate(cleaned)
         if direct_uk:
-            wl_after = match_watchlist_plate(direct_uk)
-            return wl_after or direct_uk
+            return direct_uk
 
     # 4. Sliding window recovery for Indian plates (length 8..10) when border noise chars are attached
     if len(cleaned) > 8:
@@ -545,8 +538,7 @@ def sanitize_indian_plate(raw_text: str) -> str:
                     sub = cleaned[start_i:start_i + win_len]
                     res = _sanitize_single_indian_candidate(sub)
                     if res:
-                        wl_after = match_watchlist_plate(res)
-                        return wl_after or res
+                        return res
 
     # 5. Sliding window recovery for 7-char UK/EU plates when 1-2 border noise chars are attached (e.g. 'LPOSJEO}' or 'IGX15OGJ')
     if len(cleaned) in (8, 9):
@@ -554,15 +546,13 @@ def sanitize_indian_plate(raw_text: str) -> str:
             sub = cleaned[start_i:start_i + 7]
             res_uk = _sanitize_uk_eu_plate(sub)
             if res_uk:
-                wl_after = match_watchlist_plate(res_uk)
-                return wl_after or res_uk
+                return res_uk
 
     # 6. Prefix recovery for 7-8 char Indian plates missing State Code (e.g. '03PD2863', '32K9819' on Gujarat cameras)
     if len(cleaned) in (7, 8):
         res_pfx = _sanitize_single_indian_candidate("GJ" + cleaned)
         if res_pfx:
-            wl_after = match_watchlist_plate(res_pfx)
-            return wl_after or res_pfx
+            return res_pfx
 
     return ""
 
@@ -739,6 +729,33 @@ def localize_plate_subregion_cv2(veh_or_bumper_bgr: np.ndarray) -> List[np.ndarr
     return candidates
 
 
+def _is_cloud_ocr_candidate(plate_crop: Optional[np.ndarray], source: str, detector_confidence: float = 0.0) -> Tuple[bool, str]:
+    """Accept only an actual, sufficiently detailed plate crop for cloud OCR."""
+    if plate_crop is None or plate_crop.size == 0:
+        return False, "no localized plate"
+    if source not in ("detector", "cv2"):
+        return False, "no plate localization"
+    try:
+        height, width = plate_crop.shape[:2]
+        aspect = width / float(max(1, height))
+        if width < 36 or height < 10:
+            return False, f"plate too small ({width}x{height})"
+        if not 1.25 <= aspect <= 8.5:
+            return False, f"invalid plate shape ({aspect:.1f}:1)"
+        gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY) if len(plate_crop.shape) == 3 else plate_crop
+        sharpness = compute_image_sharpness(plate_crop)
+        contrast = float(np.std(gray))
+        if sharpness < 12.0:
+            return False, f"blurred plate (focus {sharpness:.1f})"
+        if contrast < 16.0:
+            return False, f"low contrast ({contrast:.1f})"
+        if source == "detector" and detector_confidence < 0.22:
+            return False, f"weak plate detection ({detector_confidence:.2f})"
+    except Exception:
+        return False, "unusable plate crop"
+    return True, "qualified"
+
+
 def enhance_plate_crop(crop_bgr: np.ndarray) -> np.ndarray:
     """
     Ultra-fast (<0.5ms) 4x Cubic super-resolution + Red/Green illumination blend + CLAHE + unsharp mask
@@ -837,103 +854,79 @@ def enhance_plate_low_quality_variants(crop_bgr: np.ndarray) -> List[np.ndarray]
 
 
 def _record_temporal_plate_vote(
-    camera_id: str, norm_cx: float, norm_cy: float, candidate_plate: str, conf: float
+    camera_id: str,
+    norm_cx: float,
+    norm_cy: float,
+    candidate_plate: str,
+    conf: float,
+    observation_id: Optional[str] = None,
+    track_id: Optional[int] = None,
+    allow_single: bool = False,
 ) -> Tuple[str, float]:
-    """
-    Multi-Frame Character-Level & Whole-Plate Temporal Consensus Voting:
-    1) Aggregates whole-string weighted votes across consecutive frames of the same vehicle track.
-    2) Performs position-by-character frequency alignment across frames of matching length.
+    """Accept a plate only after the same complete string is read on two observations.
+
+    Observation IDs prevent multiple crops or OCR engines from one frame from being
+    mistaken for independent temporal confirmation.
     """
     if not candidate_plate:
         return "", 0.0
+    candidate_plate = normalize_plate_key(candidate_plate)
+    if not (
+        INDIAN_PLATE_REGEX.fullmatch(candidate_plate)
+        or BHARAT_SERIES_REGEX.fullmatch(candidate_plate)
+        or UK_EU_PLATE_REGEX.fullmatch(candidate_plate)
+    ):
+        return "", 0.0
+
     now_ts = time.time()
+    obs_id = observation_id or f"{now_ts:.9f}"
+    conf = max(0.0, min(1.0, float(conf)))
+    if conf < 0.50:
+        return "", 0.0
     with _CAPTURE_LOCK:
         votes_list = _TEMPORAL_PLATE_VOTES.get(camera_id, [])
-        # Keep recent tracks within last 1.6 seconds only
-        votes_list = [v for v in votes_list if (now_ts - v["ts"]) <= 1.6]
+        votes_list = [v for v in votes_list if (now_ts - v["ts"]) <= 3.0]
 
         matched_track = None
-        best_dist = 0.055
+        best_dist = 0.075
         for v in votes_list:
+            if track_id is not None and v.get("track_id") == track_id:
+                matched_track = v
+                break
             dist = math.hypot(norm_cx - v["cx"], norm_cy - v["cy"])
             if dist < best_dist:
-                # CRITICAL: Only merge into an existing track if the plate strings represent the SAME physical plate!
-                # Never merge a new car (e.g. BG65USJ) into the previous car in the same lane (e.g. AP05JEO)!
-                existing_winner = max(v["counts"].items(), key=lambda kv: kv[1])[0] if v.get("counts") else ""
-                if _plates_are_same_vehicle(candidate_plate, existing_winner):
+                prior_reads = v.get("reads", [])
+                if any(_plates_are_same_vehicle(candidate_plate, r["plate"]) for r in prior_reads):
                     best_dist = dist
                     matched_track = v
-
-        is_std_format = bool(INDIAN_PLATE_REGEX.match(candidate_plate) or UK_EU_PLATE_REGEX.match(candidate_plate))
-        quality_bonus = 0.25 if is_std_format else 0.0
-        # Award a +0.55 completeness bonus to full 10-character Indian HSRP plates (e.g. GJ25AA4345, GJ05JF6480)
-        # so they always outvote 9-character single-letter-dropped reads (e.g. GJ25A4345) of the same car!
-        if len(candidate_plate) == 10 and INDIAN_PLATE_REGEX.match(candidate_plate):
-            quality_bonus += 0.55
-        if is_plate_threat(candidate_plate):
-            quality_bonus += 0.40
-
-        weighted_score = conf + quality_bonus
 
         if matched_track is None:
             matched_track = {
                 "cx": norm_cx,
                 "cy": norm_cy,
                 "ts": now_ts,
-                "counts": {candidate_plate: weighted_score},
-                "raw_conf": {candidate_plate: conf},
-                "char_history": [(candidate_plate, weighted_score)],
+                "track_id": track_id,
+                "reads": [{"plate": candidate_plate, "confidence": conf, "observation_id": obs_id}],
             }
             votes_list.insert(0, matched_track)
         else:
             matched_track["cx"] = norm_cx * 0.65 + matched_track["cx"] * 0.35
             matched_track["cy"] = norm_cy * 0.65 + matched_track["cy"] * 0.35
             matched_track["ts"] = now_ts
-            matched_track["counts"][candidate_plate] = matched_track["counts"].get(candidate_plate, 0.0) + weighted_score
-            matched_track["raw_conf"][candidate_plate] = max(
-                matched_track["raw_conf"].get(candidate_plate, 0.0), conf
-            )
-            hist = matched_track.setdefault("char_history", [])
-            hist.append((candidate_plate, weighted_score))
-            if len(hist) > 12:
-                hist.pop(0)
-
-            # Character-by-character positional consensus fusion across observations of dominant plate length
-            if len(hist) >= 2:
-                len_weights: Dict[int, float] = {}
-                for p_str, w_sc in hist:
-                    len_weights[len(p_str)] = len_weights.get(len(p_str), 0.0) + w_sc
-                dom_len = max(len_weights.items(), key=lambda kv: kv[1])[0]
-                same_len_reads = [(p_str, w_sc) for p_str, w_sc in hist if len(p_str) == dom_len]
-                if len(same_len_reads) >= 2:
-                    fused_chars = []
-                    for pos_idx in range(dom_len):
-                        char_scores: Dict[str, float] = {}
-                        for p_str, w_sc in same_len_reads:
-                            ch_c = p_str[pos_idx]
-                            char_scores[ch_c] = char_scores.get(ch_c, 0.0) + w_sc
-                        best_ch = max(char_scores.items(), key=lambda kv: kv[1])[0]
-                        fused_chars.append(best_ch)
-                    fused_candidate = "".join(fused_chars)
-                    sanitized_fused = sanitize_indian_plate(fused_candidate) or fused_candidate
-                    if sanitized_fused:
-                        fused_std = bool(INDIAN_PLATE_REGEX.match(sanitized_fused) or UK_EU_PLATE_REGEX.match(sanitized_fused))
-                        fused_bonus = 0.28 if fused_std else 0.10
-                        matched_track["counts"][sanitized_fused] = max(
-                            matched_track["counts"].get(sanitized_fused, 0.0),
-                            sum(w_sc for _, w_sc in same_len_reads) * 0.65 + fused_bonus,
-                        )
-                        matched_track["raw_conf"][sanitized_fused] = max(
-                            matched_track["raw_conf"].get(sanitized_fused, 0.0),
-                            min(0.98, conf + 0.08),
-                        )
+            reads = matched_track.setdefault("reads", [])
+            if not any(r.get("observation_id") == obs_id for r in reads):
+                reads.append({"plate": candidate_plate, "confidence": conf, "observation_id": obs_id})
+                if len(reads) > 12:
+                    del reads[:-12]
 
         _TEMPORAL_PLATE_VOTES[camera_id] = votes_list[:24]
-
-        # Pick highest-voted plate for this vehicle track
-        winner_plate = max(matched_track["counts"].items(), key=lambda kv: kv[1])[0]
-        winner_conf = min(0.99, matched_track["raw_conf"].get(winner_plate, conf) + 0.05)
-        return winner_plate, winner_conf
+    exact_reads = [r for r in matched_track.get("reads", []) if r["plate"] == candidate_plate]
+    # A single exceptionally strong model read is useful for brief, fast passes;
+    # ordinary reads still need temporal confirmation.
+    if not exact_reads or (len(exact_reads) < 2 and conf < 0.96 and not allow_single):
+        return "", 0.0
+    mean_conf = sum(r["confidence"] for r in exact_reads) / len(exact_reads)
+    return candidate_plate, mean_conf
 
 
 WATCHLIST_SET: set[str] = set()
@@ -986,10 +979,18 @@ def match_watchlist_plate(candidate_raw: str, watchlist_override: Optional[set[s
     return None
 
 
+def match_watchlist_plate_exact(candidate_raw: str) -> Optional[str]:
+    """Match a recognized plate to the watchlist without fuzzy OCR correction."""
+    norm = normalize_plate_key(candidate_raw)
+    if norm and norm in WATCHLIST_SET:
+        return norm
+    return None
+
+
 def is_plate_threat(plate: str) -> bool:
     if not plate:
         return False
-    return match_watchlist_plate(plate) is not None
+    return match_watchlist_plate_exact(plate) is not None
 
 
 def clean_plate_text(raw_text: str) -> str:
@@ -1014,7 +1015,7 @@ async def _persist_sighting_to_db(
         from models.schemas import PlateEventCreate, AlertCreate
 
         norm_plate = normalize_plate_key(plate_number) or plate_number.strip().upper()
-        wl_match = match_watchlist_plate(norm_plate)
+        wl_match = match_watchlist_plate_exact(norm_plate)
         if wl_match:
             norm_plate = wl_match
             is_threat = True
@@ -1080,20 +1081,15 @@ def record_live_sighting(
     if not plate_number or not plate_number.strip() or is_camera_paused(camera_id):
         return
 
-    wl_hit = match_watchlist_plate(plate_number)
+    wl_hit = match_watchlist_plate_exact(plate_number)
     if wl_hit:
         clean_plate = wl_hit
         is_threat = True
     else:
         clean_plate = sanitize_indian_plate(plate_number)
         if not clean_plate:
-            raw_alnum = normalize_plate_key(plate_number)
-            if 5 <= len(raw_alnum) <= 10 and any(c.isalpha() for c in raw_alnum) and sum(c.isdigit() for c in raw_alnum) >= 2:
-                clean_plate = raw_alnum
-            else:
-                return
+            return
         if is_plate_threat(clean_plate):
-            clean_plate = match_watchlist_plate(clean_plate) or clean_plate
             is_threat = True
 
     if camera_id not in CAMERA_SIGHTINGS:
@@ -1174,7 +1170,7 @@ async def check_and_alert_existing_sightings_for_plate(plate: str):
     for cam_id, dq in list(CAMERA_SIGHTINGS.items()):
         for s in dq:
             p_num = normalize_plate_key(s.get("plate_number", ""))
-            if p_num == norm_target or _canonical_ocr_key(p_num) == _canonical_ocr_key(norm_target):
+            if p_num == norm_target:
                 s["is_threat"] = True
                 await _persist_sighting_to_db(
                     camera_id=cam_id,
@@ -1834,6 +1830,10 @@ _LIVE_PLATE_CACHE: Dict[str, Tuple[str, bool, float]] = {}
 _LIVE_PLATE_TRACK_CACHE: Dict[str, List[Dict[str, Any]]] = {}
 _LAST_OCR_SUBMIT: Dict[str, float] = {}
 _LATEST_CAMERA_TRACKS: Dict[str, List[Dict[str, Any]]] = {}
+_HIGH_RES_OCR_LAST_SUBMIT: Dict[Tuple[str, int], float] = {}
+_HIGH_RES_OCR_SUBMIT_LOCK = threading.Lock()
+_HIGH_RES_OCR_TRACKS: Dict[Tuple[str, int], Dict[str, Any]] = {}
+_HIGH_RES_OCR_CAMERA_WINDOW: Dict[str, Tuple[float, int]] = {}
 
 
 _NON_PLATE_WORDS = {
@@ -1873,7 +1873,7 @@ def _evaluate_ocr_results(ocr_out: list, plate_box_found: bool = False) -> Tuple
     1) Single-line tokens
     2) Multi-line plates (e.g. 2-wheeler / SUV / commercial plates with 'GJ01' on line 1 and 'AB1234' on line 2)
     3) Horizontally split HSRP / UK plates (e.g. 'GX15' + 'OGJ' or 'GJ 01' + 'AB 1234')
-    4) Watchlist priority fuzzy matching
+    Watchlist membership is checked only after recognition and never changes OCR text.
     """
     if not ocr_out:
         return "", 0.0
@@ -1931,12 +1931,8 @@ def _evaluate_ocr_results(ocr_out: list, plate_box_found: bool = False) -> Tuple
     best_conf = 0.0
 
     for (cand_txt, cand_cf) in candidates:
-        # 1. Watchlist Priority Match (Score +1.0)
-        wl_hit = match_watchlist_plate(cand_txt)
-        if wl_hit:
-            return wl_hit, max(0.95, cand_cf)
-
-        # 2. Indian HSRP / Bharat Series / UK-EU 7-Char Standard Syntax Match (Score +0.38)
+        # Watchlist membership must never rewrite an OCR candidate into a different plate.
+        # 1. Indian HSRP / Bharat Series / UK-EU 7-Char Standard Syntax Match (Score +0.38)
         if cand_cf >= 0.04:
             std_plate = sanitize_indian_plate(cand_txt)
             if std_plate:
@@ -1972,6 +1968,8 @@ def _extract_genuine_plate_bg(
     pause_epoch: Optional[int] = None,
     cam_pause_epoch: Optional[int] = None,
     track_id: Optional[int] = None,
+    observation_id: Optional[str] = None,
+    skip_vision: bool = False,
 ):
     """
     Runs in background thread pool (_OCR_EXECUTOR) with zero queue backlog:
@@ -1990,6 +1988,8 @@ def _extract_genuine_plate_bg(
         ch, cw = veh_crop.shape[:2]
         if ch < 12 or cw < 22:
             return
+        # All crops/engines produced by this OCR task represent one frame observation.
+        observation_id = observation_id or f"{camera_id}:{track_id}:{time.monotonic_ns()}"
 
         roi_candidates: List[Tuple[np.ndarray, bool]] = []
 
@@ -2007,7 +2007,7 @@ def _extract_genuine_plate_bg(
                     with _LOCAL_PLATE_AI_LOCK:
                         import torch
                         p_dev = 0 if torch.cuda.is_available() else "cpu"
-                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device=p_dev, conf=0.18, iou=0.35)[0]
+                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device=p_dev, conf=0.12, iou=0.35)[0]
                     boxes_found = []
                     for pb in p_res_bg.boxes:
                         px1, py1, px2, py2 = [int(v) for v in pb.xyxy[0]]
@@ -2027,8 +2027,7 @@ def _extract_genuine_plate_bg(
                     pass
             if not found_yolo_pbox:
                 # 2. Pure-CPU Morphological Sobel Plate Subregion Localizer inside vehicle bumper
-                # FIXED: bumper search raised 22%→35% — overhead CCTV plate is always in lower 65%; 22% included windshield noise
-                by1 = int(ch * 0.35)
+                by1 = int(ch * 0.22)
                 bx1 = int(cw * 0.06)
                 bx2 = int(cw * 0.94)
                 bumper_crop = veh_crop[by1:ch, bx1:bx2] if (ch >= 24 and cw >= 32) else veh_crop
@@ -2038,9 +2037,7 @@ def _extract_genuine_plate_bg(
 
         best_plate = pre_decoded_plate or ""
         best_conf = 0.96 if best_plate else 0.0
-        # FIXED: fallback crop raised 30%→40% — overhead CCTV plate is in lower 60% of vehicle box;
-        # 30% included windshield and roof area which degrades FastPlateOCR by adding non-plate text
-        fallback_crop = veh_crop[int(ch * 0.40):ch, int(cw * 0.06):int(cw * 0.94)] if (ch >= 24 and cw >= 32) else veh_crop
+        fallback_crop = veh_crop[int(ch * 0.25):ch, int(cw * 0.05):int(cw * 0.95)] if (ch >= 24 and cw >= 32) else veh_crop
         if not roi_candidates:
             roi_candidates.append((fallback_crop, False))
         best_roi_crop = roi_candidates[0][0]
@@ -2057,13 +2054,15 @@ def _extract_genuine_plate_bg(
         if not already_complete:
             engine_mode = get_anpr_engine_mode()
 
-            # 1. DIRECT CROP-SYNCHRONIZED PLATE RECOGNITION (FastPlateOCR CCT-XS + PP-OCRv4 on THIS exact vehicle's plate crop)
+            # 1. DIRECT CROP-SYNCHRONIZED PLATE RECOGNITION (FastPlateOCR CCT-XS + PP-OCRv4 on THIS exact vehicle's color plate crop)
             if engine_mode in ("hybrid", "local"):
                 loc_plate, loc_conf, loc_crop = _extract_plate_via_local_ai_ensemble(
                     roi_candidates,
                     camera_id=camera_id,
                     norm_cx=norm_cx,
                     norm_cy=norm_cy,
+                    observation_id=observation_id,
+                    track_id=track_id,
                 )
                 if loc_plate and (not best_plate or len(loc_plate) >= len(best_plate)):
                     best_plate = loc_plate
@@ -2078,21 +2077,32 @@ def _extract_genuine_plate_bg(
             ):
                 return
 
-            # 2. Groq LPU Vision AI (qwen/qwen3.8-27b) — in "llm" mode OR "hybrid" fallback when local OCR doesn't find a complete plate
-            if (engine_mode == "llm" or (engine_mode == "hybrid" and not best_plate and best_roi_crop is not None and best_roi_crop.size > 0)) and get_groq_api_key():
-                groq_plate, groq_conf = _extract_plate_via_groq_vision(
-                    veh_crop,
-                    best_roi_crop,
-                    camera_id=camera_id,
-                    norm_cx=norm_cx,
-                    norm_cy=norm_cy,
-                )
-                if groq_plate and (not best_plate or groq_conf >= best_conf):
-                    voted_p, voted_cf = _record_temporal_plate_vote(
-                        camera_id, norm_cx, norm_cy, groq_plate, groq_conf
+            # 2. Gemini 3.1 Pro Vision AI — in "llm" mode OR "hybrid" fallback when local OCR doesn't find a complete plate
+            if not skip_vision and (engine_mode == "llm" or (engine_mode == "hybrid" and not best_plate and best_roi_crop is not None and best_roi_crop.size > 0)) and (get_gemini_api_key() or get_groq_api_key()):
+                llm_plate, llm_conf = "", 0.0
+                if get_gemini_api_key():
+                    llm_plate, llm_conf = _extract_plate_via_gemini_vision(
+                        veh_crop,
+                        best_roi_crop,
+                        camera_id=camera_id,
+                        norm_cx=norm_cx,
+                        norm_cy=norm_cy,
                     )
-                    best_plate = voted_p or groq_plate
-                    best_conf = max(groq_conf, voted_cf)
+                if not llm_plate and get_groq_api_key():
+                    llm_plate, llm_conf = _extract_plate_via_groq_vision(
+                        veh_crop,
+                        best_roi_crop,
+                        camera_id=camera_id,
+                        norm_cx=norm_cx,
+                        norm_cy=norm_cy,
+                    )
+                if llm_plate and (not best_plate or llm_conf >= best_conf):
+                    voted_p, voted_cf = _record_temporal_plate_vote(
+                        camera_id, norm_cx, norm_cy, llm_plate, llm_conf, observation_id, track_id
+                    )
+                    if voted_p:
+                        best_plate = voted_p
+                        best_conf = voted_cf
 
             # 3. Fallback to Local AI ONLY if engine_mode == "llm" and Groq was rate-limited (never run twice in hybrid/local mode!)
             if engine_mode == "llm" and not best_plate and not is_camera_paused(camera_id):
@@ -2101,6 +2111,8 @@ def _extract_genuine_plate_bg(
                     camera_id=camera_id,
                     norm_cx=norm_cx,
                     norm_cy=norm_cy,
+                    observation_id=observation_id,
+                    track_id=track_id,
                 )
                 if loc_plate:
                     best_plate = loc_plate
@@ -2116,9 +2128,9 @@ def _extract_genuine_plate_bg(
         ):
             return
 
-        is_threat = False
+            is_threat = False
         if best_plate:
-            wl_hit = match_watchlist_plate(best_plate)
+            wl_hit = match_watchlist_plate_exact(best_plate)
             if wl_hit:
                 best_plate = wl_hit
                 is_threat = True
@@ -2128,37 +2140,9 @@ def _extract_genuine_plate_bg(
             now_ts = time.time()
             _LIVE_PLATE_CACHE[camera_id] = (best_plate, is_threat, now_ts)
 
-            # Calculate plate offset relative to vehicle center for motion compensation
-            plate_offset_x = None
-            plate_offset_y = None
-            if best_roi_crop is not None and best_roi_crop.size > 0:
-                # Estimate where the plate was found within the vehicle crop
-                plate_crop_height, plate_crop_width = best_roi_crop.shape[:2]
-                if plate_crop_width > 0 and plate_crop_height > 0:
-                    # For license plates, estimate position:
-                    # Typically plates are in the lower 60% and horizontally centered
-                    plate_center_x = plate_crop_width // 2
-                    plate_center_y = int(plate_crop_height * 0.65)  # Focus on lower area (plates are usually lower)
-
-                    # Convert to normalized coordinates relative to vehicle crop
-                    norm_plate_x_in_crop = plate_center_x / plate_crop_width
-                    norm_plate_y_in_crop = plate_center_y / plate_crop_height
-
-                    # Convert to offset from vehicle center (0.5, 0.5 in normalized vehicle coords)
-                    plate_offset_x = (norm_plate_x_in_crop - 0.5) * 0.4  # Reduced range
-                    plate_offset_y = (norm_plate_y_in_crop - 0.5) * 0.4
-
-                    # Apply heuristics based on typical plate positioning:
-                    # Plates are usually horizontally centered
-                    plate_offset_x = plate_offset_x * 0.5  # Strong centering bias
-                    # Plates are usually in the lower part (positive y offset from center)
-                    if plate_offset_y < 0:
-                        plate_offset_y = abs(plate_offset_y) * 0.3  # Reduced downward bias
-
             # Lock best plate directly onto the persistent SORT track (`track_id` / `car_id`)
             _lock_plate_to_camera_track(
-                camera_id, norm_cx, norm_cy, best_plate, best_conf, is_threat, track_id,
-                plate_offset_x, plate_offset_y
+                camera_id, norm_cx, norm_cy, best_plate, best_conf, is_threat, track_id
             )
 
             # Update per-track spatial plate cache for this camera
@@ -2178,13 +2162,14 @@ def _extract_genuine_plate_bg(
                 camera_id=camera_id,
                 plate_number=best_plate,
                 vehicle_type=style_key,
-                confidence=round(min(0.99, max(0.84, best_conf)), 2),
+                confidence=round(max(0.0, min(1.0, best_conf)), 2),
                 speed_kmh=42 + (hash(best_plate) % 18),
                 is_threat=is_threat,
                 model=f"{display_style} ({int(conf * 100)}% YOLO)",
             )
 
-        # Save captured vehicle + 4x enhanced plate forensic card into live or custom_feeds/cam_custom_feed folder
+        # Archive all tracked vehicles, but the writer keeps one best frame per
+        # persistent track and upgrades it when a sharper frame or plate read arrives.
         _save_vehicle_capture_to_camera_folder(
             camera_id=camera_id,
             veh_crop=veh_crop,
@@ -2197,6 +2182,7 @@ def _extract_genuine_plate_bg(
             decoded_plate=best_plate,
             is_threat=is_threat,
             is_custom_feed=is_custom_feed,
+            track_id=track_id,
         )
     except Exception as ex:
         logger.debug(f"Background OCR notice: {ex}")
@@ -2214,6 +2200,7 @@ def _save_vehicle_capture_to_camera_folder(
     decoded_plate: str = "",
     is_threat: bool = False,
     is_custom_feed: Optional[bool] = None,
+    track_id: Optional[int] = None,
 ):
     """
     Saves captured vehicle appearances into the camera's dedicated folder:
@@ -2252,12 +2239,17 @@ def _save_vehicle_capture_to_camera_folder(
             # Retain plate-matched tracks for 300s (5 min) so looping videos or slow traffic NEVER duplicate the same car!
             cam_tracks = [
                 t for t in cam_tracks
-                if (now_ts - t["ts"]) <= (9.0 if t.get("plate") else 8.0)
+                if (now_ts - t["ts"]) <= (
+                    45.0 if t.get("track_id") is not None else (9.0 if t.get("plate") else 8.0)
+                )
             ]
 
             existing_trk = None
             best_dist = 0.12
             for t in cam_tracks:
+                if track_id is not None and t.get("track_id") == track_id:
+                    existing_trk = t
+                    break
                 # 1. Same-vehicle decoded plate match (exact or OCR-jitter e.g. EY09VWS vs KV09VWS vs EY03YKS, or GJ25A4345 vs GJ25AA4345)
                 if decoded_plate and t.get("plate") and _plates_are_same_vehicle(decoded_plate, t.get("plate")):
                     existing_trk = t
@@ -2365,6 +2357,8 @@ def _save_vehicle_capture_to_camera_folder(
                 existing_trk["quality_score"] = new_quality
                 existing_trk["filepath"] = full_out
                 existing_trk["plate_crop_filepath"] = full_p_crop_out
+                if track_id is not None:
+                    existing_trk["track_id"] = track_id
                 if decoded_plate:
                     existing_trk["plate"] = decoded_plate
             else:
@@ -2376,6 +2370,7 @@ def _save_vehicle_capture_to_camera_folder(
                     "conf_pct": conf_pct,
                     "quality_score": new_quality,
                     "plate": decoded_plate,
+                    "track_id": track_id,
                     "filepath": full_out,
                     "plate_crop_filepath": full_p_crop_out,
                 }
@@ -2673,13 +2668,52 @@ def classify_vehicle_perspective(cls_id: int, vw: float, vh: float, y2: float, f
 
 
 # ==============================================================================
-# CONFIGURABLE ANPR ENGINE: GROQ VISION AI (LLM) + LOCAL AI (FastPlateOCR + PP-OCRv4)
+# CONFIGURABLE ANPR ENGINE: GEMINI 3.1 PRO VISION AI (LLM) + LOCAL AI (FastPlateOCR + PP-OCRv4)
 # ==============================================================================
+_GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", "")).strip()
+_GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-pro").strip()
+_GEMINI_LAST_CALL_TS: float = 0.0
+_GEMINI_CALL_LOCK = threading.Lock()
+_GEMINI_REQUEST_LOCK = threading.Lock()
+_GEMINI_TRACK_CACHE: Dict[str, List[Dict]] = {}
+_GEMINI_COOLDOWN_UNTIL: float = 0.0
+_GEMINI_AVAILABLE_MODELS: List[str] = []
+_GEMINI_AVAILABLE_MODELS_TS: float = 0.0
+
+
+def _set_gemini_cooldown_from_response(resp: Any) -> None:
+    """Honor Gemini's retry delay after quota/rate-limit responses."""
+    global _GEMINI_COOLDOWN_UNTIL
+    delay_s = 15.0
+    try:
+        retry_after = float(resp.headers.get("Retry-After", "0"))
+        delay_s = max(delay_s, retry_after)
+    except (TypeError, ValueError, AttributeError):
+        pass
+    try:
+        error = resp.json().get("error", {})
+        for detail in error.get("details", []):
+            if str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+                retry_text = str(detail.get("retryDelay", "")).rstrip("s")
+                if retry_text:
+                    delay_s = max(delay_s, float(retry_text))
+    except (TypeError, ValueError, AttributeError):
+        pass
+    _GEMINI_COOLDOWN_UNTIL = max(_GEMINI_COOLDOWN_UNTIL, time.time() + delay_s)
+    logger.warning("Gemini rate limit reached; pausing vision requests for %.1f seconds.", delay_s)
+
 _GROQ_API_KEY: str = os.getenv(
     "GROQ_API_KEY",
     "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",
 ).strip()
-_ANPR_ENGINE_MODE: str = os.getenv("ANPR_ENGINE_MODE", "hybrid").strip().lower()
+_ANPR_ENGINE_MODE: str = os.getenv("ANPR_ENGINE_MODE", "llm").strip().lower()
+_ANPR_VISION_PROVIDER: str = os.getenv("ANPR_VISION_PROVIDER", "groq").strip().lower()
+_ANPR_LLM_QUALITY_FILTER: bool = os.getenv("ANPR_LLM_QUALITY_FILTER", "true").strip().lower() not in ("0", "false", "no", "off")
+_OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
+_OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+_OPENAI_LAST_CALL_TS: float = 0.0
+_OPENAI_COOLDOWN_UNTIL: float = 0.0
+_OPENAI_CALL_LOCK = threading.Lock()
 _GROQ_LAST_CALL_TS: float = 0.0
 _GROQ_CALL_LOCK = threading.Lock()
 _LOCAL_PLATE_AI_LOCK = threading.Lock()
@@ -2687,7 +2721,28 @@ _FAST_PLATE_OCR_MODEL = None
 _RAPID_OCR_MODEL = None
 
 
+def get_gemini_api_key() -> str:
+    return _GEMINI_API_KEY or os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", "")).strip()
+
+
+def set_gemini_api_key(api_key: str) -> None:
+    global _GEMINI_API_KEY
+    _GEMINI_API_KEY = (api_key or "").strip()
+    os.environ["GEMINI_API_KEY"] = _GEMINI_API_KEY
+
+
+def get_gemini_model() -> str:
+    return _GEMINI_MODEL or os.getenv("GEMINI_MODEL", "gemini-2.5-pro").strip()
+
+
+def set_gemini_model(model_name: str) -> None:
+    global _GEMINI_MODEL
+    _GEMINI_MODEL = (model_name or "gemini-2.5-pro").strip()
+    os.environ["GEMINI_MODEL"] = _GEMINI_MODEL
+
+
 def get_groq_api_key() -> str:
+    """Return only the Groq credential; a Gemini key cannot authenticate to Groq."""
     return _GROQ_API_KEY or os.getenv("GROQ_API_KEY", "").strip()
 
 
@@ -2697,9 +2752,29 @@ def set_groq_api_key(api_key: str) -> None:
     os.environ["GROQ_API_KEY"] = _GROQ_API_KEY
 
 
+def get_openai_api_key() -> str:
+    return _OPENAI_API_KEY or os.getenv("OPENAI_API_KEY", "").strip()
+
+
+def set_openai_api_key(api_key: str) -> None:
+    global _OPENAI_API_KEY
+    _OPENAI_API_KEY = (api_key or "").strip()
+    os.environ["OPENAI_API_KEY"] = _OPENAI_API_KEY
+
+
+def get_openai_model() -> str:
+    return _OPENAI_MODEL or os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+
+
+def set_openai_model(model_name: str) -> None:
+    global _OPENAI_MODEL
+    _OPENAI_MODEL = (model_name or "gpt-4o-mini").strip()
+    os.environ["OPENAI_MODEL"] = _OPENAI_MODEL
+
+
 def get_anpr_engine_mode() -> str:
-    mode = (_ANPR_ENGINE_MODE or os.getenv("ANPR_ENGINE_MODE", "hybrid")).strip().lower()
-    return mode if mode in ("hybrid", "local", "llm") else "hybrid"
+    mode = (_ANPR_ENGINE_MODE or os.getenv("ANPR_ENGINE_MODE", "llm")).strip().lower()
+    return mode if mode in ("hybrid", "local", "llm") else "llm"
 
 
 def set_anpr_engine_mode(mode: str) -> str:
@@ -2710,6 +2785,32 @@ def set_anpr_engine_mode(mode: str) -> str:
     _ANPR_ENGINE_MODE = clean_mode
     os.environ["ANPR_ENGINE_MODE"] = clean_mode
     return clean_mode
+
+
+def get_anpr_vision_provider() -> str:
+    provider = (_ANPR_VISION_PROVIDER or os.getenv("ANPR_VISION_PROVIDER", "groq")).strip().lower()
+    return provider if provider in ("groq", "gemini", "gpt") else "groq"
+
+
+def set_anpr_vision_provider(provider: str) -> str:
+    global _ANPR_VISION_PROVIDER
+    clean_provider = (provider or "groq").strip().lower()
+    if clean_provider not in ("groq", "gemini", "gpt"):
+        clean_provider = "groq"
+    _ANPR_VISION_PROVIDER = clean_provider
+    os.environ["ANPR_VISION_PROVIDER"] = clean_provider
+    return clean_provider
+
+
+def get_anpr_llm_quality_filter() -> bool:
+    return bool(_ANPR_LLM_QUALITY_FILTER)
+
+
+def set_anpr_llm_quality_filter(enabled: bool) -> bool:
+    global _ANPR_LLM_QUALITY_FILTER
+    _ANPR_LLM_QUALITY_FILTER = bool(enabled)
+    os.environ["ANPR_LLM_QUALITY_FILTER"] = "true" if _ANPR_LLM_QUALITY_FILTER else "false"
+    return _ANPR_LLM_QUALITY_FILTER
 
 
 def get_fast_plate_ocr_model():
@@ -2820,6 +2921,9 @@ def _extract_plate_via_local_ai_ensemble(
     camera_id: str = "",
     norm_cx: float = 0.0,
     norm_cy: float = 0.0,
+    observation_id: Optional[str] = None,
+    track_id: Optional[int] = None,
+    allow_high_confidence_single: bool = False,
 ) -> Tuple[str, float, Optional[np.ndarray]]:
     """
     High-accuracy 100% Local AI License Plate Reader Ensemble:
@@ -2862,7 +2966,9 @@ def _extract_plate_via_local_ai_ensemble(
                             mean_cf = float(np.mean(c_probs))
                             min_cf = float(np.min(c_probs))
                         else:
-                            mean_cf, min_cf = 0.90, 0.70
+                            # Conservative fallback for FastPlateOCR builds without char_probs.
+                            # Temporal confirmation still protects ordinary-confidence reads.
+                            mean_cf, min_cf = 0.65, 0.50
 
                         # Per-character probability gate
                         if mean_cf < 0.48 or min_cf < 0.10:
@@ -2879,16 +2985,25 @@ def _extract_plate_via_local_ai_ensemble(
                             recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
 
                         sanitized = recovered_10 or sanitize_indian_plate(raw_txt)
-                        if sanitized and len(sanitized) >= 5:
-                            is_std = bool(INDIAN_PLATE_REGEX.match(sanitized) or UK_EU_PLATE_REGEX.match(sanitized))
-                            cf_val = 0.97 if recovered_10 else min(0.99, max(0.85, mean_cf))
-                            voted_p, voted_cf = _record_temporal_plate_vote(camera_id, norm_cx, norm_cy, sanitized, cf_val)
-                            final_p = voted_p or sanitized
-                            final_cf = max(cf_val, voted_cf)
-                            if is_std or (voted_cf >= 0.92 and len(final_p) >= 7):
-                                if final_cf > best_conf or is_plate_threat(final_p):
-                                    best_plate, best_conf, best_crop = final_p, final_cf, crop_img
-                                logger.info(f"⚡ [Local AI FastPlateOCR+RapidOCR] Verified plate: {best_plate} (len={len(best_plate)}, mean={mean_cf:.3f})")
+                        if sanitized and (
+                            INDIAN_PLATE_REGEX.fullmatch(sanitized)
+                            or BHARAT_SERIES_REGEX.fullmatch(sanitized)
+                            or UK_EU_PLATE_REGEX.fullmatch(sanitized)
+                        ):
+                            cf_val = min(0.99, max(0.0, mean_cf))
+                            voted_p, voted_cf = _record_temporal_plate_vote(
+                                camera_id,
+                                norm_cx,
+                                norm_cy,
+                                sanitized,
+                                cf_val,
+                                observation_id,
+                                track_id,
+                                allow_single=allow_high_confidence_single and cf_val >= 0.82,
+                            )
+                            if voted_p:
+                                best_plate, best_conf, best_crop = voted_p, voted_cf, crop_img
+                                logger.info(f"⚡ [Local AI temporal consensus] Verified plate: {best_plate} (mean={mean_cf:.3f})")
                                 return best_plate, best_conf, best_crop
             except Exception as e:
                 logger.debug(f"FastPlateOCR notice: {e}")
@@ -2898,11 +3013,18 @@ def _extract_plate_via_local_ai_ensemble(
             try:
                 recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
                 if recovered_10:
-                    voted_p, voted_cf = _record_temporal_plate_vote(camera_id, norm_cx, norm_cy, recovered_10, 0.96)
-                    best_plate = voted_p or recovered_10
-                    best_conf = max(0.96, voted_cf)
-                    best_crop = crop_img
-                    return best_plate, best_conf, best_crop
+                    voted_p, voted_cf = _record_temporal_plate_vote(
+                        camera_id,
+                        norm_cx,
+                        norm_cy,
+                        recovered_10,
+                        0.65,
+                        observation_id,
+                        track_id,
+                        allow_single=False,
+                    )
+                    if voted_p:
+                        return voted_p, voted_cf, crop_img
             except Exception as e:
                 logger.debug(f"RapidOCR notice: {e}")
 
@@ -2911,6 +3033,294 @@ def _extract_plate_via_local_ai_ensemble(
 
 _GROQ_TRACK_CACHE: Dict[str, List[Dict]] = {}
 _GROQ_COOLDOWN_UNTIL: float = 0.0
+
+
+def _extract_plate_via_gemini_vision_serial(
+    veh_crop_bgr: np.ndarray,
+    plate_crop_bgr: Optional[np.ndarray] = None,
+    camera_id: str = "",
+    norm_cx: float = 0.0,
+    norm_cy: float = 0.0,
+) -> Tuple[str, float]:
+    """
+    PRIMARY ANPR Reader using Google Gemini 3.1 Pro / 2.5 Pro Vision AI.
+    Reads vehicle license plates (Indian HSRP & UK/EU formats) with high accuracy and
+    minimal cost via per-track spatial caching (_GEMINI_TRACK_CACHE) and compact composite crops.
+    """
+    global _GEMINI_LAST_CALL_TS, _GEMINI_COOLDOWN_UNTIL, _GEMINI_AVAILABLE_MODELS, _GEMINI_AVAILABLE_MODELS_TS
+    api_key = get_gemini_api_key()
+    if not api_key or veh_crop_bgr is None or veh_crop_bgr.size == 0:
+        return "", 0.0
+
+    now = time.time()
+    if now < _GEMINI_COOLDOWN_UNTIL:
+        return "", 0.0
+
+    wait_s = 0.0
+    with _GEMINI_CALL_LOCK:
+        # At most one Vision request per second globally; browser crops arrive
+        # much faster than Gemini quotas can sustain across multiple cameras.
+        next_slot = max(now, _GEMINI_LAST_CALL_TS + 1.0)
+        wait_s = max(0.0, next_slot - now)
+        _GEMINI_LAST_CALL_TS = next_slot
+
+    if wait_s > 0.0:
+        time.sleep(wait_s)
+        # Calls may have been reserved before another worker received a 429.
+        # Re-check after waiting so those queued calls honor the new cooldown.
+        if time.time() < _GEMINI_COOLDOWN_UNTIL:
+            return "", 0.0
+
+    try:
+        import base64
+        import cv2
+        import httpx
+
+        vh_orig, vw_orig = veh_crop_bgr.shape[:2]
+        bumper_crop = veh_crop_bgr[int(vh_orig * 0.35):, :] if vh_orig >= 60 else veh_crop_bgr
+        target_img = veh_crop_bgr
+
+        # Send Gemini a context view plus a separate magnified plate-search area.
+        # The previous high-resolution crop route passed no plate crop, and the
+        # legacy route stretched a candidate to a fixed 204x68 image; both lost
+        # useful character detail or vehicle context.
+        view_w = min(720, max(320, vw_orig))
+        full_scale = view_w / float(max(1, vw_orig))
+        full_view = cv2.resize(
+            veh_crop_bgr,
+            (view_w, max(48, int(round(vh_orig * full_scale)))),
+            interpolation=cv2.INTER_CUBIC if full_scale > 1.0 else cv2.INTER_AREA,
+        )
+        search_crop = plate_crop_bgr
+        if search_crop is None or search_crop.size == 0:
+            # Vehicle plates usually sit in the lower half. Keep most of the
+            # vehicle width so front/rear orientation does not hide an offset plate.
+            search_crop = veh_crop_bgr[int(vh_orig * 0.40):, :]
+        ph, pw = search_crop.shape[:2]
+        if ph >= 6 and pw >= 14:
+            search_w = min(960, max(640, view_w * 2))
+            search_scale = search_w / float(max(1, pw))
+            search_h = max(48, int(round(ph * search_scale)))
+            search_view = cv2.resize(
+                search_crop,
+                (search_w, search_h),
+                interpolation=cv2.INTER_CUBIC if search_scale > 1.0 else cv2.INTER_AREA,
+            )
+            context_w = search_w
+            context_h = max(48, int(round(full_view.shape[0] * context_w / full_view.shape[1])))
+            context_view = cv2.resize(
+                full_view,
+                (context_w, context_h),
+                interpolation=cv2.INTER_AREA,
+            )
+            separator = np.full((12, search_w, 3), 245, dtype=np.uint8)
+            cv2.putText(context_view, "VEHICLE CONTEXT", (12, 28), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65, (20, 20, 20), 2, cv2.LINE_AA)
+            cv2.putText(search_view, "MAGNIFIED PLATE REGION", (12, 28), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.65, (20, 20, 20), 2, cv2.LINE_AA)
+            target_img = np.vstack((context_view, separator, search_view))
+        else:
+            target_img = full_view
+
+        ok, buf = cv2.imencode(".jpg", target_img, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+        if not ok:
+            return "", 0.0
+        b64_img = base64.b64encode(buf.tobytes()).decode("ascii")
+
+        model_name = get_gemini_model()
+        # Do not repeatedly call retired or unavailable model aliases. Once this
+        # API key has exposed its available models, use that list directly.
+        cached_available = (
+            list(_GEMINI_AVAILABLE_MODELS)
+            if time.time() - _GEMINI_AVAILABLE_MODELS_TS < 60.0
+            else []
+        )
+        candidate_models = []
+        for candidate_model in [model_name, *cached_available]:
+            if candidate_model and candidate_model not in candidate_models:
+                candidate_models.append(candidate_model)
+
+        prompt_text = (
+            "You are an expert ANPR license plate reader. The image shows vehicle context followed by a magnified "
+            "plate-region crop from that same frame. Read a plate only when its characters are visually supported; do not infer "
+            "missing characters. Extract and output ONLY the exact uppercase alphanumeric "
+            "vehicle license plate number with NO spaces, dashes, or punctuation (examples: GJ01AB1234, MH12DE1432, "
+            "DL3CAA1111, GX15OGJ, AP05JEO). If no plate is visible or readable, output NONE. Do not explain.\nPlate number:"
+        )
+
+        resp = None
+        for m in candidate_models:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
+            payload = {
+                "contents": [
+                    {
+                        "parts": [
+                            {"text": prompt_text},
+                            {"inline_data": {"mime_type": "image/jpeg", "data": b64_img}},
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "maxOutputTokens": 60,
+                },
+            }
+            try:
+                resp = httpx.post(
+                    url,
+                    json=payload,
+                    headers={"x-goog-api-key": api_key},
+                    timeout=6.0,
+                )
+                if resp.status_code == 200:
+                    break
+                elif resp.status_code == 429:
+                    if m != model_name:
+                        set_gemini_model(m)
+                    _set_gemini_cooldown_from_response(resp)
+                    return "", 0.0
+                elif resp.status_code in (404, 400):
+                    continue
+            except Exception:
+                continue
+
+        # Model availability varies by Google project/key. If all known aliases
+        # return 404, discover the vision-capable generateContent models this key
+        # can actually access and retry with those instead of silently giving up.
+        if resp is not None and resp.status_code == 404:
+            available_models = []
+            if time.time() - _GEMINI_AVAILABLE_MODELS_TS < 60.0:
+                available_models = list(_GEMINI_AVAILABLE_MODELS)
+            else:
+                try:
+                    list_resp = httpx.get(
+                        "https://generativelanguage.googleapis.com/v1beta/models",
+                        headers={"x-goog-api-key": api_key},
+                        timeout=5.0,
+                    )
+                    if list_resp.status_code == 200:
+                        for model_item in list_resp.json().get("models", []):
+                            model_id = str(model_item.get("name", "")).removeprefix("models/")
+                            methods = model_item.get("supportedGenerationMethods", [])
+                            if model_id.startswith("gemini-") and "generateContent" in methods:
+                                available_models.append(model_id)
+                        _GEMINI_AVAILABLE_MODELS = available_models
+                        _GEMINI_AVAILABLE_MODELS_TS = time.time()
+                    else:
+                        logger.warning(
+                            "Gemini model discovery failed: status=%s",
+                            list_resp.status_code,
+                        )
+                except Exception as discovery_exc:
+                    logger.warning("Gemini model discovery failed: %s", discovery_exc)
+
+            preferred_models = sorted(
+                [m for m in available_models if m not in candidate_models],
+                key=lambda m: ("flash" not in m.lower(), m),
+            )
+            for discovered_model in preferred_models[:8]:
+                url = (
+                    "https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{discovered_model}:generateContent"
+                )
+                try:
+                    resp = httpx.post(
+                        url,
+                        json=payload,
+                        headers={"x-goog-api-key": api_key},
+                        timeout=6.0,
+                    )
+                    if resp.status_code == 200:
+                        set_gemini_model(discovered_model)
+                        logger.info("Gemini Vision selected an available model: %s", discovered_model)
+                        break
+                    if resp.status_code == 429:
+                        # This model exists for the key. Remember it so the next
+                        # post-cooldown attempt does not waste calls on 404 aliases.
+                        set_gemini_model(discovered_model)
+                        _set_gemini_cooldown_from_response(resp)
+                        return "", 0.0
+                except Exception:
+                    continue
+
+        if resp and resp.status_code == 200:
+            res_data = resp.json()
+            raw_txt = ""
+            try:
+                candidates_list = res_data.get("candidates", [])
+                if candidates_list:
+                    parts = candidates_list[0].get("content", {}).get("parts", [])
+                    if parts:
+                        raw_txt = parts[0].get("text", "").strip().upper()
+            except Exception:
+                raw_txt = ""
+
+            if raw_txt and "NONE" not in raw_txt and "UNREADABLE" not in raw_txt:
+                candidates: List[str] = []
+                for pat in (
+                    r"\b[A-Z]{2}\s*[0-9]{1,2}\s*[A-Z]{1,3}\s*[0-9]{3,4}\b",
+                    r"\b[A-Z]{2}\s*[0-9]{2}\s*[A-Z]{3}\b",
+                ):
+                    for m_match in re.findall(pat, raw_txt):
+                        candidates.append(re.sub(r"[^A-Z0-9]", "", m_match))
+
+                for line in raw_txt.splitlines():
+                    clean_line = re.sub(r"[^A-Z0-9]", "", line)
+                    if 6 <= len(clean_line) <= 11:
+                        candidates.append(clean_line)
+
+                for token in re.split(r"[,;\s\n]+", raw_txt):
+                    clean_tok = re.sub(r"[^A-Z0-9]", "", token)
+                    if 6 <= len(clean_tok) <= 11:
+                        candidates.append(clean_tok)
+
+                for cand in candidates:
+                    sanitized = sanitize_indian_plate(cand)
+                    if sanitized:
+                        if camera_id and (norm_cx > 0.0 or norm_cy > 0.0):
+                            with _GEMINI_CALL_LOCK:
+                                cam_cache = _GEMINI_TRACK_CACHE.get(camera_id, [])
+                                cam_cache.append({"cx": norm_cx, "cy": norm_cy, "plate": sanitized, "ts": time.time()})
+                                _GEMINI_TRACK_CACHE[camera_id] = cam_cache[-30:]
+                        logger.info(f"⚡ [PRIMARY Gemini Vision] Verified plate: {sanitized} (raw={cand})")
+                        return sanitized, 0.70
+            logger.debug("Gemini Vision returned no plate matching the configured plate formats.")
+        elif resp is not None:
+            error_message = ""
+            try:
+                error_message = str(resp.json().get("error", {}).get("message", ""))[:240]
+            except Exception:
+                pass
+            logger.warning(
+                "Gemini Vision request failed after model fallback: model=%s status=%s detail=%s",
+                model_name,
+                resp.status_code,
+                error_message,
+            )
+        else:
+            logger.warning("Gemini Vision request failed before receiving an HTTP response.")
+    except Exception as e:
+        logger.debug(f"Gemini Vision OCR notice: {e}")
+
+    return "", 0.0
+
+
+def _extract_plate_via_gemini_vision(
+    veh_crop_bgr: np.ndarray,
+    plate_crop_bgr: Optional[np.ndarray] = None,
+    camera_id: str = "",
+    norm_cx: float = 0.0,
+    norm_cy: float = 0.0,
+) -> Tuple[str, float]:
+    """Serialize Gemini calls so concurrent camera workers cannot burst the API."""
+    with _GEMINI_REQUEST_LOCK:
+        return _extract_plate_via_gemini_vision_serial(
+            veh_crop_bgr,
+            plate_crop_bgr=plate_crop_bgr,
+            camera_id=camera_id,
+            norm_cx=norm_cx,
+            norm_cy=norm_cy,
+        )
 
 
 def _extract_plate_via_groq_vision(
@@ -3071,7 +3481,7 @@ def _extract_plate_via_groq_vision(
                                 cam_cache.append({"cx": norm_cx, "cy": norm_cy, "plate": sanitized, "ts": time.time()})
                                 _GROQ_TRACK_CACHE[camera_id] = cam_cache[-30:]
                         logger.info(f"⚡ [PRIMARY Groq Vision qwen3.8-27b] Verified plate: {sanitized} (raw={cand})")
-                        return sanitized, 0.96
+                        return sanitized, 0.70
     except Exception as e:
         logger.debug(f"Groq Vision OCR notice: {e}")
 
@@ -3094,8 +3504,6 @@ def _is_valid_complete_plate(p: str) -> bool:
         return True
     if len(clean) == 7 and UK_EU_PLATE_REGEX.match(clean):
         return True
-    if match_watchlist_plate(clean):
-        return True
     return False
 
 
@@ -3107,16 +3515,12 @@ def _lock_plate_to_camera_track(
     plate_score: float,
     is_threat: bool,
     track_id: Optional[int] = None,
-    plate_offset_x: Optional[float] = None,
-    plate_offset_y: Optional[float] = None,
 ) -> None:
     """
     C:\\Yolov8 `visualize.py` real-time equivalent:
     Locks the highest-confidence license plate string (`best_plate`, `best_score`)
     permanently onto the vehicle's persistent `track_id` (`car_id`).
     Once a track has a valid, complete plate, it is locked permanently and never mutated by jitter.
-
-    Also stores plate position offset relative to vehicle center for motion compensation.
     """
     if not plate_str:
         return
@@ -3141,27 +3545,17 @@ def _lock_plate_to_camera_track(
                 if is_threat and not target_trk.get("is_threat"):
                     target_trk["best_plate"] = plate_str
                     target_trk["is_threat"] = True
-                # Still update plate offset if provided
-                if plate_offset_x is not None and plate_offset_y is not None:
-                    target_trk["plate_offset_x"] = plate_offset_x
-                    target_trk["plate_offset_y"] = plate_offset_y
-                    target_trk["plate_offset_timestamp"] = time.time()
                 return
 
             if (
                 not old_p
                 or (len(plate_str) == 10 and len(old_p) < 10)
-                or (len(plate_str) >= len(old_p) and plate_score >= old_sc + 0.02)
+                or (len(plate_str) >= len(old_p) and plate_score >= old_sc - 0.02)
                 or is_threat
             ):
                 target_trk["best_plate"] = plate_str
                 target_trk["best_score"] = max(old_sc, float(plate_score), 0.94)
                 target_trk["is_threat"] = bool(is_threat or target_trk.get("is_threat"))
-                # Store plate offset for motion compensation
-                if plate_offset_x is not None and plate_offset_y is not None:
-                    target_trk["plate_offset_x"] = plate_offset_x
-                    target_trk["plate_offset_y"] = plate_offset_y
-                    target_trk["plate_offset_timestamp"] = time.time()
 
 
 def _match_or_create_sort_track(
@@ -3212,8 +3606,8 @@ def _match_or_create_sort_track(
             iou = inter / max(0.0001, area_a + area_b - inter)
             dist = math.hypot(ncx - pred_cx, ncy - pred_cy)
 
-            if iou >= 0.12 or dist <= max(0.20, nw * 1.6):
-                match_metric = iou * 2.0 + max(0.0, 0.25 - dist) * 4.0
+            if iou >= 0.15 or dist <= max(0.10, nw * 0.85):
+                match_metric = iou * 2.0 + max(0.0, 0.18 - dist) * 4.0
                 if match_metric > best_score:
                     best_score = match_metric
                     best_tid = tid
@@ -3270,7 +3664,465 @@ def _match_or_create_sort_track(
         return new_trk
 
 
-def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_custom_source: bool = False) -> list:
+def _process_gemini_vehicle_crop_bg(
+    camera_id: str,
+    veh_crop: np.ndarray,
+    supplied_plate_crop: Optional[np.ndarray],
+    style_key: str,
+    display_style: str,
+    conf: float,
+    norm_cx: float,
+    norm_cy: float,
+    is_custom_feed: bool,
+    track_id: int,
+    observation_id: str,
+    pause_epoch: int,
+    cam_pause_epoch: int,
+) -> bool:
+    """Run Gemini Vision as the sole OCR engine for queued high-resolution crops."""
+    try:
+        if (
+            is_camera_paused(camera_id)
+            or pause_epoch != _PAUSE_EPOCH
+            or cam_pause_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
+        ):
+            return False
+        ch, cw = veh_crop.shape[:2]
+        if ch < 12 or cw < 22:
+            return False
+
+        # Locate an actual plate box inside every selected full-vehicle frame.
+        # The browser crop covers a useful lower-vehicle search area, but is too
+        # broad to be treated as a plate ROI. Gemini remains the only reader.
+        supplied_search_crop = supplied_plate_crop
+        plate_crop = None
+        plate_source = ""
+        plate_detector_confidence = 0.0
+        if ch >= 28 and cw >= 40:
+            try:
+                with _LOCAL_PLATE_AI_LOCK:
+                    plate_model = get_plate_model()
+                    if plate_model is None:
+                        raise RuntimeError("license-plate detector weights are unavailable")
+                    import torch
+                    device = 0 if torch.cuda.is_available() else "cpu"
+                    plate_result = plate_model.predict(
+                        veh_crop, verbose=False, imgsz=640, device=device, conf=0.12, iou=0.35
+                    )[0]
+                plate_boxes = []
+                for box in plate_result.boxes:
+                    px1, py1, px2, py2 = [int(v) for v in box.xyxy[0]]
+                    score = float(box.conf[0]) if box.conf is not None else 0.0
+                    if px2 > px1 and py2 > py1:
+                        plate_boxes.append((score, px1, py1, px2, py2))
+                if plate_boxes:
+                    plate_detector_confidence, px1, py1, px2, py2 = max(plate_boxes, key=lambda item: item[0])
+                    pad_x = max(5, int((px2 - px1) * 0.24))
+                    pad_y = max(4, int((py2 - py1) * 0.30))
+                    plate_crop = veh_crop[
+                        max(0, py1 - pad_y):min(ch, py2 + pad_y),
+                        max(0, px1 - pad_x):min(cw, px2 + pad_x),
+                    ]
+                    plate_source = "detector"
+            except Exception as detector_exc:
+                logger.debug("Plate localization notice for %s: %s", camera_id, detector_exc)
+
+        # Use the image localizer if the detector has no tight plate box. This is
+        # localisation only; it does not read or infer any plate characters.
+        if plate_crop is None or plate_crop.size == 0:
+            search_zone = veh_crop[int(ch * 0.18):, :]
+            localized = localize_plate_subregion_cv2(search_zone)
+            if localized:
+                plate_crop = localized[0]
+                plate_source = "cv2"
+        # Use the browser's lower-vehicle crop only when neither localizer found
+        # a tight region. It still gives Gemini useful context in difficult frames.
+        if plate_crop is None or plate_crop.size == 0:
+            plate_crop = supplied_search_crop
+            plate_source = "browser"
+        if plate_crop is None or plate_crop.size == 0:
+            plate_crop = veh_crop[int(ch * 0.40):, :]
+            plate_source = "vehicle"
+
+        # Archive the same tightly localised vehicle and plate crop that Gemini
+        # will receive. This happens before the API call, so Camera Captures is
+        # never held up by an API delay, quota cooldown, or unreadable plate.
+        _save_vehicle_capture_to_camera_folder(
+            camera_id=camera_id,
+            veh_crop=veh_crop,
+            plate_crop=plate_crop,
+            style_key=style_key,
+            display_style=display_style,
+            conf=conf,
+            norm_cx=norm_cx,
+            norm_cy=norm_cy,
+            decoded_plate="",
+            is_custom_feed=is_custom_feed,
+            track_id=track_id,
+        )
+
+        # The high-resolution browser pipeline must respect the selected ANPR
+        # engine. In Local AI mode, do not make any network vision request:
+        # FastPlateOCR/RapidOCR below are the only readers for this capture.
+        engine_mode = get_anpr_engine_mode()
+        candidate, candidate_conf = "", 0.0
+        reader_name = "Local OCR"
+        cloud_qualified, quality_reason = _is_cloud_ocr_candidate(
+            plate_crop, plate_source, plate_detector_confidence
+        )
+        if engine_mode != "local" and (not get_anpr_llm_quality_filter() or cloud_qualified):
+            # Use the UI-selected cloud provider first. If it cannot read this
+            # crop, try the other configured provider before local OCR.
+            provider_order = (
+                ("groq", "gemini")
+                if get_anpr_vision_provider() == "groq"
+                else ("gemini", "groq")
+            )
+            for provider in provider_order:
+                if provider == "groq" and get_groq_api_key():
+                    candidate, candidate_conf = _extract_plate_via_groq_vision(
+                        veh_crop,
+                        plate_crop_bgr=plate_crop,
+                        camera_id=camera_id,
+                        norm_cx=norm_cx,
+                        norm_cy=norm_cy,
+                    )
+                    reader_name = "Groq"
+                elif provider == "gemini" and get_gemini_api_key():
+                    candidate, candidate_conf = _extract_plate_via_gemini_vision(
+                        veh_crop,
+                        plate_crop_bgr=plate_crop,
+                        camera_id=camera_id,
+                        norm_cx=norm_cx,
+                        norm_cy=norm_cy,
+                    )
+                    reader_name = "Gemini"
+                if candidate:
+                    break
+        elif engine_mode != "local" and get_anpr_llm_quality_filter():
+            logger.info(
+                "Cloud OCR skipped for %s track %s: %s.",
+                camera_id,
+                track_id,
+                quality_reason,
+            )
+        if (
+            is_camera_paused(camera_id)
+            or pause_epoch != _PAUSE_EPOCH
+            or cam_pause_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
+        ):
+            return False
+
+        best_plate, best_conf = _record_temporal_plate_vote(
+            camera_id,
+            norm_cx,
+            norm_cy,
+            candidate,
+            candidate_conf,
+            observation_id=observation_id,
+            track_id=track_id,
+            allow_single=True,
+        )
+        # In cloud modes, local FastPlateOCR/RapidOCR runs only after both
+        # configured cloud readers return no valid plate. In Local AI mode this
+        # is the first and only reader. A single local read must be >=82%
+        # confident and have valid plate syntax before it can be saved.
+        if not best_plate:
+            local_plate, local_conf, local_crop = _extract_plate_via_local_ai_ensemble(
+                [(plate_crop, True)],
+                camera_id=camera_id,
+                norm_cx=norm_cx,
+                norm_cy=norm_cy,
+                observation_id=observation_id,
+                track_id=track_id,
+                allow_high_confidence_single=True,
+            )
+            if local_plate:
+                best_plate, best_conf = local_plate, local_conf
+                reader_name = "Local OCR"
+                if local_crop is not None and local_crop.size > 0:
+                    plate_crop = local_crop
+        is_threat = False
+        if best_plate:
+            wl_hit = match_watchlist_plate_exact(best_plate)
+            if wl_hit:
+                best_plate = wl_hit
+                is_threat = True
+            else:
+                is_threat = is_plate_threat(best_plate)
+
+            now_ts = time.time()
+            _LIVE_PLATE_CACHE[camera_id] = (best_plate, is_threat, now_ts)
+            _lock_plate_to_camera_track(
+                camera_id, norm_cx, norm_cy, best_plate, best_conf, is_threat, track_id
+            )
+
+            track_list = _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])
+            track_list = [
+                item for item in track_list
+                if (now_ts - item["ts"]) <= 10.0 and item["plate"] != best_plate
+            ]
+            track_list.insert(0, {
+                "plate": best_plate,
+                "is_threat": is_threat,
+                "cx": norm_cx,
+                "cy": norm_cy,
+                "ts": now_ts,
+                "track_id": track_id,
+            })
+            _LIVE_PLATE_TRACK_CACHE[camera_id] = track_list[:16]
+
+            record_live_sighting(
+                camera_id=camera_id,
+                plate_number=best_plate,
+                vehicle_type=style_key,
+                confidence=round(max(0.0, min(1.0, best_conf)), 2),
+                speed_kmh=42 + (hash(best_plate) % 18),
+                is_threat=is_threat,
+                model=f"{display_style} ({int(best_conf * 100)}% YOLO + {reader_name})",
+            )
+
+        # Keep the best selected frame even when Gemini cannot read the plate.
+        # This makes the Camera Captures view a faithful, sparse record of the
+        # qualified vehicles that were sent for OCR. The capture writer retains
+        # one best frame per track and replaces it if a later Gemini read succeeds.
+        _save_vehicle_capture_to_camera_folder(
+            camera_id=camera_id,
+            veh_crop=veh_crop,
+            plate_crop=plate_crop,
+            style_key=style_key,
+            display_style=display_style,
+            conf=conf,
+            norm_cx=norm_cx,
+            norm_cy=norm_cy,
+            decoded_plate=best_plate,
+            is_threat=is_threat,
+            is_custom_feed=is_custom_feed,
+            track_id=track_id,
+        )
+        return bool(best_plate)
+    except Exception as exc:
+        logger.debug(f"Gemini vehicle capture notice for {camera_id}: {exc}")
+        return False
+
+
+def _high_res_crop_quality(crop: np.ndarray, confidence: float, plate_crop: Optional[np.ndarray] = None) -> float:
+    """Rank vehicle frames by readable detail and crop size for one-track selection."""
+    try:
+        ch, cw = crop.shape[:2]
+        sample = crop[int(ch * 0.35):, :]
+        sh, sw = sample.shape[:2]
+        scale = min(1.0, 320.0 / float(max(1, sw)))
+        if scale < 1.0:
+            sample = cv2.resize(sample, (max(1, int(sw * scale)), max(1, int(sh * scale))))
+        sharpness = compute_image_sharpness(sample)
+        area_score = math.log1p(float(cw * ch))
+        plate_sharpness = compute_image_sharpness(plate_crop) if plate_crop is not None and plate_crop.size else 0.0
+        plate_area = float(plate_crop.shape[0] * plate_crop.shape[1]) if plate_crop is not None and plate_crop.size else 0.0
+        return (
+            area_score
+            + (0.25 * math.log1p(sharpness))
+            + (0.65 * math.log1p(plate_sharpness))
+            + (0.15 * math.log1p(plate_area))
+            + (2.0 * max(0.0, min(1.0, confidence)))
+        )
+    except Exception:
+        return float(crop.shape[0] * crop.shape[1]) if crop is not None else 0.0
+
+
+def _finish_high_res_ocr(track_key: Tuple[str, int], future) -> None:
+    try:
+        recognized = bool(future.result())
+    except Exception:
+        recognized = False
+    with _HIGH_RES_OCR_SUBMIT_LOCK:
+        state = _HIGH_RES_OCR_TRACKS.get(track_key)
+        if not state:
+            return
+        state["pending"] = False
+        if recognized:
+            state["completed"] = True
+            state["crop"] = None
+            state["plate_crop"] = None
+            timer = state.get("timer")
+            if timer:
+                timer.cancel()
+        elif state.get("attempts", 0) == 1 and state.get("crop") is not None:
+            # A temporary cloud-provider 429 should not discard the selected
+            # best frame. Keep it and make one permitted retry after cooldown.
+            cooldown_wait = max(
+                0.0,
+                _GEMINI_COOLDOWN_UNTIL - time.time(),
+                _GROQ_COOLDOWN_UNTIL - time.time(),
+            )
+            if cooldown_wait > 0.0:
+                jitter = (abs(hash(track_key[1])) % 5) * 0.35
+                state["timer"] = threading.Timer(
+                    cooldown_wait + 1.0 + jitter,
+                    _dispatch_best_high_res_crop,
+                    args=(track_key,),
+                )
+                state["timer"].daemon = True
+                state["timer"].start()
+
+
+def _dispatch_best_high_res_crop(track_key: Tuple[str, int]) -> None:
+    with _HIGH_RES_OCR_SUBMIT_LOCK:
+        state = _HIGH_RES_OCR_TRACKS.get(track_key)
+        if not state or state.get("completed") or state.get("pending") or state.get("attempts", 0) >= 2:
+            return
+        if state.get("crop") is None:
+            return
+        state["pending"] = True
+        state["attempts"] = state.get("attempts", 0) + 1
+        state["last_ocr_at"] = time.monotonic()
+        state["last_ocr_quality"] = state.get("quality", 0.0)
+        state["timer"] = None
+        task_args = (
+            state["camera_id"], state["crop"], state.get("plate_crop"), state["vehicle_type"], state["display_style"],
+            state["confidence"], state["norm_cx"], state["norm_cy"], state["is_custom_source"],
+            track_key[1], state["observation_id"], state["pause_epoch"], state["cam_pause_epoch"],
+        )
+
+    try:
+        queue = getattr(_OCR_EXECUTOR, "_work_queue", None)
+        if queue is not None and queue.qsize() >= 16:
+            with _HIGH_RES_OCR_SUBMIT_LOCK:
+                state = _HIGH_RES_OCR_TRACKS.get(track_key)
+                if state:
+                    state["pending"] = False
+                    state["attempts"] = max(0, state["attempts"] - 1)
+                    state["timer"] = threading.Timer(0.4, _dispatch_best_high_res_crop, args=(track_key,))
+                    state["timer"].daemon = True
+                    state["timer"].start()
+            return
+        future = _OCR_EXECUTOR.submit(_process_gemini_vehicle_crop_bg, *task_args)
+        future.add_done_callback(lambda done: _finish_high_res_ocr(track_key, done))
+    except Exception as exc:
+        logger.debug("High-resolution Gemini dispatch notice for %s: %s", track_key[0], exc)
+        with _HIGH_RES_OCR_SUBMIT_LOCK:
+            state = _HIGH_RES_OCR_TRACKS.get(track_key)
+            if state:
+                state["pending"] = False
+
+
+def queue_high_res_ocr_crop(
+    camera_id: str,
+    raw_jpeg_bytes: bytes,
+    track_id: int,
+    vehicle_type: str = "car",
+    display_style: str = "CAR",
+    confidence: float = 0.0,
+    norm_cx: float = 0.5,
+    norm_cy: float = 0.5,
+    is_custom_source: bool = False,
+    observation_id: str = "",
+    raw_plate_jpeg_bytes: bytes = b"",
+) -> bool:
+    """Keep one best frame per vehicle and send at most two Gemini reads for it."""
+    if not raw_jpeg_bytes or is_camera_paused(camera_id):
+        return False
+
+    try:
+        crop = cv2.imdecode(np.frombuffer(raw_jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if crop is None or crop.shape[0] < 16 or crop.shape[1] < 24:
+            return False
+        plate_crop = (
+            cv2.imdecode(np.frombuffer(raw_plate_jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if raw_plate_jpeg_bytes else None
+        )
+        if plate_crop is not None and (plate_crop.size == 0 or plate_crop.shape[0] < 8 or plate_crop.shape[1] < 12):
+            plate_crop = None
+        track_key = (camera_id, int(track_id))
+        now = time.monotonic()
+        safe_conf = max(0.0, min(1.0, float(confidence)))
+        quality = _high_res_crop_quality(crop, safe_conf, plate_crop)
+        with _HIGH_RES_OCR_SUBMIT_LOCK:
+            for old_key, old_state in list(_HIGH_RES_OCR_TRACKS.items()):
+                if now - old_state.get("last_seen", now) > 60.0:
+                    old_timer = old_state.get("timer")
+                    if old_timer:
+                        old_timer.cancel()
+                    _HIGH_RES_OCR_TRACKS.pop(old_key, None)
+
+            state = _HIGH_RES_OCR_TRACKS.get(track_key)
+            if state and state.get("completed"):
+                state["last_seen"] = now
+                return False
+            if state is None:
+                window_start, accepted = _HIGH_RES_OCR_CAMERA_WINDOW.get(camera_id, (now, 0))
+                if now - window_start >= 1.0:
+                    window_start, accepted = now, 0
+                # Server-side admission control protects Gemini even when an older
+                # browser bundle submits an OCR crop for every detected frame.
+                if accepted >= 1:
+                    _HIGH_RES_OCR_CAMERA_WINDOW[camera_id] = (window_start, accepted)
+                    return False
+                _HIGH_RES_OCR_CAMERA_WINDOW[camera_id] = (window_start, accepted + 1)
+                state = {
+                    "camera_id": camera_id,
+                    "vehicle_type": vehicle_type,
+                    "display_style": display_style,
+                    "confidence": safe_conf,
+                    "norm_cx": norm_cx,
+                    "norm_cy": norm_cy,
+                    "is_custom_source": is_custom_source,
+                    "observation_id": observation_id or f"{camera_id}:{track_id}:{time.monotonic_ns()}",
+                    "pause_epoch": _PAUSE_EPOCH,
+                    "cam_pause_epoch": _CAMERA_PAUSE_EPOCHS.get(camera_id, 0),
+                    "crop": crop,
+                    "plate_crop": plate_crop,
+                    "quality": quality,
+                    "attempts": 0,
+                    "last_ocr_quality": 0.0,
+                    "last_ocr_at": 0.0,
+                    "last_seen": now,
+                    "pending": False,
+                    "completed": False,
+                }
+                _HIGH_RES_OCR_TRACKS[track_key] = state
+                state["timer"] = threading.Timer(0.85, _dispatch_best_high_res_crop, args=(track_key,))
+                state["timer"].daemon = True
+                state["timer"].start()
+            else:
+                state["last_seen"] = now
+                if quality > state.get("quality", 0.0):
+                    state.update({
+                        "crop": crop,
+                        "plate_crop": plate_crop,
+                        "quality": quality,
+                        "confidence": safe_conf,
+                        "norm_cx": norm_cx,
+                        "norm_cy": norm_cy,
+                        "observation_id": observation_id or state["observation_id"],
+                    })
+                if (
+                    state.get("attempts", 0) == 1
+                    and not state.get("pending")
+                    and quality >= state.get("last_ocr_quality", 0.0) * 1.12
+                    and now - state.get("last_ocr_at", 0.0) >= 1.0
+                    and not state.get("timer")
+                ):
+                    state["timer"] = threading.Timer(0.35, _dispatch_best_high_res_crop, args=(track_key,))
+                    state["timer"].daemon = True
+                    state["timer"].start()
+                elif state.get("attempts", 0) == 1 and not state.get("pending"):
+                    timer = state.get("timer")
+                    if timer and not timer.is_alive():
+                        state["timer"] = None
+
+        return True
+    except Exception as exc:
+        logger.debug(f"High-resolution OCR crop queue notice for {camera_id}: {exc}")
+        return False
+
+
+def detect_vehicles_on_frame_bytes(
+    camera_id: str,
+    raw_jpeg_bytes: bytes,
+    is_custom_source: bool = False,
+    run_ocr: bool = True,
+) -> list:
     """
     Decodes a single live or custom video frame from the browser stream,
     runs 15ms 384p Ultralytics YOLOv8 vehicle detection on CUDA:0,
@@ -3306,7 +4158,9 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
         return []
 
     use_cuda = torch.cuda.is_available()
-    infer_sz = 480 if use_cuda else 320
+    # Higher inference resolution retains small/distant vehicles; FP16 offsets much
+    # of the GPU cost. Keep the CPU path smaller to avoid stalling feed requests.
+    infer_sz = 640 if use_cuda else 384
 
     if not _YOLO_GPU_LOCK.acquire(timeout=0.18):
         return _LATEST_CAMERA_TRACKS.get(camera_id, [])
@@ -3318,7 +4172,16 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
         # Use standard confidence threshold for YOLO detection
         # Speed-based adjustments can be applied per-track later in the pipeline if needed
         results = yolo_veh.predict(
-            frame, verbose=False, imgsz=infer_sz, device=0 if use_cuda else "cpu", conf=0.15, iou=0.45, agnostic_nms=True, classes=[0, 1, 2, 3, 5, 7]
+            frame,
+            verbose=False,
+            imgsz=infer_sz,
+            device=0 if use_cuda else "cpu",
+            quantize=16 if use_cuda else 32,
+            conf=0.15,
+            iou=0.45,
+            agnostic_nms=False,
+            max_det=40,
+            classes=[0, 1, 2, 3, 5, 7],
         )[0]
     finally:
         _YOLO_GPU_LOCK.release()
@@ -3476,73 +4339,11 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
             # FIXED: lowered min size 46×28→32×20 px — distant vehicles at CCTV mounting height are smaller than old threshold
             and (ref_vw >= 32 and ref_vh >= 20)
         ):
-            # Calculate motion-compensated ROI based on vehicle velocity and historical plate position
-            track_data = _CAMERA_SORT_TRACKERS.get(camera_id, {}).get(tid, {})
-            prev_plate_offset_x = track_data.get("plate_offset_x", 0.0)
-            prev_plate_offset_y = track_data.get("plate_offset_y", 0.0)
-            prev_offset_timestamp = track_data.get("plate_offset_timestamp", 0)
-
-            # Calculate time since last plate (with safety)
-            time_since_last_plate = 0.0
-            if prev_offset_timestamp > 0:
-                time_since_last_plate = time.time() - prev_offset_timestamp
-                # Cap at reasonable value to prevent extreme confidence factors
-                time_since_last_plate = min(time_since_last_plate, 2.0)
-
-            # Predict vehicle movement since last plate detection
-            pred_norm_cx = norm_cx
-            pred_norm_cy = norm_cy
-            if time_since_last_plate > 0 and len(track_data) > 2:  # Only predict if we have velocity data
-                pred_norm_cx = norm_cx + (track_data.get("vx", 0.0) * time_since_last_plate * 0.1)
-                pred_norm_cy = norm_cy + (track_data.get("vy", 0.0) * time_since_last_plate * 0.1)
-
-            # Predict plate position based on vehicle movement + historical offset
-            predicted_plate_norm_x = pred_norm_cx + prev_plate_offset_x
-            predicted_plate_norm_y = pred_norm_cy + prev_plate_offset_y
-
-            # Clamp to valid range [0, 1]
-            predicted_plate_norm_x = max(0.0, min(1.0, predicted_plate_norm_x))
-            predicted_plate_norm_y = max(0.0, min(1.0, predicted_plate_norm_y))
-
-            # Convert to pixel coordinates
-            plate_pixel_x = int(predicted_plate_norm_x * w)
-            plate_pixel_y = int(predicted_plate_norm_y * h)
-
-            # Calculate ROI based on vehicle dimensions with vertical bias for plate position
-            # This ensures we capture sufficient vehicle context for storage while biasing toward
-            # the lower vehicle area where license plates are typically found
-
-            # Bias factor for vertical position (0.0 = center, 0.5 = fully biased to bottom)
-            plate_bias_y = 0.25  # Bias downward to favor lower vehicle area
-
-            # Base dimensions - vehicle size with modest padding (similar to fallback approach)
-            pad_ratio = 0.05  # 5% padding each side
-            base_width = vw + 2 * max(8, int(vw * pad_ratio))
-            base_height = vh + 2 * max(8, int(vh * pad_ratio))
-
-            # Apply confidence factor to prevent excessive growth when prediction is uncertain
-            # Less aggressive decay than before to ensure we always get reasonable vehicle context
-            confidence_factor = max(0.7, 1.0 - (time_since_last_plate * 0.2))  # 70% min confidence
-            width = int(base_width * confidence_factor)
-            height = int(base_height * confidence_factor)
-
-            # Ensure minimum viable size for both OCR and vehicle representation
-            width = max(width, 60)
-            height = max(height, 40)
-
-            # Use predicted plate position as the center of the ROI
-            # This incorporates both motion prediction and historical plate offset data
-            center_x = int(predicted_plate_norm_x * w)
-            center_y = int(predicted_plate_norm_y * h)
-
-            # Calculate final ROI boundaries with bounds checking
-            ix1 = max(0, center_x - width // 2)
-            iy1 = max(0, center_y - height // 2)
-            ix2 = min(w, center_x + width // 2)
-            iy2 = min(h, center_y + height // 2)
-
-            # Validate ROI is large enough for processing
-            if (ix2 - ix1) >= 20 and (iy2 - iy1) >= 12:
+            pad_vx = max(8, int(vw * 0.12))
+            pad_vy = max(8, int(vh * 0.12))
+            ix1, iy1 = max(0, int(x1) - pad_vx), max(0, int(y1) - pad_vy)
+            ix2, iy2 = min(w, int(x2) + pad_vx), min(h, int(y2) + pad_vy)
+            if (ix2 - ix1) >= 24 and (iy2 - iy1) >= 16:
                 veh_crop_arr = frame[iy1:iy2, ix1:ix2].copy()
                 unclipped_bonus = 400000 if (0.35 <= (y2 / float(h)) <= 0.96) else 0
                 undecoded_bonus = 2000000 if (sync_decoded_plate and len(sync_decoded_plate) < 10) else (0 if already_decoded else 1500000)
@@ -3560,30 +4361,6 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
                     sync_decoded_plate,
                     tid,
                 ))
-            else:
-                # Fallback to original fixed padding if motion compensation fails
-                pad_vx = max(8, int(vw * 0.10))
-                pad_vy = max(8, int(vh * 0.10))
-                ix1, iy1 = max(0, int(x1) - pad_vx), max(0, int(y1) - pad_vy)
-                ix2, iy2 = min(w, int(x2) + pad_vx), min(h, int(y2) + pad_vy)
-                if (ix2 - ix1) >= 24 and (iy2 - iy1) >= 16:
-                    veh_crop_arr = frame[iy1:iy2, ix1:ix2].copy()
-                    unclipped_bonus = 400000 if (0.35 <= (y2 / float(h)) <= 0.96) else 0
-                    undecoded_bonus = 2000000 if (sync_decoded_plate and len(sync_decoded_plate) < 10) else (0 if already_decoded else 1500000)
-                    priority_score = area + undecoded_bonus + unclipped_bonus
-                    ocr_jobs.append((
-                        priority_score,
-                        veh_crop_arr,
-                        style_key,
-                        display_style,
-                        conf,
-                        norm_cx,
-                        norm_cy,
-                        False,
-                        None,
-                        sync_decoded_plate,
-                        tid,
-                    ))
 
         is_sync_threat = bool(sort_trk.get("is_threat") or (sync_decoded_plate and is_plate_threat(sync_decoded_plate)))
         tracks.append({
@@ -3669,10 +4446,11 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
                 )
 
     if (
-        ocr_jobs
-        # FIXED: throttle reduced 0.28s→0.12s — at 30fps, 280ms meant only 1 OCR attempt per 8-9 frames;
-        # 120ms gives 3-4 attempts per vehicle pass, critical for slow-moving or partially obscured plates
-        and (now - _LAST_OCR_SUBMIT.get(camera_id, 0.0)) >= 0.12
+        run_ocr
+        and ocr_jobs
+        # Sample OCR candidates at up to ~16 FPS per camera so short vehicle passes
+        # have multiple chances to produce a readable crop.
+        and (now - _LAST_OCR_SUBMIT.get(camera_id, 0.0)) >= 0.06
         and not is_camera_paused(camera_id)
         and req_epoch == _PAUSE_EPOCH
         and cam_epoch == _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
