@@ -1226,6 +1226,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [groqApiKey, setGroqApiKey] = useState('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')
   const [geminiApiKey, setGeminiApiKey] = useState('')
   const [geminiModel, setGeminiModel] = useState('gemini-2.5-pro')
+  const [openaiApiKey, setOpenaiApiKey] = useState('')
+  const [openaiModel, setOpenaiModel] = useState('gpt-4o-mini')
   const [anprEngineMode, setAnprEngineMode] = useState('hybrid')
   const [visionProvider, setVisionProvider] = useState('groq')
   const [llmQualityFilter, setLlmQualityFilter] = useState(true)
@@ -1752,6 +1754,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
         if (typeof d?.llm_quality_filter === 'boolean') setLlmQualityFilter(d.llm_quality_filter)
         if (d?.gemini_api_key) setGeminiApiKey(d.gemini_api_key)
         if (d?.gemini_model) setGeminiModel(d.gemini_model)
+        if (d?.openai_api_key) setOpenaiApiKey(d.openai_api_key)
+        if (d?.openai_model) setOpenaiModel(d.openai_model)
         if (d?.groq_api_key) setGroqApiKey(d.groq_api_key)
       })
       .catch(() => {})
@@ -1762,7 +1766,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     const cleanEmail = sentinelEmail.replace('%40', '@').trim()
     try {
       const res = await fetch(
-        `/api/settings/live-source?gemini_api_key=${encodeURIComponent(geminiApiKey.trim())}&gemini_model=${encodeURIComponent(geminiModel.trim())}&groq_api_key=${encodeURIComponent(groqApiKey.trim())}&anpr_engine_mode=${encodeURIComponent(anprEngineMode)}&vision_provider=${encodeURIComponent(visionProvider)}&llm_quality_filter=${encodeURIComponent(llmQualityFilter)}`,
+        `/api/settings/live-source?gemini_api_key=${encodeURIComponent(geminiApiKey.trim())}&gemini_model=${encodeURIComponent(geminiModel.trim())}&groq_api_key=${encodeURIComponent(groqApiKey.trim())}&openai_api_key=${encodeURIComponent(openaiApiKey.trim())}&openai_model=${encodeURIComponent(openaiModel.trim())}&anpr_engine_mode=${encodeURIComponent(anprEngineMode)}&vision_provider=${encodeURIComponent(visionProvider)}&llm_quality_filter=${encodeURIComponent(llmQualityFilter)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1773,6 +1777,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
             custom_rtsp_url: customRtspUrl,
             gemini_api_key: geminiApiKey.trim(),
             gemini_model: geminiModel.trim(),
+            openai_api_key: openaiApiKey.trim(),
+            openai_model: openaiModel.trim(),
             groq_api_key: groqApiKey.trim(),
             vision_provider: visionProvider,
             llm_quality_filter: llmQualityFilter,
@@ -2719,6 +2725,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     >
                       <option value="groq">Groq Vision first — higher live request capacity</option>
                       <option value="gemini">Google Gemini Vision first — higher-detail fallback</option>
+                      <option value="gpt">GPT Vision first — OpenAI Responses API</option>
                     </select>
                   </div>
                   <div className="form-group">
@@ -2754,6 +2761,28 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                       <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Gemini 3.1 Pro Preview)</option>
                       <option value="gemini-2.5-flash">gemini-2.5-flash (Low Latency / High RPM)</option>
                       <option value="gemini-2.0-flash">gemini-2.0-flash (Fast &amp; Efficient)</option>
+                    </select>
+                  </div>
+                  <div className="form-group">
+                    <label>OpenAI API Key (<code>OPENAI_API_KEY</code> for GPT Vision)</label>
+                    <input
+                      type="password"
+                      placeholder="sk-..."
+                      value={openaiApiKey}
+                      onChange={e => setOpenaiApiKey(e.target.value)}
+                      className="form-input"
+                    />
+                  </div>
+                  <div className="form-group">
+                    <label>GPT Vision Model (<code>OPENAI_MODEL</code>)</label>
+                    <select
+                      value={openaiModel}
+                      onChange={e => setOpenaiModel(e.target.value)}
+                      className="form-input"
+                    >
+                      <option value="gpt-4o-mini">gpt-4o-mini — Fast Vision OCR</option>
+                      <option value="gpt-4.1-mini">gpt-4.1-mini — Higher-detail Vision OCR</option>
+                      <option value="gpt-5-mini">gpt-5-mini — Advanced Vision OCR</option>
                     </select>
                   </div>
                   <div className="form-group">

@@ -68,6 +68,10 @@ from utils.video_streamer import (
     set_gemini_model,
     get_groq_api_key,
     set_groq_api_key,
+    get_openai_api_key,
+    set_openai_api_key,
+    get_openai_model,
+    set_openai_model,
     get_anpr_engine_mode,
     set_anpr_engine_mode,
     get_anpr_vision_provider,
@@ -829,6 +833,7 @@ async def get_live_source_settings():
     clean_email = raw_email.replace("%40", "@")
     gemini_key = get_gemini_api_key()
     g_key = get_groq_api_key()
+    openai_key = get_openai_api_key()
     return {
         "mode": STREAM_CONFIG.get("mode", "sentinel"),
         "sentinel_email": clean_email,
@@ -839,6 +844,9 @@ async def get_live_source_settings():
         "groq_api_key": g_key,
         "groq_enabled": bool(g_key),
         "groq_model": "qwen/qwen3.8-27b",
+        "openai_api_key": openai_key,
+        "openai_enabled": bool(openai_key),
+        "openai_model": get_openai_model(),
         "anpr_engine_mode": get_anpr_engine_mode(),
         "vision_provider": get_anpr_vision_provider(),
         "llm_quality_filter": get_anpr_llm_quality_filter(),
@@ -854,6 +862,8 @@ async def update_live_source_settings(
     anpr_engine_mode: Optional[str] = None,
     vision_provider: Optional[str] = None,
     llm_quality_filter: Optional[bool] = None,
+    openai_api_key: Optional[str] = None,
+    openai_model: Optional[str] = None,
 ):
     """Update camera stream source and ANPR engine mode dynamically and persist to .env."""
     if settings.mode:
@@ -874,6 +884,40 @@ async def update_live_source_settings(
     if groq_api_key is not None or settings.groq_api_key is not None:
         key_to_set = groq_api_key if groq_api_key is not None else settings.groq_api_key
         set_groq_api_key(key_to_set)
+    if openai_api_key is not None or settings.openai_api_key is not None:
+        key_to_set = openai_api_key if openai_api_key is not None else settings.openai_api_key
+        set_openai_api_key(key_to_set)
+        try:
+            env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+            if os.path.exists(env_path):
+                with open(env_path, "r", encoding="utf-8") as f:
+                    env_txt = f.read()
+                import re as _re
+                if "OPENAI_API_KEY=" in env_txt:
+                    env_txt = _re.sub(r"OPENAI_API_KEY=.*", f"OPENAI_API_KEY={key_to_set}", env_txt)
+                else:
+                    env_txt += f"\nOPENAI_API_KEY={key_to_set}\n"
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write(env_txt)
+        except Exception:
+            pass
+    if openai_model is not None or settings.openai_model is not None:
+        model_to_set = openai_model if openai_model is not None else settings.openai_model
+        set_openai_model(model_to_set)
+        try:
+            env_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".env"))
+            if os.path.exists(env_path):
+                with open(env_path, "r", encoding="utf-8") as f:
+                    env_txt = f.read()
+                import re as _re
+                if "OPENAI_MODEL=" in env_txt:
+                    env_txt = _re.sub(r"OPENAI_MODEL=.*", f"OPENAI_MODEL={model_to_set}", env_txt)
+                else:
+                    env_txt += f"\nOPENAI_MODEL={model_to_set}\n"
+                with open(env_path, "w", encoding="utf-8") as f:
+                    f.write(env_txt)
+        except Exception:
+            pass
     selected_provider = vision_provider if vision_provider is not None else settings.vision_provider
     if selected_provider is not None:
         new_provider = set_anpr_vision_provider(selected_provider)
@@ -941,6 +985,8 @@ async def update_live_source_settings(
         "gemini_enabled": bool(get_gemini_api_key()),
         "gemini_model": get_gemini_model(),
         "groq_enabled": bool(get_groq_api_key()),
+        "openai_enabled": bool(get_openai_api_key()),
+        "openai_model": get_openai_model(),
         "anpr_engine_mode": get_anpr_engine_mode(),
         "vision_provider": get_anpr_vision_provider(),
         "llm_quality_filter": get_anpr_llm_quality_filter(),

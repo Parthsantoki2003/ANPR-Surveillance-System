@@ -733,23 +733,31 @@ def _is_cloud_ocr_candidate(plate_crop: Optional[np.ndarray], source: str, detec
     """Accept only an actual, sufficiently detailed plate crop for cloud OCR."""
     if plate_crop is None or plate_crop.size == 0:
         return False, "no localized plate"
-    if source not in ("detector", "cv2"):
+    if source == "vehicle":
         return False, "no plate localization"
     try:
         height, width = plate_crop.shape[:2]
         aspect = width / float(max(1, height))
-        if width < 36 or height < 10:
+        # Browser crops are drawn from the high-resolution source frame. They
+        # can be a little wider than a detector box, yet are excellent OCR
+        # input when their detail score proves that the plate is readable.
+        minimum_width = 64 if source == "browser" else 36
+        minimum_height = 16 if source == "browser" else 10
+        if width < minimum_width or height < minimum_height:
             return False, f"plate too small ({width}x{height})"
         if not 1.25 <= aspect <= 8.5:
             return False, f"invalid plate shape ({aspect:.1f}:1)"
         gray = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY) if len(plate_crop.shape) == 3 else plate_crop
         sharpness = compute_image_sharpness(plate_crop)
         contrast = float(np.std(gray))
-        if sharpness < 12.0:
+        minimum_sharpness = 48.0 if source == "browser" else 12.0
+        if sharpness < minimum_sharpness:
             return False, f"blurred plate (focus {sharpness:.1f})"
         if contrast < 16.0:
             return False, f"low contrast ({contrast:.1f})"
-        if source == "detector" and detector_confidence < 0.22:
+        # A crisp, well-contrasted detector crop can be useful even when the
+        # plate detector reports a borderline score on an angled CCTV frame.
+        if source == "detector" and detector_confidence < 0.14 and sharpness < 75.0:
             return False, f"weak plate detection ({detector_confidence:.2f})"
     except Exception:
         return False, "unusable plate crop"
@@ -3488,6 +3496,96 @@ def _extract_plate_via_groq_vision(
     return "", 0.0
 
 
+def _extract_plate_via_gpt_vision(
+    veh_crop_bgr: np.ndarray,
+    plate_crop_bgr: Optional[np.ndarray] = None,
+    camera_id: str = "",
+    norm_cx: float = 0.0,
+    norm_cy: float = 0.0,
+) -> Tuple[str, float]:
+    """Read a localized plate crop through the OpenAI Responses Vision API."""
+    global _OPENAI_LAST_CALL_TS, _OPENAI_COOLDOWN_UNTIL
+    api_key = get_openai_api_key()
+    if not api_key or veh_crop_bgr is None or veh_crop_bgr.size == 0:
+        return "", 0.0
+    if time.time() < _OPENAI_COOLDOWN_UNTIL:
+        return "", 0.0
+
+    with _OPENAI_CALL_LOCK:
+        now = time.time()
+        wait_s = max(0.0, (_OPENAI_LAST_CALL_TS + 0.5) - now)
+        if wait_s > 1.0:
+            return "", 0.0
+        _OPENAI_LAST_CALL_TS = now + wait_s
+    if wait_s:
+        time.sleep(wait_s)
+
+    try:
+        import base64
+        import httpx
+        target = plate_crop_bgr if plate_crop_bgr is not None and plate_crop_bgr.size else veh_crop_bgr
+        height, width = target.shape[:2]
+        if width < 240:
+            scale = min(5.0, 240.0 / max(1, width))
+            target = cv2.resize(target, (max(1, int(width * scale)), max(1, int(height * scale))), interpolation=cv2.INTER_LANCZOS4)
+        ok, encoded = cv2.imencode(".jpg", target, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        if not ok:
+            return "", 0.0
+        image_b64 = base64.b64encode(encoded.tobytes()).decode("ascii")
+        response = httpx.post(
+            "https://api.openai.com/v1/responses",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "model": get_openai_model(),
+                "store": False,
+                "max_output_tokens": 24,
+                "input": [{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Read the vehicle license plate. Reply with only its uppercase alphanumeric characters, with no spaces or punctuation. Reply NONE when the plate is not clearly readable.",
+                        },
+                        {
+                            "type": "input_image",
+                            "image_url": f"data:image/jpeg;base64,{image_b64}",
+                            "detail": "high",
+                        },
+                    ],
+                }],
+            },
+            timeout=8.0,
+        )
+        if response.status_code == 429:
+            retry_after = response.headers.get("retry-after", "15")
+            try:
+                delay = max(5.0, float(retry_after))
+            except ValueError:
+                delay = 15.0
+            _OPENAI_COOLDOWN_UNTIL = time.time() + delay
+            logger.warning("GPT Vision rate limited; pausing requests for %.1f seconds.", delay)
+            return "", 0.0
+        if response.status_code != 200:
+            logger.warning("GPT Vision request failed: model=%s status=%s", get_openai_model(), response.status_code)
+            return "", 0.0
+
+        payload = response.json()
+        output_text = str(payload.get("output_text", "") or "")
+        if not output_text:
+            for item in payload.get("output", []):
+                for content in item.get("content", []) if isinstance(item, dict) else []:
+                    if content.get("type") == "output_text":
+                        output_text += str(content.get("text", ""))
+        for token in re.findall(r"[A-Z0-9]{6,12}", output_text.upper()):
+            plate = sanitize_indian_plate(token)
+            if plate:
+                logger.info("⚡ [PRIMARY GPT Vision %s] Verified plate: %s", get_openai_model(), plate)
+                return plate, 0.70
+    except Exception as exc:
+        logger.debug("GPT Vision OCR notice: %s", exc)
+    return "", 0.0
+
+
 _CAMERA_SORT_TRACKERS: Dict[str, Dict[int, Dict[str, Any]]] = {}
 _NEXT_SORT_TRACK_ID: int = 1
 _SORT_LOCK = threading.Lock()
@@ -3773,10 +3871,10 @@ def _process_gemini_vehicle_crop_bg(
         if engine_mode != "local" and (not get_anpr_llm_quality_filter() or cloud_qualified):
             # Use the UI-selected cloud provider first. If it cannot read this
             # crop, try the other configured provider before local OCR.
-            provider_order = (
-                ("groq", "gemini")
-                if get_anpr_vision_provider() == "groq"
-                else ("gemini", "groq")
+            selected_provider = get_anpr_vision_provider()
+            provider_order = (selected_provider,) + tuple(
+                provider for provider in ("groq", "gemini", "gpt")
+                if provider != selected_provider
             )
             for provider in provider_order:
                 if provider == "groq" and get_groq_api_key():
@@ -3797,6 +3895,15 @@ def _process_gemini_vehicle_crop_bg(
                         norm_cy=norm_cy,
                     )
                     reader_name = "Gemini"
+                elif provider == "gpt" and get_openai_api_key():
+                    candidate, candidate_conf = _extract_plate_via_gpt_vision(
+                        veh_crop,
+                        plate_crop_bgr=plate_crop,
+                        camera_id=camera_id,
+                        norm_cx=norm_cx,
+                        norm_cy=norm_cy,
+                    )
+                    reader_name = "GPT"
                 if candidate:
                     break
         elif engine_mode != "local" and get_anpr_llm_quality_filter():
@@ -3954,6 +4061,7 @@ def _finish_high_res_ocr(track_key: Tuple[str, int], future) -> None:
                 0.0,
                 _GEMINI_COOLDOWN_UNTIL - time.time(),
                 _GROQ_COOLDOWN_UNTIL - time.time(),
+                _OPENAI_COOLDOWN_UNTIL - time.time(),
             )
             if cooldown_wait > 0.0:
                 jitter = (abs(hash(track_key[1])) % 5) * 0.35
