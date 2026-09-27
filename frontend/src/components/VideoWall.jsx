@@ -8,6 +8,12 @@ import {
   Cpu, Sparkles, Maximize2, Minimize2, ArrowLeft, Activity, ScanLine
 } from 'lucide-react'
 
+// The grid can contain 30 live decoders. Limit its background detector work
+// globally so canvas encoding and GPU inference never compete with playback.
+// The expanded inspector is intentionally outside this limit.
+const GRID_DETECT_MAX_IN_FLIGHT = 3
+let gridDetectRequestsInFlight = 0
+
 const CAMERA_CITY = {
   cam01: 'Ahmedabad', cam02: 'Ahmedabad', cam03: 'Ahmedabad',
   cam04: 'Ahmedabad', cam05: 'Gandhinagar', cam06: 'Junagadh',
@@ -70,6 +76,7 @@ export function RealTimeAICanvasPlayer({
   paused = false,
   customVideoSrc = '',
   highResCapture = false,
+  processingProfile = 'inspector',
   watchlistSet = null,
   onAlertTriggered = null,
 }) {
@@ -425,9 +432,10 @@ export function RealTimeAICanvasPlayer({
     let cancelled = false
     let nextTimer = null
     detectInFlightRef.current = false
-    const isHdPass = Boolean(highResCapture || customVideoSrc)
-    const capW = isHdPass ? 960 : 640
-    const capH = isHdPass ? 540 : 360
+    const isGridProfile = processingProfile === 'grid'
+    const isHdPass = !isGridProfile && Boolean(highResCapture || customVideoSrc)
+    const capW = isHdPass ? 960 : isGridProfile ? 480 : 640
+    const capH = isHdPass ? 540 : isGridProfile ? 270 : 360
     if (!offscreenRef.current || offscreenRef.current.width !== capW) {
       const off = document.createElement('canvas')
       off.width = capW
@@ -450,7 +458,11 @@ export function RealTimeAICanvasPlayer({
     const runYoloPass = () => {
       if (cancelled || paused || pauseDetection) return
       if (detectInFlightRef.current) {
-        scheduleNextPass(12)
+        scheduleNextPass(isGridProfile ? 110 : 12)
+        return
+      }
+      if (isGridProfile && gridDetectRequestsInFlight >= GRID_DETECT_MAX_IN_FLIGHT) {
+        scheduleNextPass(110)
         return
       }
       const isImgMode = useMjpegFallback && !customVideoSrc && !isWebcam
@@ -487,11 +499,20 @@ export function RealTimeAICanvasPlayer({
       }
 
       detectInFlightRef.current = true
+      let hasGridSlot = isGridProfile
+      if (hasGridSlot) gridDetectRequestsInFlight += 1
+      const releaseGridSlot = () => {
+        if (!hasGridSlot) return
+        hasGridSlot = false
+        gridDetectRequestsInFlight = Math.max(0, gridDetectRequestsInFlight - 1)
+      }
       try {
         // Keep a higher-detail copy of this exact frame for OCR crops. The detector
         // request remains small so inference and frame sampling stay responsive.
         const ocrFrame = ocrFrameCanvasRef.current || document.createElement('canvas')
-        const ocrW = Math.min(1920, Math.max(960, nativeW))
+        const ocrW = isGridProfile
+          ? Math.min(960, Math.max(640, nativeW))
+          : Math.min(1920, Math.max(960, nativeW))
         const ocrH = Math.round(ocrW * (nativeH / Math.max(1, nativeW)))
         if (ocrFrame.width !== ocrW || ocrFrame.height !== ocrH) {
           ocrFrame.width = ocrW
@@ -504,6 +525,7 @@ export function RealTimeAICanvasPlayer({
         offCanvas.toBlob(
           async (blob) => {
             if (!blob || cancelled || paused || pauseDetection) {
+              releaseGridSlot()
               detectInFlightRef.current = false
               return
             }
@@ -560,6 +582,8 @@ export function RealTimeAICanvasPlayer({
                       ty2: t.y2 * ch,
                       vx: (t.vx || 0) * cw,
                       vy: (t.vy || 0) * ch,
+                      motion_speed: Number(t.motion_speed || 0),
+                      motion_stable: t.motion_stable !== false,
                       norm_x1: t.x1,
                       norm_y1: t.y1,
                       norm_x2: t.x2,
@@ -607,11 +631,21 @@ export function RealTimeAICanvasPlayer({
                       trackState.lastSeen = nowForOcr
                       ocrTrackLastSubmitRef.current.set(trackKey, trackState)
 
-                      // Ignore one-frame noise and small distant boxes; wait for a
-                      // stable, large enough vehicle crop before spending an OCR call.
+                      // A direction-stable fast vehicle gets an earlier capture so it
+                      // is not lost before a fourth observation. Ordinary traffic
+                      // retains the existing four-hit quality gate.
                       const vehicleW = (det.norm_x2 - det.norm_x1) * ocrSource.width
                       const vehicleH = (det.norm_y2 - det.norm_y1) * ocrSource.height
-                      if (trackState.hits < 4 || (det.conf || 0) < 55 || vehicleW < 88 || vehicleH < 48) continue
+                      const fastStableTrack = det.motion_stable && det.motion_speed >= 0.012
+                      const requiredHits = fastStableTrack ? 2 : 4
+                      const minimumConfidence = fastStableTrack ? 60 : 55
+                      const minimumVehicleWidth = fastStableTrack ? 104 : 88
+                      if (
+                        trackState.hits < requiredHits
+                        || (det.conf || 0) < minimumConfidence
+                        || vehicleW < minimumVehicleWidth
+                        || vehicleH < 48
+                      ) continue
                       // Leave YOLO's live detection cadence unchanged, but submit
                       // at most two clear vehicle crops per camera each second.
                       // One upload per track prevents repeated frames of the same car.
@@ -921,6 +955,8 @@ export function RealTimeAICanvasPlayer({
                         ty2: det.ty2,
                         vx: (det.tx1 - old.tx1) * 0.12,
                         vy: (det.ty1 - old.ty1) * 0.12,
+                        motion_speed: det.motion_speed,
+                        motion_stable: det.motion_stable,
                         style: det.conf >= (old.conf || 0) - 5 ? det.style : old.style,
                         vehicle_type: det.conf >= (old.conf || 0) - 5 ? det.vehicle_type : old.vehicle_type,
                         conf: det.conf,
@@ -942,6 +978,8 @@ export function RealTimeAICanvasPlayer({
                         ty2: det.ty2,
                         vx: (det.vx || 0) * cw * 0.15,
                         vy: (det.vy || 0) * ch * 0.15,
+                        motion_speed: det.motion_speed,
+                        motion_stable: det.motion_stable,
                         style: det.style,
                         vehicle_type: det.vehicle_type,
                         conf: det.conf,
@@ -975,10 +1013,12 @@ export function RealTimeAICanvasPlayer({
             } catch (e) {
               // Ignore transient fetch errors
             } finally {
+              releaseGridSlot()
               detectInFlightRef.current = false
               if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
-                // FIXED: 25ms continuous loop (~35 FPS tracking) for ultra-low latency detection
-                scheduleNextPass(12)
+                // Grid overview samples at a controlled rate; the focused
+                // inspector keeps ultra-low-latency tracking and OCR capture.
+                scheduleNextPass(isGridProfile ? 120 : 12)
               }
             }
 
@@ -987,9 +1027,10 @@ export function RealTimeAICanvasPlayer({
           0.76
         )
       } catch (e) {
+        releaseGridSlot()
         detectInFlightRef.current = false
         if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
-          scheduleNextPass(15)
+          scheduleNextPass(isGridProfile ? 130 : 15)
         }
       }
     }
@@ -1005,12 +1046,12 @@ export function RealTimeAICanvasPlayer({
         abortControllerRef.current = null
       }
     }
-  }, [cameraId, isWebcam, useMjpegFallback, paused, pauseDetection, customVideoSrc, highResCapture])
+  }, [cameraId, isWebcam, useMjpegFallback, paused, pauseDetection, customVideoSrc, highResCapture, processingProfile])
 
   // 3. 60 FPS Tactical HUD & YOLOv8 Vehicle Bounding Box Overlay (Vehicle Type & Confidence only — no number plates on overlay)
   useEffect(() => {
     const canvas = canvasRef.current
-    if (paused) {
+    if (paused || !showAI) {
       if (canvas) {
         const ctx = canvas.getContext('2d')
         ctx.clearRect(0, 0, canvas.width, canvas.height)
@@ -1251,7 +1292,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [singleFeedOnly, setSingleFeedOnly] = useState(false)
   const [singleFeedCamId, setSingleFeedCamId] = useState('cam-live')
   const [allFeedsStopped, setAllFeedsStopped] = useState(false)
-  const [feedMode, setFeedMode] = useState('ai')
+  // The full wall prioritizes responsive live playback. Select AI Detection
+  // HUD when live tracking and ANPR processing are needed.
+  const [feedMode, setFeedMode] = useState('live')
   const [currentPage, setCurrentPage] = useState(1)
   const [pageSize, setPageSize] = useState(8)
   const lastCaptureTimeRef = useRef(0)
@@ -2991,10 +3034,11 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                   showAI={feedMode === 'ai'}
                   events={inspectedBackendEvents}
                   paused={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id)}
-                  pauseDetection={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id)}
+                  pauseDetection={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id) || feedMode !== 'ai'}
                   onRealTimeDetections={handleInspectorDetections}
                   customVideoSrc={getCustomVideoUrlForCamera(inspectedCam.camera_id)}
                   highResCapture={true}
+                  processingProfile="inspector"
                   watchlistSet={watchlistSet}
                   onAlertTriggered={onAlertTriggered}
                   className="cctv-feed-img"
@@ -3387,9 +3431,10 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                         showAI={feedMode === 'ai'}
                         events={events}
                         paused={!isStreaming}
-                        pauseDetection={!isStreaming}
+                        pauseDetection={!isStreaming || feedMode !== 'ai'}
                         customVideoSrc={customSrc}
-                        highResCapture={true}
+                        highResCapture={false}
+                        processingProfile="grid"
                         watchlistSet={watchlistSet}
                         onAlertTriggered={onAlertTriggered}
                         className="cctv-feed-img"

@@ -3799,8 +3799,19 @@ def _match_or_create_sort_track(
             iou = inter / max(0.0001, area_a + area_b - inter)
             dist = math.hypot(ncx - pred_cx, ncy - pred_cy)
 
-            if iou >= 0.15 or dist <= max(0.10, nw * 0.85):
-                match_metric = iou * 2.0 + max(0.0, 0.18 - dist) * 4.0
+            # Fast vehicles can travel farther between two browser detections.
+            # Expand the match radius from the track's measured velocity, while
+            # rejecting a meaningful reversal so adjacent traffic cannot pull a
+            # green box into the wrong lane or direction.
+            speed = math.hypot(trk.get("vx", 0.0), trk.get("vy", 0.0))
+            motion_x = ncx - trk["cx"]
+            motion_y = ncy - trk["cy"]
+            motion_dot = motion_x * trk.get("vx", 0.0) + motion_y * trk.get("vy", 0.0)
+            match_radius = max(0.10, min(0.22, nw * 0.95 + speed * 2.6))
+            direction_reversed = speed > 0.012 and motion_dot < -0.00010 and dist > max(nw, nh) * 0.45
+
+            if not direction_reversed and (iou >= 0.12 or dist <= match_radius):
+                match_metric = iou * 2.2 + max(0.0, match_radius - dist) * 4.0
                 if match_metric > best_score:
                     best_score = match_metric
                     best_tid = tid
@@ -3808,14 +3819,29 @@ def _match_or_create_sort_track(
         if best_tid is not None:
             trk = cam_map[best_tid]
             matched_ids_this_frame.add(best_tid)
-            # Mild exponential smoothing (alpha=0.72) damps YOLO ±5-10px noise without trailing lag
-            alpha = 0.72
+            # Use the centres for velocity. The older implementation subtracted
+            # the previous centre from the new left edge, which could report a
+            # false reverse movement on wide or fast vehicles.
+            previous_cx, previous_cy = trk["cx"], trk["cy"]
+            previous_vx, previous_vy = trk.get("vx", 0.0), trk.get("vy", 0.0)
+            measured_vx, measured_vy = ncx - previous_cx, ncy - previous_cy
+            measured_speed = math.hypot(measured_vx, measured_vy)
+            previous_speed = math.hypot(previous_vx, previous_vy)
+            trk["motion_stable"] = bool(
+                previous_speed < 0.006
+                or measured_speed < 0.006
+                or (measured_vx * previous_vx + measured_vy * previous_vy) >= -0.00004
+            )
+
+            # A higher alpha keeps the visual box close to the current detection
+            # without generating motion that was not observed by YOLO.
+            alpha = 0.84
             trk["x1"] = trk["x1"] + (nx1 - trk["x1"]) * alpha
             trk["y1"] = trk["y1"] + (ny1 - trk["y1"]) * alpha
             trk["x2"] = trk["x2"] + (nx2 - trk["x2"]) * alpha
             trk["y2"] = trk["y2"] + (ny2 - trk["y2"]) * alpha
-            trk["vx"] = (nx1 - trk["cx"]) * 0.40 + trk["vx"] * 0.60
-            trk["vy"] = (ny1 - trk["cy"]) * 0.40 + trk["vy"] * 0.60
+            trk["vx"] = measured_vx * 0.72 + previous_vx * 0.28
+            trk["vy"] = measured_vy * 0.72 + previous_vy * 0.28
             trk["cx"] = (trk["x1"] + trk["x2"]) * 0.5
             trk["cy"] = (trk["y1"] + trk["y2"]) * 0.5
             if conf >= trk.get("conf", 0.0) - 0.08:
@@ -3841,6 +3867,7 @@ def _match_or_create_sort_track(
             "cy": ncy,
             "vx": 0.0,
             "vy": 0.0,
+            "motion_stable": True,
             "style": display_style,
             "vehicle_type": style_key,
             "color": hex_color,
@@ -4631,6 +4658,8 @@ def detect_vehicles_on_frame_bytes(
             "y2": round(max(0.0, min(1.0, sort_trk["y2"])), 4),
             "vx": round(sort_trk["vx"], 4),
             "vy": round(sort_trk["vy"], 4),
+            "motion_speed": round(math.hypot(sort_trk["vx"], sort_trk["vy"]), 4),
+            "motion_stable": bool(sort_trk.get("motion_stable", True)),
             "cx": norm_cx,
             "cy": norm_cy,
             "style": sort_trk["style"],
@@ -4668,6 +4697,8 @@ def detect_vehicles_on_frame_bytes(
                     "y2": round(cy2, 4),
                     "vx": round(sort_trk["vx"], 4),
                     "vy": round(sort_trk["vy"], 4),
+                    "motion_speed": round(math.hypot(sort_trk["vx"], sort_trk["vy"]), 4),
+                    "motion_stable": bool(sort_trk.get("motion_stable", True)),
                     "cx": sort_trk["cx"],
                     "cy": sort_trk["cy"],
                     "style": sort_trk["style"],
