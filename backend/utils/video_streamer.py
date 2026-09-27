@@ -3937,23 +3937,6 @@ def _process_gemini_vehicle_crop_bg(
             plate_crop = veh_crop[int(ch * 0.40):, :]
             plate_source = "vehicle"
 
-        # Archive the same tightly localised vehicle and plate crop that Gemini
-        # will receive. This happens before the API call, so Camera Captures is
-        # never held up by an API delay, quota cooldown, or unreadable plate.
-        _save_vehicle_capture_to_camera_folder(
-            camera_id=camera_id,
-            veh_crop=veh_crop,
-            plate_crop=plate_crop,
-            style_key=style_key,
-            display_style=display_style,
-            conf=conf,
-            norm_cx=norm_cx,
-            norm_cy=norm_cy,
-            decoded_plate="",
-            is_custom_feed=is_custom_feed,
-            track_id=track_id,
-        )
-
         # The high-resolution browser pipeline must respect the selected ANPR
         # engine. In Local AI mode, do not make any network vision request:
         # FastPlateOCR/RapidOCR below are the only readers for this capture.
@@ -3993,6 +3976,33 @@ def _process_gemini_vehicle_crop_bg(
                 )
             else:
                 quality_reason = f"{quality_reason}; browser fallback: {browser_reason}"
+
+        # A detector can return a headlamp, logo, or grille as its highest-score
+        # box. When that box fails qualification, make a separate visual search
+        # through the lower vehicle area before rejecting an otherwise readable
+        # vehicle. This localises only; the cloud reader remains the OCR source.
+        if not cloud_qualified and ch >= 28 and cw >= 40:
+            try:
+                search_zone = veh_crop[int(ch * 0.18):, :]
+                for cv2_crop in localize_plate_subregion_cv2(search_zone)[:3]:
+                    cv2_qualified, cv2_reason = _is_cloud_ocr_candidate(cv2_crop, "cv2")
+                    if not cv2_qualified:
+                        continue
+                    rejected_reason = quality_reason
+                    plate_crop = cv2_crop
+                    plate_source = "cv2"
+                    plate_detector_confidence = 0.0
+                    cloud_qualified = True
+                    quality_reason = "qualified visual-localizer fallback"
+                    logger.info(
+                        "Cloud OCR visual-localizer fallback selected for %s track %s after %s.",
+                        camera_id,
+                        track_id,
+                        rejected_reason,
+                    )
+                    break
+            except Exception:
+                pass
 
         if engine_mode != "local" and (not get_anpr_llm_quality_filter() or cloud_qualified):
             ph, pw = plate_crop.shape[:2]
