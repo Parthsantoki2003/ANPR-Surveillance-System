@@ -432,7 +432,7 @@ export function RealTimeAICanvasPlayer({
     const runYoloPass = () => {
       if (cancelled || paused || pauseDetection) return
       if (detectInFlightRef.current) {
-        scheduleNextPass(25)
+        scheduleNextPass(12)
         return
       }
       const isImgMode = useMjpegFallback && !customVideoSrc && !isWebcam
@@ -759,7 +759,7 @@ export function RealTimeAICanvasPlayer({
                         vehicle_type: det.conf >= (old.conf || 0) - 5 ? det.vehicle_type : old.vehicle_type,
                         conf: det.conf,
                         color: det.conf >= (old.conf || 0) - 5 ? det.color : old.color,
-                        track_ttl: 3,
+                        track_ttl: 4,
                         plate_text: finalPlate,
                         is_threat: Boolean(det.is_threat || old.is_threat || (finalPlate && watchlistSetRef.current?.has(finalPlate.replace(/[^A-Z0-9]/g, '')))),
                       })
@@ -811,18 +811,19 @@ export function RealTimeAICanvasPlayer({
             } finally {
               detectInFlightRef.current = false
               if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
-                scheduleNextPass(highResCapture ? 45 : 180)
+                // FIXED: 25ms continuous loop (~35 FPS tracking) for ultra-low latency detection
+                scheduleNextPass(12)
               }
             }
 
           },
           'image/jpeg',
-          isHdPass ? 0.88 : 0.82
+          0.76
         )
       } catch (e) {
         detectInFlightRef.current = false
         if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
-          scheduleNextPass(150)
+          scheduleNextPass(15)
         }
       }
     }
@@ -869,28 +870,41 @@ export function RealTimeAICanvasPlayer({
       const activeTracks = tracksRef.current
       const wlSet = watchlistSetRef.current
       activeTracks.forEach((trk) => {
-        // Smooth interpolation toward target (no velocity forward-projection — it accumulates drift)
-        const lerp = 0.38
-        trk.x1 = Math.abs(trk.tx1 - trk.x1) < 0.5 ? trk.tx1 : trk.x1 + (trk.tx1 - trk.x1) * lerp
-        trk.y1 = Math.abs(trk.ty1 - trk.y1) < 0.5 ? trk.ty1 : trk.y1 + (trk.ty1 - trk.y1) * lerp
-        trk.x2 = Math.abs(trk.tx2 - trk.x2) < 0.5 ? trk.tx2 : trk.x2 + (trk.tx2 - trk.x2) * lerp
-        trk.y2 = Math.abs(trk.ty2 - trk.y2) < 0.5 ? trk.ty2 : trk.y2 + (trk.ty2 - trk.y2) * lerp
+        // Snappy zero-lag interpolation toward real ground-truth detected target (no velocity distortion)
+        if (!Number.isFinite(trk.x1) || Math.abs(trk.tx1 - trk.x1) > cw * 0.25) {
+          trk.x1 = trk.tx1
+          trk.y1 = trk.ty1
+          trk.x2 = trk.tx2
+          trk.y2 = trk.ty2
+        } else {
+          const dist = Math.hypot(trk.tx1 - trk.x1, trk.ty1 - trk.y1)
+          const lerp = dist > 16 ? 0.94 : 0.88
+          trk.x1 = Math.abs(trk.tx1 - trk.x1) < 0.5 ? trk.tx1 : trk.x1 + (trk.tx1 - trk.x1) * lerp
+          trk.y1 = Math.abs(trk.ty1 - trk.y1) < 0.5 ? trk.ty1 : trk.y1 + (trk.ty1 - trk.y1) * lerp
+          trk.x2 = Math.abs(trk.tx2 - trk.x2) < 0.5 ? trk.tx2 : trk.x2 + (trk.tx2 - trk.x2) * lerp
+          trk.y2 = Math.abs(trk.ty2 - trk.y2) < 0.5 ? trk.ty2 : trk.y2 + (trk.ty2 - trk.y2) * lerp
+        }
 
         const { x1, y1, x2, y2, style, conf } = trk
         const bw = x2 - x1
         const bh = y2 - y1
         const normP = String(trk.plate_text || '').replace(/[^A-Z0-9]/g, '').toUpperCase()
+        const hasPlate = Boolean(normP && normP.length >= 4)
         const inWl = Boolean(wlSet && normP && wlSet.has(normP))
         const isThreat = Boolean(trk.is_threat || inWl)
-        const boxColor = isThreat ? '#ef4444' : trk.color
+
+        // Professional ANPR Color Scheme:
+        // Threat/Watchlist -> Red (#ef4444)
+        // Detected Vehicle -> Tactical Emerald Green (#10b981)
+        const boxColor = isThreat ? '#ef4444' : '#10b981'
 
         // Main vehicle bounding box
         ctx.strokeStyle = boxColor
-        ctx.lineWidth = isThreat ? 2.6 : 2.0
+        ctx.lineWidth = isThreat ? 2.8 : 2.2
         ctx.strokeRect(x1, y1, bw, bh)
 
-        // Corner brackets (`visualize.py` draw_border style)
-        const blen = Math.min(14, Math.max(5, bw * 0.22), Math.max(5, bh * 0.22))
+        // Corner brackets (Tactical HUD style)
+        const blen = Math.min(16, Math.max(6, bw * 0.22), Math.max(6, bh * 0.22))
         ctx.strokeStyle = isThreat ? '#ff0000' : '#ffffff'
         ctx.lineWidth = 2.4
         ctx.beginPath()
@@ -900,20 +914,22 @@ export function RealTimeAICanvasPlayer({
         ctx.moveTo(x2 - blen, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - blen)
         ctx.stroke()
 
-        // Vehicle Type + Confidence Badge ONLY (number plates are deliberately NOT rendered on the video overlay)
-        const label = `${isThreat ? '🚨 ' : ''}[${style} ${conf}%]`
+        // Clean Vehicle Classification Badge (number plates are kept in the verified log & sidebar, not on moving video boxes)
+        const label = isThreat ? `🚨 WATCHLIST [${style} ${conf}%]` : `[${style} ${conf}%]`
+
         ctx.font = 'bold 11px "JetBrains Mono", monospace'
         const textWidth = ctx.measureText(label).width
-        const tagY = Math.max(16, y1 - 4)
+        const tagY = Math.max(18, y1 - 5)
+        const tagHeight = 18
 
-        ctx.fillStyle = isThreat ? 'rgba(153, 27, 27, 0.94)' : 'rgba(10, 14, 24, 0.90)'
-        ctx.fillRect(x1, tagY - 14, textWidth + 10, 16)
+        ctx.fillStyle = isThreat ? 'rgba(185, 28, 28, 0.95)' : 'rgba(6, 78, 59, 0.95)'
+        ctx.fillRect(x1, tagY - tagHeight, textWidth + 12, tagHeight)
         ctx.strokeStyle = boxColor
-        ctx.lineWidth = 1
-        ctx.strokeRect(x1, tagY - 14, textWidth + 10, 16)
+        ctx.lineWidth = 1.2
+        ctx.strokeRect(x1, tagY - tagHeight, textWidth + 12, tagHeight)
 
-        ctx.fillStyle = isThreat ? '#ffffff' : boxColor
-        ctx.fillText(label, x1 + 5, tagY - 2)
+        ctx.fillStyle = '#ffffff'
+        ctx.fillText(label, x1 + 6, tagY - 4)
       })
     }
 
@@ -3094,9 +3110,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                         showAI={feedMode === 'ai'}
                         events={events}
                         paused={!isStreaming}
-                        pauseDetection={!isStreaming || Boolean(inspectedCamId)}
+                        pauseDetection={!isStreaming}
                         customVideoSrc={customSrc}
-                        highResCapture={false}
+                        highResCapture={true}
                         watchlistSet={watchlistSet}
                         onAlertTriggered={onAlertTriggered}
                         className="cctv-feed-img"

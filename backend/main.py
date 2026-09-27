@@ -21,8 +21,7 @@ from models.database import Base
 from models.schemas import (
     CameraCreate,
     CameraResponse,
-    PlateEventCreate,
-    PlateEventResponse,
+    # REMOVED: PlateEventCreate, PlateEventResponse — only used by /api/ingest (deleted)
     WatchlistEntry,
     WatchlistResponse,
     AlertResponse,
@@ -31,9 +30,9 @@ from models.schemas import (
     LiveSourceSettingsUpdate,
 )
 from utils.database import Database
-from utils.kafka_producer import KafkaProducer
+# REMOVED: KafkaProducer — Kafka only fed /api/ingest which is removed (agent pipeline was dead)
 from utils.redis_cache import RedisCache
-from utils.agents import agent_supervisor
+# REMOVED: agent_supervisor — agents.py deleted; LangGraph 5-agent graph was duplicate of inline _persist_sighting_to_db
 from utils.video_streamer import (
     generate_camera_mjpeg,
     get_live_camera_sightings,
@@ -48,7 +47,7 @@ from utils.video_streamer import (
     check_and_alert_existing_sightings_for_plate,
     get_vehicle_model,
     get_plate_model,
-    get_ocr_reader,
+    # REMOVED: get_ocr_reader — EasyOCR not in active OCR path (FastPlateOCR + RapidOCR used instead)
     detect_vehicles_on_frame_bytes,
     CAPTURED_VEHICLES_ROOT,
     CUSTOM_CAPTURED_VEHICLES_ROOT,
@@ -83,7 +82,7 @@ logger = logging.getLogger("sentinel.api")
 
 # Global dependencies
 db: Optional[Database] = None
-kafka_producer: Optional[KafkaProducer] = None
+# REMOVED: kafka_producer — Kafka removed from active pipeline
 redis_cache: Optional[RedisCache] = None
 alert_queue: asyncio.Queue = asyncio.Queue()
 
@@ -92,11 +91,11 @@ DATABASE_URL = os.getenv(
     "postgresql+asyncpg://sentinel_user:sentinel_pass@localhost:5432/sentinel"
 )
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+# REMOVED: KAFKA_BOOTSTRAP — Kafka removed from active pipeline
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global db, kafka_producer, redis_cache
+    global db, redis_cache
     logger.info("🛰️ Initializing Sentinel ANPR Backend...")
 
     # Database setup with local fallback if PostgreSQL container is offline
@@ -140,16 +139,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Notice loading initial watchlist to Redis: {e}")
 
-    # Initialize Kafka
-    kafka_producer = KafkaProducer(KAFKA_BOOTSTRAP)
-    await kafka_producer.start()
+    # REMOVED: Kafka initialization — Kafka only fed /api/ingest which is removed
 
     # Preload & Warm up Deep Learning AI models on startup to eliminate cold-start latency
     try:
         from utils.video_streamer import warmup_cuda_models
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, warmup_cuda_models)
-        logger.info("🧠 Preloaded & warmed up YOLOv8 + License Plate Detector + FastPlateOCR (CCT-XS) + PP-OCRv4 + EasyOCR on GPU.")
+        logger.info("🧠 Preloaded & warmed up YOLOv8 + License Plate Detector + FastPlateOCR (CCT-XS) + PP-OCRv4 on GPU.")
     except Exception as e:
         logger.warning(f"AI model preload notice: {e}")
 
@@ -180,25 +177,19 @@ async def lifespan(app: FastAPI):
     # Wire video streamer with persistent database and live alert queue
     set_streamer_dependencies(db, alert_queue)
 
-    # Launch continuous background grid vehicle classification worker
-    try:
-        from utils.video_streamer import run_grid_inference_loop
-        asyncio.create_task(run_grid_inference_loop())
-        logger.info("🚗 Background grid vehicle classifier active.")
-    except Exception as ge:
-        logger.warning(f"Could not start grid classifier worker: {ge}")
+    # REMOVED: run_grid_inference_loop background task — function was a no-op stub sleeping 3600s
 
     logger.info("✅ Sentinel ANPR Backend started successfully.")
     yield
 
     # Teardown
     logger.info("Shutting down Sentinel backend...")
-    if kafka_producer:
-        await kafka_producer.close()
+    # REMOVED: kafka_producer.close() — Kafka removed from active pipeline
     if redis_cache:
         await redis_cache.close()
     await engine.dispose()
     logger.info("Shutdown complete.")
+
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -273,23 +264,10 @@ async def update_camera_location(camera_id: str, payload: dict):
     logger.info(f"📍 Updated GPS location for [{camera_id}]: lat={lat}, lng={lng}")
     return updated
 
-@app.get("/api/settings/live-source", tags=["Settings"])
-async def get_live_source_settings():
-    """Returns current live camera configuration, credentials status, and Groq Vision AI settings."""
-    masked_pw = ("*" * len(STREAM_CONFIG.get("sentinel_password", ""))) if STREAM_CONFIG.get("sentinel_password") else ""
-    g_key = get_groq_api_key()
-    return {
-        "mode": STREAM_CONFIG.get("mode", "auto"),
-        "sentinel_email": STREAM_CONFIG.get("sentinel_email", ""),
-        "sentinel_password_configured": bool(STREAM_CONFIG.get("sentinel_password") and STREAM_CONFIG.get("sentinel_password") != "secret"),
-        "sentinel_password_masked": masked_pw,
-        "sentinel_ip": STREAM_CONFIG.get("sentinel_ip", "103.250.160.189"),
-        "sentinel_port": STREAM_CONFIG.get("sentinel_port", "8554"),
-        "custom_rtsp_url": STREAM_CONFIG.get("custom_rtsp_url", ""),
-        "groq_api_key": g_key,
-        "groq_enabled": bool(g_key),
-        "groq_model": "qwen/qwen3.8-27b",
-    }
+# REMOVED: First /api/settings/live-source GET endpoint — was silently shadowed by FastAPI because
+# a second, more complete version existed at line ~841. FastAPI registers only the FIRST route
+# for a given path. The first one lacked anpr_engine_mode and local_ai_models. Removing to
+# expose the canonical second definition. (Bug fix for broken ANPR mode settings.)
 
 @app.post("/api/settings/live-source", tags=["Settings"])
 async def update_live_source_settings(payload: LiveSourceSettingsUpdate, groq_api_key: Optional[str] = None):
@@ -392,7 +370,8 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
 
 
 import concurrent.futures
-_DETECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="FastDetect")
+# Scale to 6 workers to process multiple camera streams simultaneously without queue latency
+_DETECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="FastDetect")
 
 
 @app.post("/api/cameras/{camera_id}/detect", tags=["Cameras"])
@@ -626,61 +605,10 @@ async def get_recent_sightings(limit: int = 50):
     return clean_live[:limit]
 
 # ==============================================================================
-# INGESTION & ANPR EVENT PIPELINE
-# ==============================================================================
-
-@app.post("/api/ingest", tags=["Ingest"])
-async def ingest_plate_event(event: PlateEventCreate, background_tasks: BackgroundTasks):
-    """
-    Main entrypoint for video pipeline detections (OpenCV / DeepStream).
-    Persists sighting, updates vehicle route timeline, pushes to Kafka,
-    and invokes LangGraph agent supervisor in background.
-    """
-    detected_at = datetime.now(timezone.utc)
-    
-    # 1. Store event in DB
-    db_event = await db.create_anpr_event(event)
-
-    # 2. Update vehicle route history
-    await db.record_vehicle_sighting(
-        plate_number=event.plate_number,
-        camera_id=event.camera_id,
-        pts_ms=event.pts_ms,
-        detected_at=detected_at,
-    )
-
-    # 3. Publish to Kafka event stream
-    payload = {
-        "event_id": str(db_event.id),
-        "camera_id": event.camera_id,
-        "plate_number": event.plate_number,
-        "confidence": event.confidence,
-        "vehicle_type": event.vehicle_type,
-        "pts_ms": event.pts_ms,
-        "detected_at": detected_at.isoformat(),
-    }
-    await kafka_producer.publish(topic="anpr-events", value=payload)
-
-    # 4. Invoke Agent Supervisor asynchronously
-    background_tasks.add_task(
-        agent_supervisor,
-        event_id=str(db_event.id),
-        camera_id=event.camera_id,
-        plate_number=event.plate_number,
-        pts_ms=event.pts_ms,
-        confidence=event.confidence,
-        vehicle_type=event.vehicle_type,
-        db=db,
-        redis_cache=redis_cache,
-        alert_queue=alert_queue,
-    )
-
-    return {
-        "status": "accepted",
-        "event_id": str(db_event.id),
-        "plate_number": event.plate_number,
-        "timestamp": detected_at.isoformat(),
-    }
+# REMOVED: /api/ingest POST endpoint — was the only consumer of Kafka and agent_supervisor.
+# The video pipeline calls _persist_sighting_to_db directly in video_streamer.py.
+# This endpoint was not called by any active code path; removing eliminates the entire
+# Kafka→LangGraph agent graph dependency (5 agents rebuilt per detection, 390 lines deleted).
 
 # ==============================================================================
 # REAL-TIME ALERTS & SSE STREAMING
@@ -909,10 +837,11 @@ async def update_live_source_settings(
 
 @app.get("/api/health", response_model=HealthResponse, tags=["System"])
 async def health_check():
-    """System health check verifying database, cache, and streaming brokers."""
+    """System health check verifying database, cache, and ANPR models."""
     db_healthy = await db.health_check()
     redis_healthy = await redis_cache.ping()
-    kafka_healthy = kafka_producer.is_healthy()
+    # REMOVED: kafka_healthy — Kafka removed from active pipeline
+    anpr_model_ready = get_vehicle_model() is not None
 
     overall_status = "healthy" if db_healthy else "degraded"
     return HealthResponse(
@@ -921,7 +850,7 @@ async def health_check():
         services={
             "database": db_healthy,
             "redis": redis_healthy,
-            "kafka": kafka_healthy,
+            "anpr_model": anpr_model_ready,
         }
     )
 

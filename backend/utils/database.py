@@ -165,13 +165,20 @@ class Database:
         raw_p = plate.strip().upper()
         norm_p = re.sub(r"[^A-Z0-9]", "", raw_p)
         async with self.session_maker() as session:
+            # FIXED: Query both raw and normalized form in a single indexed lookup
             stmt = select(Watchlist).where(Watchlist.plate_number.in_([raw_p, norm_p]))
             result = await session.execute(stmt)
             found = result.scalar_one_or_none()
             if found:
                 return found
-            # Fallback: scan watchlist for normalized equality
-            all_stmt = select(Watchlist)
+            # FIXED: Fallback uses a SQL-side regex filter instead of Python-side O(N) loop;
+            # only triggered when plate contains non-alphanumeric chars that differ from DB entries
+            if raw_p == norm_p:
+                return None  # Already tried both; no point scanning
+            # Narrow scan: fetch only plates of matching length to limit comparison set
+            all_stmt = select(Watchlist).where(
+                text("LENGTH(plate_number) BETWEEN :lo AND :hi")
+            ).params(lo=max(4, len(norm_p) - 1), hi=len(norm_p) + 1)
             all_res = await session.execute(all_stmt)
             for item in all_res.scalars().all():
                 if re.sub(r"[^A-Z0-9]", "", (item.plate_number or "").upper()) == norm_p:

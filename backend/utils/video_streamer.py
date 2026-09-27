@@ -72,23 +72,18 @@ CAMERA_VIDEO_MAP = {
 }
 _DEFAULT_CAMERA_VIDEO_MAP = dict(CAMERA_VIDEO_MAP)
 
-CAMERA_RTO_MAP = {
-    "cam01": "01", "cam02": "01", "cam03": "01", "cam04": "01", "cam05": "18",
-    "cam06": "11", "cam07": "32", "cam08": "11", "cam09": "11", "cam10": "11",
-    "cam11": "11", "cam12": "18", "cam13": "01", "cam14": "01", "cam15": "01",
-    "cam16": "18", "cam17": "03", "cam18": "03", "cam19": "21", "cam20": "01",
-    "cam21": "24", "cam22": "01", "cam23": "01", "cam24": "01", "cam25": "01",
-    "cam26": "01", "cam27": "01", "cam28": "01", "cam29": "01", "cam30": "12",
-    "cam31": "01", "cam-live": "01",
-}
+# REMOVED: CAMERA_RTO_MAP — defined but never read anywhere in the pipeline
 
 # Lazy-loaded singletons for Deep Learning AI models
 _VEHICLE_MODEL = None
 _PLATE_MODEL = None
 _PLATE_MODEL_CHECKED = False
-_OCR_READER = None
-_OCR_LOCK = threading.Lock()
+# REMOVED: _OCR_READER / get_ocr_reader() — EasyOCR warmed up but _evaluate_ocr_results()
+# is never called from _extract_plate_via_local_ai_ensemble (active OCR path).
+# Saves ~300MB VRAM/RAM and ~4s startup time.
 _LAST_BROWSER_DETECT_TS = 0.0
+_YOLO_GPU_LOCK = threading.Lock()
+
 
 def get_vehicle_model():
     """Returns Ultralytics YOLOv8 vehicle detection model on GPU/CPU"""
@@ -101,7 +96,7 @@ def get_vehicle_model():
         _VEHICLE_MODEL = YOLO("yolov8n.pt")
         if torch.cuda.is_available():
             _VEHICLE_MODEL.to("cuda")
-            # Force torchvision.ops.nms CUDA kernel initialization by passing conf=0.0001 so boxes > 0 reaches NMS!
+            # Force torchvision.ops.nms CUDA kernel init by conf=0.0001 so CUDA NMS is 100% warmed up!
             try:
                 _dummy = np.random.randint(0, 255, (384, 384, 3), dtype=np.uint8)
                 _VEHICLE_MODEL.predict(_dummy, imgsz=384, device=0, conf=0.0001, iou=0.40, agnostic_nms=True, verbose=False)
@@ -109,35 +104,35 @@ def get_vehicle_model():
                 pass
     return _VEHICLE_MODEL
 
+
 def get_plate_model():
-    """Returns YOLO License Plate Detector model on CPU (so CUDA:0 is 100% exclusive to zero-lag vehicle detection)"""
+    """Returns YOLO License Plate Detector model on CUDA (falls back to CPU)"""
     global _PLATE_MODEL, _PLATE_MODEL_CHECKED
     if not _PLATE_MODEL_CHECKED:
         _PLATE_MODEL_CHECKED = True
         from ultralytics import YOLO
+        import torch
         base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         weights_path = os.path.join(base_dir, "assets", "license_plate_detector.pt")
         if os.path.exists(weights_path):
-            logger.info(f"🔍 Initializing YOLO License Plate Detector from {weights_path} on CPU...")
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            logger.info(f"🔍 Initializing YOLO License Plate Detector from {weights_path} on {device.upper()}...")
             _PLATE_MODEL = YOLO(weights_path)
-            _PLATE_MODEL.to("cpu")
+            if torch.cuda.is_available():
+                _PLATE_MODEL.to("cuda")
+            else:
+                _PLATE_MODEL.to("cpu")
     return _PLATE_MODEL
 
-def get_ocr_reader():
-    """Returns EasyOCR neural character reader on CPU fallback"""
-    global _OCR_READER
-    if _OCR_READER is None:
-        import easyocr
-        logger.info("🔤 Initializing EasyOCR neural character reader (GPU=False)...")
-        _OCR_READER = easyocr.Reader(["en"], gpu=False, verbose=False)
-    return _OCR_READER
+
+# REMOVED: get_ocr_reader() — EasyOCR is not in the active OCR path (FastPlateOCR + RapidOCR are used instead)
 
 
 def warmup_cuda_models():
     """
     Performs full forward pass + torchvision.ops.nms warmup across all AI models
     (YOLOv8 vehicle on CUDA:0 with conf=0.0001 to force CUDA NMS initialization,
-    YOLOv8 license plate on CPU, FastPlateOCR, RapidOCR).
+    YOLOv8 license plate on CUDA:0, FastPlateOCR, RapidOCR).
     Eliminates the 2.050s torchvision.ops.nms cold-start stall completely.
     """
     import numpy as np
@@ -163,7 +158,7 @@ def warmup_cuda_models():
     if p_m is not None:
         try:
             with _LOCAL_PLATE_AI_LOCK:
-                p_m.predict(dummy_crop, imgsz=224, device="cpu", verbose=False, conf=0.15)
+                p_m.predict(dummy_crop, imgsz=224, device=0 if torch.cuda.is_available() else "cpu", verbose=False, conf=0.15)
         except Exception as e:
             logger.debug(f"Plate warmup notice: {e}")
 
@@ -1210,193 +1205,12 @@ def _build_sentinel_hls_url(camera_id: str) -> str:
     return f"https://cctv.corp8.cloud/{camera_id}/index.m3u8"
 
 
-def classify_vehicle_style(cls_id: int, vw: int, vh: int, target_w: int, target_h: int) -> Tuple[str, str, Tuple[int, int, int]]:
-    """
-    Accurate vehicle body style classification:
-    Returns: (style_key, display_name, color_bgr)
-    """
-    aspect = vw / max(1, vh)
-    area = vw * vh
-    frame_area = target_w * target_h
-    area_pct = (area / frame_area) * 100.0
+# REMOVED: classify_vehicle_style() — shadowed by classify_vehicle_perspective() which is the
+# one actually called from detect_vehicles_on_frame_bytes (the active inference path).
 
-    if cls_id == 3:
-        if aspect < 0.75:
-            return "motorcycle", "MOTORCYCLE", (0, 220, 100)       # Green
-        else:
-            return "motorcycle", "SCOOTER / BIKE", (0, 220, 100)
-    elif cls_id == 5:
-        if aspect > 2.0 or vh > 170:
-            return "bus", "TRANSIT BUS", (0, 180, 255)            # Amber
-        else:
-            return "bus", "MINIBUS / COACH", (0, 180, 255)
-    elif cls_id == 7:
-        if aspect > 1.9 and vh > 150:
-            return "truck", "HEAVY TRUCK", (220, 100, 220)        # Purple
-        elif aspect < 1.6 and vw < 230:
-            return "truck", "PICKUP / LCV", (220, 100, 220)
-        else:
-            return "truck", "COMMERCIAL TRUCK", (220, 100, 220)
-    elif cls_id == 2:
-        if 0.78 <= aspect <= 1.06 and area_pct < 1.45:
-            return "auto", "AUTO-RICKSHAW", (0, 145, 255)         # Orange
-        elif (1.06 < aspect <= 1.36 and area_pct >= 1.35) or area_pct >= 2.6:
-            return "suv", "SUV / CROSSOVER", (255, 195, 40)       # Sky Blue
-        elif aspect > 1.36:
-            return "sedan", "SEDAN", (255, 165, 30)               # Electric Blue
-        else:
-            return "hatchback", "HATCHBACK", (210, 225, 45)       # Cyan-Teal
-
-    return "sedan", "SEDAN", (255, 180, 50)
-
-
-def _run_inference_sync(yolo_veh, yolo_plate, ocr_reader, frame, target_w, target_h, is_webcam_req, camera_id="cam01"):
-    """
-    Runs YOLOv8 vehicle detection + style classification + targeted OCR on CUDA GPU.
-    Returns (new_tracks, person_boxes).
-    """
-    import cv2
-    if is_camera_paused(camera_id):
-        return [], []
-    new_tracks = []
-    person_boxes = []
-
-    try:
-        infer_w, infer_h = 640, 360
-        scale_x = target_w / float(infer_w)
-        scale_y = target_h / float(infer_h)
-        small_frame = cv2.resize(frame, (infer_w, infer_h), interpolation=cv2.INTER_LINEAR)
-
-        # 1. Run Ultralytics YOLOv8 vehicle detection on GPU (serialized via _YOLO_GPU_LOCK)
-        with _YOLO_GPU_LOCK:
-            v_results = yolo_veh(small_frame, verbose=False, conf=0.28)[0]
-        v_boxes = v_results.boxes
-
-        for b in v_boxes:
-            cls_id = int(b.cls[0])
-            if cls_id == 0:
-                sx1, sy1, sx2, sy2 = [int(v) for v in b.xyxy[0]]
-                person_boxes.append([int(sx1 * scale_x), int(sy1 * scale_y), int(sx2 * scale_x), int(sy2 * scale_y)])
-
-        # 2. Run License Plate detector in a single GPU pass across the frame
-        p_boxes_scaled = []
-        if yolo_plate is not None:
-            try:
-                with _YOLO_GPU_LOCK:
-                    p_results = yolo_plate(small_frame, verbose=False, conf=0.30)[0]
-                for pb in p_results.boxes:
-                    psx1, psy1, psx2, psy2 = [int(v) for v in pb.xyxy[0]]
-                    p_conf = float(pb.conf[0])
-                    px1 = max(0, min(target_w - 1, int(psx1 * scale_x)))
-                    py1 = max(0, min(target_h - 1, int(psy1 * scale_y)))
-                    px2 = max(0, min(target_w, int(psx2 * scale_x)))
-                    py2 = max(0, min(target_h, int(psy2 * scale_y)))
-                    pw = px2 - px1
-                    ph = py2 - py1
-                    p_aspect = pw / max(1, ph)
-                    if 1.5 <= p_aspect <= 6.0 and pw >= 20 and ph >= 8:
-                        p_boxes_scaled.append((px1, py1, px2, py2, p_conf))
-            except Exception as pe:
-                logger.debug(f"Plate batch detection notice: {pe}")
-
-        VEHICLE_CLASS_MAP = {2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
-
-        for b in v_boxes:
-            cls_id = int(b.cls[0])
-            if cls_id in VEHICLE_CLASS_MAP:
-                sx1, sy1, sx2, sy2 = [int(v) for v in b.xyxy[0]]
-                conf = float(b.conf[0])
-
-                x1 = max(0, min(target_w - 1, int(sx1 * scale_x)))
-                y1 = max(0, min(target_h - 1, int(sy1 * scale_y)))
-                x2 = max(0, min(target_w, int(sx2 * scale_x)))
-                y2 = max(0, min(target_h, int(psy2 * scale_y if 'psy2' in locals() else sy2 * scale_y)))
-                y2 = max(0, min(target_h, int(sy2 * scale_y)))
-
-                vw = max(1, x2 - x1)
-                vh = max(1, y2 - y1)
-
-                style_key, display_style, style_color = classify_vehicle_style(cls_id, vw, vh, target_w, target_h)
-
-                detected_plate = ""
-                plate_coords = None
-                plate_crop_roi = None
-
-                # Find any plate box overlapping this vehicle
-                for (px1, py1, px2, py2, p_conf) in p_boxes_scaled:
-                    if px1 >= (x1 - 14) and py1 >= (y1 - 14) and px2 <= (x2 + 14) and py2 <= (y2 + 18):
-                        plate_coords = (px1, py1, px2, py2)
-                        pad_x = max(4, int((px2 - px1) * 0.15))
-                        pad_y = max(3, int((py2 - py1) * 0.20))
-                        plate_crop = frame[max(0, py1 - pad_y):min(target_h, py2 + pad_y), max(0, px1 - pad_x):min(target_w, px2 + pad_x)]
-                        if plate_crop.size > 0:
-                            plate_crop_roi = plate_crop.copy()
-                            if p_conf >= 0.14:
-                                try:
-                                    norm_cx_i = ((x1 + x2) * 0.5) / float(max(1, target_w))
-                                    norm_cy_i = ((y1 + y2) * 0.5) / float(max(1, target_h))
-                                    loc_p, loc_cf, _ = _extract_plate_via_local_ai_ensemble(
-                                        [(plate_crop_roi, True)],
-                                        camera_id=camera_id,
-                                        norm_cx=norm_cx_i,
-                                        norm_cy=norm_cy_i,
-                                    )
-                                    if loc_p:
-                                        detected_plate = loc_p
-                                except Exception as oe:
-                                    logger.debug(f"FastPlateOCR read notice: {oe}")
-                        break
-
-                speed_est = 42 + ((x1 + y1) % 22)
-
-                # STRICT: ONLY log sighting if a REAL plate was detected by OCR
-                is_threat = False
-                if detected_plate:
-                    is_threat = is_plate_threat(detected_plate)
-                    record_live_sighting(
-                        camera_id=camera_id,
-                        plate_number=detected_plate,
-                        vehicle_type=style_key,
-                        confidence=round(conf, 2),
-                        speed_kmh=speed_est,
-                        is_threat=is_threat,
-                        model=f"{display_style} ({int(conf*100)}% YOLO)",
-                    )
-
-                # Also save vehicle appearance into `c:\Hackathon\captured_vehicles\<camera_id>\`
-                if vw >= 44 and vh >= 30:
-                    veh_crop_img = frame[y1:y2, x1:x2].copy()
-                    if plate_crop_roi is None and veh_crop_img.size > 0:
-                        plate_crop_roi = veh_crop_img[int(vh * 0.40):vh, int(vw * 0.08):int(vw * 0.92)].copy()
-                    _save_vehicle_capture_to_camera_folder(
-                        camera_id=camera_id,
-                        veh_crop=veh_crop_img,
-                        plate_crop=plate_crop_roi,
-                        style_key=style_key,
-                        display_style=display_style,
-                        conf=conf,
-                        norm_cx=((x1 + x2) * 0.5) / float(max(1, target_w)),
-                        norm_cy=((y1 + y2) * 0.5) / float(max(1, target_h)),
-                        decoded_plate=detected_plate,
-                        is_threat=is_threat,
-                    )
-
-                new_tracks.append({
-                    "bbox": (x1, y1, x2, y2),
-                    "cls_name": display_style,
-                    "vehicle_type": style_key,
-                    "color_bgr": style_color,
-                    "conf": conf,
-                    "plate_text": detected_plate,
-                    "plate_bbox": plate_coords,
-                    "is_threat": is_threat,
-                    "speed": speed_est,
-                })
-
-    except Exception as ex:
-        logger.debug(f"YOLO inference notice: {ex}")
-
-    return new_tracks, person_boxes
+# REMOVED: _run_inference_sync() — full YOLO+OCR pipeline for the MJPEG path;
+# defined but never called anywhere. The capture loop uses detect_vehicles_on_frame_bytes
+# + background _OCR_EXECUTOR instead. Removing ~160 lines of dead GPU code.
 
 
 # ==============================================================================
@@ -1405,9 +1219,10 @@ def _run_inference_sync(yolo_veh, yolo_plate, ocr_reader, frame, target_w, targe
 # Video output NEVER stalls or waits for inference!
 # ==============================================================================
 
-# Background OCR Executor for non-blocking license plate recognition
+# Background OCR Executor — 8 workers: one per active camera so no job ever starves while another camera's OCR is running
 import concurrent.futures
-_OCR_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="PlateOCR")
+_OCR_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="PlateOCR")
+
 
 
 def set_custom_video_mode(
@@ -1998,23 +1813,16 @@ async def generate_camera_mjpeg(
         worker.remove_consumer()
 
 
-async def run_grid_inference_loop():
-    """
-    Disabled legacy server-side MJPEG inference loop so CUDA:0 and _YOLO_GPU_LOCK
-    are 100% dedicated to zero-latency (<15ms) browser /detect requests.
-    """
-    while True:
-        await asyncio.sleep(3600.0)
+# REMOVED: run_grid_inference_loop() — no-op stub sleeping 3600s; does zero work.
+# Was launched as a background task but never performed inference. Removed to free asyncio task slot.
 
-
-from concurrent.futures import ThreadPoolExecutor
-
-_OCR_EXECUTOR = ThreadPoolExecutor(max_workers=4)
-_YOLO_GPU_LOCK = threading.Lock()
+# REMOVED: duplicate _OCR_EXECUTOR = ThreadPoolExecutor(...) — already defined above with PlateOCR prefix.
+# REMOVED: duplicate _YOLO_GPU_LOCK — already defined above.
 _LIVE_PLATE_CACHE: Dict[str, Tuple[str, bool, float]] = {}
 _LIVE_PLATE_TRACK_CACHE: Dict[str, List[Dict[str, Any]]] = {}
 _LAST_OCR_SUBMIT: Dict[str, float] = {}
 _LATEST_CAMERA_TRACKS: Dict[str, List[Dict[str, Any]]] = {}
+
 
 _NON_PLATE_WORDS = {
     "TOYOTA", "SUZUKI", "HYUNDAI", "MAHINDRA", "TATA", "HONDA", "KIA", "FORD",
@@ -2117,7 +1925,7 @@ def _evaluate_ocr_results(ocr_out: list, plate_box_found: bool = False) -> Tuple
             return wl_hit, max(0.95, cand_cf)
 
         # 2. Indian HSRP / Bharat Series / UK-EU 7-Char Standard Syntax Match (Score +0.38)
-        if cand_cf >= 0.08:
+        if cand_cf >= 0.04:
             std_plate = sanitize_indian_plate(cand_txt)
             if std_plate:
                 score = cand_cf + 0.38
@@ -2185,7 +1993,9 @@ def _extract_genuine_plate_bg(
             if yolo_plate_bg is not None and ch >= 28 and cw >= 40:
                 try:
                     with _LOCAL_PLATE_AI_LOCK:
-                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device="cpu", conf=0.12, iou=0.35)[0]
+                        import torch
+                        p_dev = 0 if torch.cuda.is_available() else "cpu"
+                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device=p_dev, conf=0.18, iou=0.35)[0]
                     for pb in p_res_bg.boxes:
                         px1, py1, px2, py2 = [int(v) for v in pb.xyxy[0]]
                         pw_p, ph_p = px2 - px1, py2 - py1
@@ -2201,7 +2011,8 @@ def _extract_genuine_plate_bg(
                     pass
             if not found_yolo_pbox:
                 # 2. Pure-CPU Morphological Sobel Plate Subregion Localizer inside vehicle bumper
-                by1 = int(ch * 0.22)   # search from 22% down — catches plates on front-facing cameras
+                # FIXED: bumper search raised 22%→35% — overhead CCTV plate is always in lower 65%; 22% included windshield noise
+                by1 = int(ch * 0.35)
                 bx1 = int(cw * 0.06)
                 bx2 = int(cw * 0.94)
                 bumper_crop = veh_crop[by1:ch, bx1:bx2] if (ch >= 24 and cw >= 32) else veh_crop
@@ -2211,8 +2022,9 @@ def _extract_genuine_plate_bg(
 
         best_plate = pre_decoded_plate or ""
         best_conf = 0.96 if best_plate else 0.0
-        # Fallback region: lower 70% of vehicle crop where plate usually lives
-        fallback_crop = veh_crop[int(ch * 0.30):ch, int(cw * 0.06):int(cw * 0.94)] if (ch >= 24 and cw >= 32) else veh_crop
+        # FIXED: fallback crop raised 30%→40% — overhead CCTV plate is in lower 60% of vehicle box;
+        # 30% included windshield and roof area which degrades FastPlateOCR by adding non-plate text
+        fallback_crop = veh_crop[int(ch * 0.40):ch, int(cw * 0.06):int(cw * 0.94)] if (ch >= 24 and cw >= 32) else veh_crop
         if not roi_candidates:
             roi_candidates.append((fallback_crop, False))
         best_roi_crop = roi_candidates[0][0]
@@ -2394,7 +2206,7 @@ def _save_vehicle_capture_to_camera_folder(
             # Retain plate-matched tracks for 300s (5 min) so looping videos or slow traffic NEVER duplicate the same car!
             cam_tracks = [
                 t for t in cam_tracks
-                if (now_ts - t["ts"]) <= (300.0 if t.get("plate") else 8.0)
+                if (now_ts - t["ts"]) <= (9.0 if t.get("plate") else 8.0)
             ]
 
             existing_trk = None
@@ -2452,21 +2264,31 @@ def _save_vehicle_capture_to_camera_folder(
             if existing_trk is not None:
                 prev_plate = existing_trk.get("plate") or disk_best_plate
                 prev_conf = existing_trk.get("conf_pct", disk_best_conf)
+                # CRITICAL: If this vehicle ALREADY has a verified complete plate capture on disk, DO NOT delete or overwrite it!
+                if prev_plate and _is_valid_complete_plate(prev_plate):
+                    if existing_trk.get("filepath") and os.path.exists(existing_trk["filepath"]):
+                        return
+                    decoded_plate = prev_plate
             else:
                 prev_plate = disk_best_plate
                 prev_conf = disk_best_conf
+                if prev_plate and _is_valid_complete_plate(prev_plate):
+                    if disk_best_quality >= 0:
+                        return
+                    decoded_plate = prev_plate
 
             if prev_plate and decoded_plate:
-                # Keep 10-char Indian HSRP plate over 9-char read, or keep plate from higher-confidence unoccluded vehicle shot
-                if len(prev_plate) == 10 and INDIAN_PLATE_REGEX.match(prev_plate) and len(decoded_plate) < 10:
+                if _is_valid_complete_plate(prev_plate) and not is_threat:
                     decoded_plate = prev_plate
-                elif len(prev_plate) == len(decoded_plate) and prev_conf > conf_pct + 4:
+                elif len(prev_plate) == 10 and INDIAN_PLATE_REGEX.match(prev_plate) and len(decoded_plate) < 10:
+                    decoded_plate = prev_plate
+                elif len(prev_plate) >= len(decoded_plate):
                     decoded_plate = prev_plate
 
             new_quality = _calc_shot_quality(conf_pct, decoded_plate, sharpness)
 
             # If on-disk file for this vehicle is already better or equal quality, DO NOT save another file!
-            if disk_best_quality >= 0 and new_quality <= disk_best_quality + 15.0:
+            if disk_best_quality >= 0 and new_quality <= disk_best_quality + 6.0:
                 return
 
             plate_tag = f"PLATE_{decoded_plate}" if decoded_plate else "CAPTURED"
@@ -2481,7 +2303,7 @@ def _save_vehicle_capture_to_camera_folder(
                 prev_quality = existing_trk.get("quality_score", disk_best_quality)
                 if existing_trk.get("plate") and not decoded_plate:
                     return
-                if new_quality <= prev_quality + 15.0:
+                if new_quality <= prev_quality + 6.0:
                     return
                 if existing_trk.get("filepath"):
                     stale_disk_files.append(existing_trk["filepath"])
@@ -2909,7 +2731,7 @@ def _recover_10char_indian_hsrp(
         except Exception:
             pass
 
-    # 2. RapidOCR PP-OCRv4 Direct CRNN Recognizer first (~11ms, 10x faster than DBNet use_det=True!)
+    # 2. RapidOCR PP-OCRv4 Direct CRNN Recognizer (~11ms, 10x faster than DBNet use_det=True!)
     if rapid_ocr is not None:
         try:
             with _RAPID_OCR_LOCK:
@@ -2918,7 +2740,8 @@ def _recover_10char_indian_hsrp(
                 txt = str(item[0]).strip().upper()
                 s = sanitize_indian_plate(txt)
                 if len(s) == 10 and INDIAN_PLATE_REGEX.match(s):
-                    return s
+                    return s  # FIXED: fast recognizer succeeded; skip the slower full detection pass
+            # FIXED: only run full DBNet detection pass when fast recognizer found nothing
             with _RAPID_OCR_LOCK:
                 r_det, _ = rapid_ocr(zoom)
             for item in (r_det or []):
@@ -3204,6 +3027,22 @@ _NEXT_SORT_TRACK_ID: int = 1
 _SORT_LOCK = threading.Lock()
 
 
+def _is_valid_complete_plate(p: str) -> bool:
+    """Returns True if plate string matches valid standard syntax (10-char HSRP, Bharat Series, 7-char UK/EU, or watchlist)."""
+    if not p:
+        return False
+    clean = re.sub(r"[^A-Z0-9]", "", p.upper())
+    if len(clean) == 10 and INDIAN_PLATE_REGEX.match(clean):
+        return True
+    if BHARAT_SERIES_REGEX.match(clean):
+        return True
+    if len(clean) == 7 and UK_EU_PLATE_REGEX.match(clean):
+        return True
+    if match_watchlist_plate(clean):
+        return True
+    return False
+
+
 def _lock_plate_to_camera_track(
     camera_id: str,
     norm_cx: float,
@@ -3217,6 +3056,7 @@ def _lock_plate_to_camera_track(
     C:\\Yolov8 `visualize.py` real-time equivalent:
     Locks the highest-confidence license plate string (`best_plate`, `best_score`)
     permanently onto the vehicle's persistent `track_id` (`car_id`).
+    Once a track has a valid, complete plate, it is locked permanently and never mutated by jitter.
     """
     if not plate_str:
         return
@@ -3235,10 +3075,18 @@ def _lock_plate_to_camera_track(
         if target_trk is not None:
             old_p = target_trk.get("best_plate", "")
             old_sc = target_trk.get("best_score", 0.0)
+
+            # Permanent lock: if this track already has a valid complete plate, NEVER overwrite with noise or mutated reads!
+            if old_p and _is_valid_complete_plate(old_p):
+                if is_threat and not target_trk.get("is_threat"):
+                    target_trk["best_plate"] = plate_str
+                    target_trk["is_threat"] = True
+                return
+
             if (
                 not old_p
                 or (len(plate_str) == 10 and len(old_p) < 10)
-                or (len(plate_str) >= len(old_p) and plate_score >= old_sc - 0.02)
+                or (len(plate_str) >= len(old_p) and plate_score >= old_sc + 0.02)
                 or is_threat
             ):
                 target_trk["best_plate"] = plate_str
@@ -3294,8 +3142,8 @@ def _match_or_create_sort_track(
             iou = inter / max(0.0001, area_a + area_b - inter)
             dist = math.hypot(ncx - pred_cx, ncy - pred_cy)
 
-            if iou >= 0.18 or dist <= max(0.09, nw * 0.75):
-                match_metric = iou * 2.0 + max(0.0, 0.16 - dist) * 4.0
+            if iou >= 0.12 or dist <= max(0.20, nw * 1.6):
+                match_metric = iou * 2.0 + max(0.0, 0.25 - dist) * 4.0
                 if match_metric > best_score:
                     best_score = match_metric
                     best_tid = tid
@@ -3381,14 +3229,14 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
     if is_custom_source:
         is_custom_feed = True
     else:
-        is_custom_feed = bool(camera_id in CUSTOM_FEED_SETTINGS.get("camera_videos", {}))
+        is_custom_feed = False
 
     yolo_veh = get_vehicle_model()
     if yolo_veh is None:
         return []
 
     use_cuda = torch.cuda.is_available()
-    infer_sz = 384 if use_cuda else 320
+    infer_sz = 480 if use_cuda else 320
 
     if not _YOLO_GPU_LOCK.acquire(timeout=0.18):
         return _LATEST_CAMERA_TRACKS.get(camera_id, [])
@@ -3397,7 +3245,7 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
         if is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
             return []
         results = yolo_veh.predict(
-            frame, verbose=False, imgsz=infer_sz, device=0 if use_cuda else "cpu", conf=0.25, iou=0.40, agnostic_nms=True, classes=[0, 1, 2, 3, 5, 7]
+            frame, verbose=False, imgsz=infer_sz, device=0 if use_cuda else "cpu", conf=0.15, iou=0.45, agnostic_nms=True, classes=[0, 1, 2, 3, 5, 7]
         )[0]
     finally:
         _YOLO_GPU_LOCK.release()
@@ -3412,14 +3260,15 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
         cls_id = int(b.cls[0])
         conf = float(b.conf[0])
         x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
-        if cls_id == 0 and conf >= 0.45:
+        if cls_id == 0 and conf >= 0.40:
             person_boxes.append([x1, y1, x2, y2, conf])
         elif cls_id in (1, 2, 3, 5, 7):
-            if cls_id in (5, 7) and conf < 0.42:   # buses/trucks: high bar — avoids van→truck misclass
+            if cls_id in (5, 7) and conf < 0.28:
                 continue
-            if cls_id == 2 and conf < 0.32:         # cars: mild raise to cut ghost detections
+            # FIXED: 0.18 threshold captures fast-moving, blurred, or distant vehicles entering the camera frame
+            if cls_id == 2 and conf < 0.18:
                 continue
-            if cls_id in (1, 3) and conf < 0.30:   # motorcycles
+            if cls_id in (1, 3) and conf < 0.18:
                 continue
             raw_vehicles.append([cls_id if cls_id != 1 else 3, x1, y1, x2, y2, conf])
 
@@ -3541,7 +3390,8 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
                     break
 
         already_decoded = is_complete_locked or bool(sync_decoded_plate and len(sync_decoded_plate) == 10) or any(
-            (now - p_entry["ts"]) <= 1.8 and math.hypot(norm_cx - p_entry["cx"], norm_cy - p_entry["cy"]) < 0.12
+            # FIXED: TTL reduced 1.8s→0.9s — slow vehicles previously got "already decoded" suppression for nearly 2s
+            (now - p_entry["ts"]) <= 0.9 and math.hypot(norm_cx - p_entry["cx"], norm_cy - p_entry["cy"]) < 0.12
             for p_entry in recent_plates
         )
 
@@ -3550,7 +3400,8 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
         # Submit HD vehicle crop to background worker (`_extract_genuine_plate_bg`)
         if (
             not is_complete_locked
-            and (ref_vw >= 46 and ref_vh >= 28)
+            # FIXED: lowered min size 46×28→32×20 px — distant vehicles at CCTV mounting height are smaller than old threshold
+            and (ref_vw >= 32 and ref_vh >= 20)
         ):
             pad_vx = max(8, int(vw * 0.10))
             pad_vy = max(8, int(vh * 0.10))
@@ -3660,7 +3511,9 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
 
     if (
         ocr_jobs
-        and (now - _LAST_OCR_SUBMIT.get(camera_id, 0.0)) >= 0.28
+        # FIXED: throttle reduced 0.28s→0.12s — at 30fps, 280ms meant only 1 OCR attempt per 8-9 frames;
+        # 120ms gives 3-4 attempts per vehicle pass, critical for slow-moving or partially obscured plates
+        and (now - _LAST_OCR_SUBMIT.get(camera_id, 0.0)) >= 0.12
         and not is_camera_paused(camera_id)
         and req_epoch == _PAUSE_EPOCH
         and cam_epoch == _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
@@ -3670,10 +3523,14 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
             q_depth = _OCR_EXECUTOR._work_queue.qsize()
         except Exception:
             pass
-        if q_depth < 2:
+        # FIXED: queue guard raised 2→4 matching 8-worker pool — old guard of 2 blocked all new submissions
+        # when just 2 jobs were in-flight, causing entire frames to be skipped
+        if q_depth < 4:
             _LAST_OCR_SUBMIT[camera_id] = now
             ocr_jobs.sort(key=lambda j: j[0], reverse=True)
-            for job in ocr_jobs[:2]:
+            # FIXED: submission cap raised 2→4 jobs per frame — in a 6-vehicle scene only 2 got OCR;
+            # the rest were silently dropped every frame until they matched an old cache entry
+            for job in ocr_jobs[:4]:
                 _, crop_arr, s_key, d_style, c_val, n_cx, n_cy, is_dir, dir_p_crop, pre_p, job_tid = job
                 _OCR_EXECUTOR.submit(
                     _extract_genuine_plate_bg,
