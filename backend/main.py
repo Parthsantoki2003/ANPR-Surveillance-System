@@ -46,8 +46,6 @@ from utils.video_streamer import (
     set_custom_video_mode,
     set_streamer_dependencies,
     update_streamer_watchlist,
-    is_plate_threat,
-    check_and_alert_existing_sightings_for_plate,
     get_vehicle_model,
     get_plate_model,
     # REMOVED: get_ocr_reader — EasyOCR not in active OCR path (FastPlateOCR + RapidOCR used instead)
@@ -659,8 +657,6 @@ async def get_recent_sightings(limit: int = 50):
     clean_live = []
     for item in all_live:
         d = {k: v for k, v in item.items() if k != "_ts"}
-        if not d.get("is_threat") and is_plate_threat(d.get("plate_number", "")):
-            d["is_threat"] = True
         clean_live.append(d)
     return clean_live[:limit]
 
@@ -786,12 +782,14 @@ async def list_watchlist():
 
 @app.post("/api/watchlist", response_model=WatchlistResponse, tags=["Watchlist"])
 async def add_to_watchlist(entry: WatchlistEntry):
-    """Add a license plate to the watchlist, synchronize with Redis hot cache, and scan live sightings."""
+    """Add a license plate to the watchlist for future live camera detections."""
     saved = await db.add_watchlist_entry(entry)
     await redis_cache.add_to_set("watchlist", saved.plate_number)
     update_streamer_watchlist(saved.plate_number, True)
-    await check_and_alert_existing_sightings_for_plate(saved.plate_number)
-    logger.info(f"Target plate [{saved.plate_number}] added to watchlist with severity {entry.severity}")
+    logger.info(
+        f"Target plate [{saved.plate_number}] added to watchlist with severity {entry.severity}; "
+        "alerts begin with the next live camera detection."
+    )
     return saved
 
 @app.delete("/api/watchlist/{plate}", tags=["Watchlist"])

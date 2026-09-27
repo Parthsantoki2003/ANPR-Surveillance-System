@@ -1176,42 +1176,10 @@ def record_live_sighting(
             logger.debug(f"DB persistence task schedule notice: {e}")
 
 
-async def check_and_alert_existing_sightings_for_plate(plate: str):
-    """
-    When a user adds a plate to the Watchlist, immediately checks all recent camera sightings
-    so if that vehicle was already seen on any feed, it immediately flags it and emits a live Alert!
-    """
-    norm_target = normalize_plate_key(plate)
-    if not norm_target:
-        return
-    for cam_id, dq in list(CAMERA_SIGHTINGS.items()):
-        for s in dq:
-            p_num = normalize_plate_key(s.get("plate_number", ""))
-            if p_num == norm_target:
-                s["is_threat"] = True
-                await _persist_sighting_to_db(
-                    camera_id=cam_id,
-                    plate_number=norm_target,
-                    vehicle_type=s.get("vehicle_type", "car"),
-                    confidence=s.get("confidence", 0.95),
-                    speed_kmh=s.get("speed_kmh", 48),
-                    is_threat=True,
-                    pts_ms=s.get("pts_ms", int(time.time() * 1000)),
-                    detected_at=datetime.now(timezone.utc),
-                )
-                break
-
-
 def get_live_camera_sightings(camera_id: str, limit: int = 25) -> List[dict]:
-    """Returns recently passed vehicles for a camera (real recognized plates only)"""
+    """Return recorded camera detections without retroactively changing their threat state."""
     sightings = list(CAMERA_SIGHTINGS.get(camera_id, []))[:limit]
-    result = []
-    for item in sightings:
-        d = {k: v for k, v in item.items() if k != "_ts"}
-        if not d.get("is_threat") and is_plate_threat(d.get("plate_number", "")):
-            d["is_threat"] = True
-        result.append(d)
-    return result
+    return [{k: v for k, v in item.items() if k != "_ts"} for item in sightings]
 
 
 def _build_sentinel_rtsp_url(camera_id: str) -> str:
@@ -2773,7 +2741,7 @@ _ANPR_ENGINE_MODE: str = os.getenv("ANPR_ENGINE_MODE", "llm").strip().lower()
 _ANPR_VISION_PROVIDER: str = os.getenv("ANPR_VISION_PROVIDER", "groq").strip().lower()
 _ANPR_LLM_QUALITY_FILTER: bool = os.getenv("ANPR_LLM_QUALITY_FILTER", "true").strip().lower() not in ("0", "false", "no", "off")
 _OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
-_OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+_OPENAI_MODEL: str = os.getenv("OPENAI_MODEL", "gpt-4o").strip()
 _OPENAI_LAST_CALL_TS: float = 0.0
 _OPENAI_COOLDOWN_UNTIL: float = 0.0
 _OPENAI_CALL_LOCK = threading.Lock()
@@ -2826,12 +2794,12 @@ def set_openai_api_key(api_key: str) -> None:
 
 
 def get_openai_model() -> str:
-    return _OPENAI_MODEL or os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+    return _OPENAI_MODEL or os.getenv("OPENAI_MODEL", "gpt-4o").strip()
 
 
 def set_openai_model(model_name: str) -> None:
     global _OPENAI_MODEL
-    _OPENAI_MODEL = (model_name or "gpt-4o-mini").strip()
+    _OPENAI_MODEL = (model_name or "gpt-4o").strip()
     os.environ["OPENAI_MODEL"] = _OPENAI_MODEL
 
 
@@ -3690,6 +3658,14 @@ def _extract_plate_via_gpt_vision(
             return "", 0.0
 
         payload = response.json()
+        usage = payload.get("usage") or {}
+        logger.info(
+            "GPT Vision usage: model=%s input_tokens=%s output_tokens=%s total_tokens=%s",
+            get_openai_model(),
+            usage.get("input_tokens", "n/a"),
+            usage.get("output_tokens", "n/a"),
+            usage.get("total_tokens", "n/a"),
+        )
         output_text = str(payload.get("output_text", "") or "")
         if not output_text:
             for item in payload.get("output", []):
