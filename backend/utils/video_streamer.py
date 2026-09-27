@@ -3964,7 +3964,46 @@ def _process_gemini_vehicle_crop_bg(
         cloud_qualified, quality_reason = _is_cloud_ocr_candidate(
             plate_crop, plate_source, plate_detector_confidence
         )
+
+        # The plate detector can occasionally choose a vertical logo, headlamp,
+        # or body panel instead of the plate. Do not discard an otherwise sharp
+        # browser crop in that case. It was extracted from the same HD frame and
+        # covers the lower vehicle area where the visible plate sits.
+        if (
+            not cloud_qualified
+            and supplied_search_crop is not None
+            and supplied_search_crop.size > 0
+            and plate_source != "browser"
+        ):
+            rejected_reason = quality_reason
+            browser_qualified, browser_reason = _is_cloud_ocr_candidate(
+                supplied_search_crop, "browser"
+            )
+            if browser_qualified:
+                plate_crop = supplied_search_crop
+                plate_source = "browser"
+                plate_detector_confidence = 0.0
+                cloud_qualified = True
+                quality_reason = "qualified browser fallback"
+                logger.info(
+                    "Cloud OCR browser fallback selected for %s track %s after %s.",
+                    camera_id,
+                    track_id,
+                    rejected_reason,
+                )
+            else:
+                quality_reason = f"{quality_reason}; browser fallback: {browser_reason}"
+
         if engine_mode != "local" and (not get_anpr_llm_quality_filter() or cloud_qualified):
+            ph, pw = plate_crop.shape[:2]
+            logger.info(
+                "Cloud OCR admitted for %s track %s: source=%s roi=%dx%d.",
+                camera_id,
+                track_id,
+                plate_source,
+                pw,
+                ph,
+            )
             # Use the UI-selected cloud provider first. If it cannot read this
             # crop, try the other configured provider before local OCR.
             selected_provider = get_anpr_vision_provider()
