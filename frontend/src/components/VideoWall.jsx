@@ -11,7 +11,7 @@ import {
 // The grid can contain 30 live decoders. Limit its background detector work
 // globally so canvas encoding and GPU inference never compete with playback.
 // The expanded inspector is intentionally outside this limit.
-const GRID_DETECT_MAX_IN_FLIGHT = 3
+const GRID_DETECT_MAX_IN_FLIGHT = 4
 let gridDetectRequestsInFlight = 0
 
 const CAMERA_CITY = {
@@ -455,14 +455,24 @@ export function RealTimeAICanvasPlayer({
       nextTimer = setTimeout(runYoloPass, delayMs)
     }
 
+    const gridDelay = () => {
+      if (!isGridProfile) return 12
+      // Let a camera containing a direction-stable fast vehicle receive its
+      // next observation first. Empty or slow scenes keep the lighter cadence.
+      const hasFastVehicle = tracksRef.current.some((track) =>
+        track.motion_stable && Number(track.motion_speed || 0) >= 0.012
+      )
+      return hasFastVehicle ? 58 : 95
+    }
+
     const runYoloPass = () => {
       if (cancelled || paused || pauseDetection) return
       if (detectInFlightRef.current) {
-        scheduleNextPass(isGridProfile ? 110 : 12)
+        scheduleNextPass(gridDelay())
         return
       }
       if (isGridProfile && gridDetectRequestsInFlight >= GRID_DETECT_MAX_IN_FLIGHT) {
-        scheduleNextPass(110)
+        scheduleNextPass(gridDelay())
         return
       }
       const isImgMode = useMjpegFallback && !customVideoSrc && !isWebcam
@@ -521,6 +531,7 @@ export function RealTimeAICanvasPlayer({
         ocrFrameCanvasRef.current = ocrFrame
         ocrFrame.getContext('2d')?.drawImage(sourceEl, 0, 0, ocrW, ocrH)
         const frameId = `${Date.now()}-${++frameSequenceRef.current}`
+        const frameCapturedAt = performance.now()
         offCtx.drawImage(sourceEl, 0, 0, offCanvas.width, offCanvas.height)
         offCanvas.toBlob(
           async (blob) => {
@@ -545,6 +556,7 @@ export function RealTimeAICanvasPlayer({
                 if (!cancelled && Array.isArray(data.tracks)) {
                   const cw = 640
                   const ch = 360
+                  const responseDelayMs = Math.max(0, performance.now() - frameCapturedAt)
                   let foundThreatInPass = false
                   const usedPlatesInPass = new Set()
 
@@ -574,16 +586,35 @@ export function RealTimeAICanvasPlayer({
                       plateRel = [rx, ry, rw, rh]
                     }
 
+                    const stableMotion = t.motion_stable !== false
+                    const rawVx = Number(t.vx || 0) * cw
+                    const rawVy = Number(t.vy || 0) * ch
+                    // The returned box belongs to the frame captured before the
+                    // network/YOLO round trip. Apply a short, capped lead only
+                    // for confirmed direction-stable movement, so it stays on a
+                    // fast vehicle without crossing into a neighbouring lane.
+                    const expectedGapMs = isGridProfile ? 95 : 36
+                    const leadRatio = stableMotion
+                      ? Math.min(0.68, responseDelayMs / Math.max(1, expectedGapMs))
+                      : 0
+                    const leadLimit = isGridProfile ? 18 : 26
+                    const leadX = Math.max(-leadLimit, Math.min(leadLimit, rawVx * leadRatio))
+                    const leadY = Math.max(-leadLimit, Math.min(leadLimit, rawVy * leadRatio))
+                    const boxWidth = (t.x2 - t.x1) * cw
+                    const boxHeight = (t.y2 - t.y1) * ch
+                    const tx1 = Math.max(0, Math.min(cw - boxWidth, t.x1 * cw + leadX))
+                    const ty1 = Math.max(0, Math.min(ch - boxHeight, t.y1 * ch + leadY))
+
                     return {
                       track_id: t.track_id || null,
-                      tx1: t.x1 * cw,
-                      ty1: t.y1 * ch,
-                      tx2: t.x2 * cw,
-                      ty2: t.y2 * ch,
-                      vx: (t.vx || 0) * cw,
-                      vy: (t.vy || 0) * ch,
+                      tx1,
+                      ty1,
+                      tx2: tx1 + boxWidth,
+                      ty2: ty1 + boxHeight,
+                      vx: Math.max(-leadLimit, Math.min(leadLimit, rawVx * 0.35)),
+                      vy: Math.max(-leadLimit, Math.min(leadLimit, rawVy * 0.35)),
                       motion_speed: Number(t.motion_speed || 0),
-                      motion_stable: t.motion_stable !== false,
+                      motion_stable: stableMotion,
                       norm_x1: t.x1,
                       norm_y1: t.y1,
                       norm_x2: t.x2,
@@ -1018,7 +1049,7 @@ export function RealTimeAICanvasPlayer({
               if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
                 // Grid overview samples at a controlled rate; the focused
                 // inspector keeps ultra-low-latency tracking and OCR capture.
-                scheduleNextPass(isGridProfile ? 120 : 12)
+                scheduleNextPass(gridDelay())
               }
             }
 
@@ -1030,7 +1061,7 @@ export function RealTimeAICanvasPlayer({
         releaseGridSlot()
         detectInFlightRef.current = false
         if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
-          scheduleNextPass(isGridProfile ? 130 : 15)
+          scheduleNextPass(isGridProfile ? 110 : 15)
         }
       }
     }
