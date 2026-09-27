@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import math
 import asyncio
@@ -1084,6 +1085,10 @@ def record_live_sighting(
     is_threat: bool = False,
     model: str = "Motor Vehicle",
     pts_ms: Optional[int] = None,
+    vehicle_brand: str = "",
+    vehicle_model_name: str = "",
+    plate_country: str = "",
+    vision_vehicle_type: str = "",
 ):
     """Registers a REAL vehicle license plate sighting and triggers instant alerts if on Watchlist"""
     if not plate_number or not plate_number.strip() or is_camera_paused(camera_id):
@@ -1131,6 +1136,10 @@ def record_live_sighting(
             "plate_number": clean_plate,
             "vehicle_type": vehicle_type,
             "vehicle_model": model,
+            "vehicle_brand": vehicle_brand,
+            "vehicle_model_name": vehicle_model_name,
+            "plate_country": plate_country or _plate_country_from_number(clean_plate),
+            "vision_vehicle_type": vision_vehicle_type,
             "confidence": confidence,
             "speed_kmh": speed_kmh,
             "is_threat": is_threat,
@@ -2209,6 +2218,7 @@ def _save_vehicle_capture_to_camera_folder(
     is_threat: bool = False,
     is_custom_feed: Optional[bool] = None,
     track_id: Optional[int] = None,
+    vision_metadata: Optional[Dict[str, str]] = None,
 ):
     """
     Saves captured vehicle appearances into the camera's dedicated folder:
@@ -2477,11 +2487,44 @@ def _save_vehicle_capture_to_camera_folder(
             cv2.LINE_AA,
         )
 
+        metadata = vision_metadata or {}
+        vehicle_brand = _clean_vision_label(metadata.get("vehicle_brand"))
+        vehicle_model_name = _clean_vision_label(metadata.get("vehicle_model"))
+        plate_country = _clean_vision_label(metadata.get("plate_country")) or _plate_country_from_number(decoded_plate)
+        if vehicle_brand or vehicle_model_name or plate_country:
+            meta_parts = [part for part in (vehicle_brand, vehicle_model_name, plate_country) if part]
+            cv2.putText(
+                canvas,
+                " • ".join(meta_parts)[:92],
+                (12, y_foot + 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                (155, 201, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
         # Final pause guard right before disk write
         if is_camera_paused(camera_id):
             return
 
         cv2.imwrite(full_out, canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 96])
+
+        # Keep cloud-derived details beside the forensic image so the 30-camera
+        # capture browser can display them after a server restart.
+        try:
+            sidecar = {
+                "vehicle_brand": vehicle_brand,
+                "vehicle_model": vehicle_model_name,
+                "plate_country": plate_country,
+                "vehicle_type": _clean_vision_label(metadata.get("vehicle_type")) or display_style,
+                "plate_number": decoded_plate,
+                "reader": "cloud" if metadata else "local",
+            }
+            with open(f"{full_out}.json", "w", encoding="utf-8") as metadata_file:
+                json.dump(sidecar, metadata_file, ensure_ascii=False)
+        except Exception:
+            pass
 
         # Also save standalone 4x true-color Lanczos4 license plate crop inside <camera_folder>/plate_crops/ when decoded
         if full_p_crop_out and color_plate_4x is not None and color_plate_4x.size > 0:
@@ -2598,6 +2641,14 @@ def list_captured_vehicle_frames(camera_id: str = "all", limit: int = 80, source
                 parts = fname.split("_")
                 veh_cls = parts[3] if len(parts) > 3 else "VEHICLE"
                 is_thr = "_THREAT" in fname or (plate_num and is_plate_threat(plate_num))
+                metadata = {}
+                try:
+                    with open(f"{abs_f}.json", "r", encoding="utf-8") as metadata_file:
+                        parsed_metadata = json.load(metadata_file)
+                        if isinstance(parsed_metadata, dict):
+                            metadata = parsed_metadata
+                except Exception:
+                    metadata = {}
 
                 all_captures.append({
                     "id": f"{'custom' if is_custom_src else 'live'}/{c_folder}/{fname}",
@@ -2609,6 +2660,10 @@ def list_captured_vehicle_frames(camera_id: str = "all", limit: int = 80, source
                     "vehicle_class": veh_cls,
                     "confidence": conf_val,
                     "is_threat": bool(is_thr),
+                    "vehicle_brand": _clean_vision_label(metadata.get("vehicle_brand")),
+                    "vehicle_model": _clean_vision_label(metadata.get("vehicle_model")),
+                    "plate_country": _clean_vision_label(metadata.get("plate_country")) or _plate_country_from_number(plate_num),
+                    "vision_vehicle_type": _clean_vision_label(metadata.get("vehicle_type")),
                     "captured_at": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
                     "mtime": mtime,
                     "image_url": f"/api/captures/image?source={'custom' if is_custom_src else 'live'}&camera_id={c_folder}&filename={fname}",
@@ -3041,6 +3096,63 @@ def _extract_plate_via_local_ai_ensemble(
 
 _GROQ_TRACK_CACHE: Dict[str, List[Dict]] = {}
 _GROQ_COOLDOWN_UNTIL: float = 0.0
+_VISION_METADATA = threading.local()
+
+
+def _clear_latest_vision_metadata() -> None:
+    _VISION_METADATA.value = {}
+
+
+def _take_latest_vision_metadata() -> Dict[str, str]:
+    value = getattr(_VISION_METADATA, "value", {})
+    _VISION_METADATA.value = {}
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def _plate_country_from_number(plate: str) -> str:
+    clean = normalize_plate_key(plate)
+    if INDIAN_PLATE_REGEX.fullmatch(clean) or BHARAT_SERIES_REGEX.fullmatch(clean):
+        return "India"
+    if UK_EU_PLATE_REGEX.fullmatch(clean):
+        return "United Kingdom"
+    return ""
+
+
+def _clean_vision_label(value: Any, max_len: int = 42) -> str:
+    text = re.sub(r"[^A-Za-z0-9 .&/+-]", "", str(value or "")).strip()
+    if text.lower() in ("", "unknown", "none", "n/a", "unreadable"):
+        return ""
+    return text[:max_len]
+
+
+def _extract_vision_plate_and_metadata(raw_text: str) -> Tuple[str, Dict[str, str]]:
+    """Parse a provider response while trusting only validated plate syntax."""
+    text = str(raw_text or "").strip()
+    payload: Dict[str, Any] = {}
+    try:
+        match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if match:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                payload = parsed
+    except Exception:
+        payload = {}
+
+    candidates = [str(payload.get("plate", ""))]
+    candidates.extend(re.findall(r"[A-Z0-9]{6,12}", text.upper()))
+    for candidate in candidates:
+        plate = sanitize_indian_plate(candidate)
+        if not plate:
+            continue
+        metadata = {
+            "vehicle_brand": _clean_vision_label(payload.get("vehicle_brand")),
+            "vehicle_model": _clean_vision_label(payload.get("vehicle_model")),
+            "vehicle_type": _clean_vision_label(payload.get("vehicle_type")),
+            "plate_country": _plate_country_from_number(plate) or _clean_vision_label(payload.get("plate_country")),
+        }
+        _VISION_METADATA.value = {key: value for key, value in metadata.items() if value}
+        return plate, _VISION_METADATA.value
+    return "", {}
 
 
 def _extract_plate_via_gemini_vision_serial(
@@ -3149,11 +3261,11 @@ def _extract_plate_via_gemini_vision_serial(
                 candidate_models.append(candidate_model)
 
         prompt_text = (
-            "You are an expert ANPR license plate reader. The image shows vehicle context followed by a magnified "
-            "plate-region crop from that same frame. Read a plate only when its characters are visually supported; do not infer "
-            "missing characters. Extract and output ONLY the exact uppercase alphanumeric "
-            "vehicle license plate number with NO spaces, dashes, or punctuation (examples: GJ01AB1234, MH12DE1432, "
-            "DL3CAA1111, GX15OGJ, AP05JEO). If no plate is visible or readable, output NONE. Do not explain.\nPlate number:"
+            "Analyze the vehicle context and magnified plate region. Return exactly one JSON object with keys "
+            "plate, plate_country, vehicle_brand, vehicle_model, vehicle_type. Plate must contain only visually supported "
+            "uppercase alphanumeric characters with no spaces. Use empty strings for uncertain brand, model, type, or country. "
+            "Never infer missing plate characters. Example: {\"plate\":\"GJ01AB1234\",\"plate_country\":\"India\","
+            "\"vehicle_brand\":\"Tata\",\"vehicle_model\":\"Nexon\",\"vehicle_type\":\"SUV\"}."
         )
 
         resp = None
@@ -3170,7 +3282,7 @@ def _extract_plate_via_gemini_vision_serial(
                 ],
                 "generationConfig": {
                     "temperature": 0.0,
-                    "maxOutputTokens": 60,
+                    "maxOutputTokens": 120,
                 },
             }
             try:
@@ -3264,6 +3376,10 @@ def _extract_plate_via_gemini_vision_serial(
                 raw_txt = ""
 
             if raw_txt and "NONE" not in raw_txt and "UNREADABLE" not in raw_txt:
+                vision_plate, _ = _extract_vision_plate_and_metadata(raw_txt)
+                if vision_plate:
+                    logger.info("⚡ [PRIMARY Gemini Vision] Verified plate: %s", vision_plate)
+                    return vision_plate, 0.70
                 candidates: List[str] = []
                 for pat in (
                     r"\b[A-Z]{2}\s*[0-9]{1,2}\s*[A-Z]{1,3}\s*[0-9]{3,4}\b",
@@ -3422,9 +3538,9 @@ def _extract_plate_via_groq_vision(
                     {
                         "role": "system",
                         "content": (
-                            "You are an ANPR license plate reader. Output ONLY the exact uppercase alphanumeric "
-                            "license plate characters with NO spaces or punctuation (examples: GX15OGJ, AP05JEO, "
-                            "KH05ZZK, LW13VCV, NA13HRU, GJ01AB1234), or NONE if no plate is readable. Do not explain."
+                            "Return exactly one JSON object with plate, plate_country, vehicle_brand, vehicle_model, and vehicle_type. "
+                            "Read a plate only when its characters are visible. Plate uses uppercase alphanumeric characters with no "
+                            "spaces. Use empty strings for uncertain fields; never invent missing characters."
                         ),
                     },
                     {
@@ -3432,7 +3548,7 @@ def _extract_plate_via_groq_vision(
                         "content": [
                             {
                                 "type": "text",
-                                "text": "Plate number:",
+                                "text": "Read the vehicle and its plate crop.",
                             },
                             {
                                 "type": "image_url",
@@ -3459,6 +3575,10 @@ def _extract_plate_via_groq_vision(
                 .upper()
             )
             if raw_txt and "NONE" not in raw_txt and "UNREADABLE" not in raw_txt:
+                vision_plate, _ = _extract_vision_plate_and_metadata(raw_txt)
+                if vision_plate:
+                    logger.info("⚡ [PRIMARY Groq Vision qwen3.8-27b] Verified plate: %s", vision_plate)
+                    return vision_plate, 0.70
                 candidates: List[str] = []
                 # 1. Check space-tolerant UK/EU (e.g. 'GX15 OGJ') and Indian HSRP (e.g. 'GJ 01 AB 1234') patterns first
                 for pat in (
@@ -3538,13 +3658,13 @@ def _extract_plate_via_gpt_vision(
             json={
                 "model": get_openai_model(),
                 "store": False,
-                "max_output_tokens": 24,
+                "max_output_tokens": 96,
                 "input": [{
                     "role": "user",
                     "content": [
                         {
                             "type": "input_text",
-                            "text": "Read the vehicle license plate. Reply with only its uppercase alphanumeric characters, with no spaces or punctuation. Reply NONE when the plate is not clearly readable.",
+                            "text": "Return exactly one JSON object with plate, plate_country, vehicle_brand, vehicle_model, and vehicle_type. Read the plate only when its characters are clearly visible. Use uppercase alphanumeric plate text with no spaces. Use empty strings for uncertain fields and never infer missing characters.",
                         },
                         {
                             "type": "input_image",
@@ -3576,11 +3696,10 @@ def _extract_plate_via_gpt_vision(
                 for content in item.get("content", []) if isinstance(item, dict) else []:
                     if content.get("type") == "output_text":
                         output_text += str(content.get("text", ""))
-        for token in re.findall(r"[A-Z0-9]{6,12}", output_text.upper()):
-            plate = sanitize_indian_plate(token)
-            if plate:
-                logger.info("⚡ [PRIMARY GPT Vision %s] Verified plate: %s", get_openai_model(), plate)
-                return plate, 0.70
+        plate, _ = _extract_vision_plate_and_metadata(output_text)
+        if plate:
+            logger.info("⚡ [PRIMARY GPT Vision %s] Verified plate: %s", get_openai_model(), plate)
+            return plate, 0.70
     except Exception as exc:
         logger.debug("GPT Vision OCR notice: %s", exc)
     return "", 0.0
@@ -3865,6 +3984,7 @@ def _process_gemini_vehicle_crop_bg(
         engine_mode = get_anpr_engine_mode()
         candidate, candidate_conf = "", 0.0
         reader_name = "Local OCR"
+        vision_metadata: Dict[str, str] = {}
         cloud_qualified, quality_reason = _is_cloud_ocr_candidate(
             plate_crop, plate_source, plate_detector_confidence
         )
@@ -3877,6 +3997,7 @@ def _process_gemini_vehicle_crop_bg(
                 if provider != selected_provider
             )
             for provider in provider_order:
+                _clear_latest_vision_metadata()
                 if provider == "groq" and get_groq_api_key():
                     candidate, candidate_conf = _extract_plate_via_groq_vision(
                         veh_crop,
@@ -3905,6 +4026,7 @@ def _process_gemini_vehicle_crop_bg(
                     )
                     reader_name = "GPT"
                 if candidate:
+                    vision_metadata = _take_latest_vision_metadata()
                     break
         elif engine_mode != "local" and get_anpr_llm_quality_filter():
             logger.info(
@@ -3987,6 +4109,10 @@ def _process_gemini_vehicle_crop_bg(
                 speed_kmh=42 + (hash(best_plate) % 18),
                 is_threat=is_threat,
                 model=f"{display_style} ({int(best_conf * 100)}% YOLO + {reader_name})",
+                vehicle_brand=vision_metadata.get("vehicle_brand", ""),
+                vehicle_model_name=vision_metadata.get("vehicle_model", ""),
+                plate_country=vision_metadata.get("plate_country", ""),
+                vision_vehicle_type=vision_metadata.get("vehicle_type", ""),
             )
 
         # Keep the best selected frame even when Gemini cannot read the plate.
@@ -4006,6 +4132,7 @@ def _process_gemini_vehicle_crop_bg(
             is_threat=is_threat,
             is_custom_feed=is_custom_feed,
             track_id=track_id,
+            vision_metadata=vision_metadata,
         )
         return bool(best_plate)
     except Exception as exc:
