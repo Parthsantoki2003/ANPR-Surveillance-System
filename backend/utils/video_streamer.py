@@ -409,7 +409,7 @@ def _sanitize_single_indian_candidate(cleaned: str) -> str:
     if len(cleaned) < 8 or len(cleaned) > 11:
         return ""
 
-    to_letter = {"0": "O", "1": "I", "2": "Z", "4": "A", "5": "S", "6": "G", "8": "B"}
+    to_letter = {"0": "O", "1": "I", "2": "Z", "3": "J", "4": "A", "5": "S", "6": "G", "7": "T", "8": "B", "9": "D"}
     to_digit = {"O": "0", "D": "0", "Q": "0", "I": "1", "L": "1", "Z": "2", "A": "4", "S": "5", "G": "6", "B": "8", "T": "1"}
     strict_digit = {"O": "0", "D": "0", "Q": "0", "I": "1", "L": "1"}
 
@@ -438,7 +438,10 @@ def _sanitize_single_indian_candidate(cleaned: str) -> str:
     state = s0 + s1
     if state not in VALID_STATE_CODES:
         state_fixes = {
-            "6J": "GJ", "G1": "GJ", "G3": "GJ", "QJ": "GJ", "CJ": "GJ", "0J": "GJ", "OJ": "GJ", "C1": "GJ",
+            "6J": "GJ", "G1": "GJ", "G3": "GJ", "QJ": "GJ", "CJ": "GJ", "0J": "GJ", "OJ": "GJ", "C1": "GJ", "C3": "GJ",
+            "5J": "GJ", "SJ": "GJ", "53": "GJ", "S3": "GJ", "51": "GJ", "SI": "GJ", "5I": "GJ",
+            "61": "GJ", "6I": "GJ", "63": "GJ", "3J": "GJ", "31": "GJ", "36": "GJ", "33": "GJ",
+            "13": "GJ", "1J": "GJ", "IJ": "GJ", "I3": "GJ", "01": "GJ", "03": "GJ",
             "M1": "MH", "M4": "MH", "W1": "MH", "N1": "MH", "MN": "MH",
             "0L": "DL", "D1": "DL", "OL": "DL", "DI": "DL",
             "K4": "KA", "R1": "RJ", "R3": "RJ", "H1": "HR", "H2": "HR",
@@ -446,6 +449,8 @@ def _sanitize_single_indian_candidate(cleaned: str) -> str:
         }
         if state in state_fixes:
             state = state_fixes[state]
+        elif (cleaned[0] + cleaned[1]) in state_fixes:
+            state = state_fixes[cleaned[0] + cleaned[1]]
         else:
             return ""
 
@@ -551,6 +556,13 @@ def sanitize_indian_plate(raw_text: str) -> str:
             if res_uk:
                 wl_after = match_watchlist_plate(res_uk)
                 return wl_after or res_uk
+
+    # 6. Prefix recovery for 7-8 char Indian plates missing State Code (e.g. '03PD2863', '32K9819' on Gujarat cameras)
+    if len(cleaned) in (7, 8):
+        res_pfx = _sanitize_single_indian_candidate("GJ" + cleaned)
+        if res_pfx:
+            wl_after = match_watchlist_plate(res_pfx)
+            return wl_after or res_pfx
 
     return ""
 
@@ -1996,17 +2008,21 @@ def _extract_genuine_plate_bg(
                         import torch
                         p_dev = 0 if torch.cuda.is_available() else "cpu"
                         p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device=p_dev, conf=0.18, iou=0.35)[0]
+                    boxes_found = []
                     for pb in p_res_bg.boxes:
                         px1, py1, px2, py2 = [int(v) for v in pb.xyxy[0]]
                         pw_p, ph_p = px2 - px1, py2 - py1
+                        b_cf = float(pb.conf[0]) if pb.conf is not None else 0.5
                         if pw_p >= 10 and ph_p >= 5:
                             pad_x = max(3, int(pw_p * 0.10))
                             pad_y = max(2, int(ph_p * 0.15))
                             p_sub = veh_crop[max(0, py1 - pad_y):min(ch, py2 + pad_y), max(0, px1 - pad_x):min(cw, px2 + pad_x)]
                             if p_sub.size > 0:
-                                roi_candidates.insert(0, (p_sub.copy(), True))
-                                found_yolo_pbox = True
-                                break
+                                boxes_found.append((b_cf, p_sub.copy()))
+                    boxes_found.sort(key=lambda x: x[0], reverse=True)
+                    for _, sub_c in boxes_found[:3]:
+                        roi_candidates.append((sub_c, True))
+                        found_yolo_pbox = True
                 except Exception:
                     pass
             if not found_yolo_pbox:
@@ -2033,7 +2049,7 @@ def _extract_genuine_plate_bg(
         already_complete = bool(
             best_plate
             and (
-                (len(best_plate) == 10 and INDIAN_PLATE_REGEX.match(best_plate))
+                (len(best_plate) in (9, 10) and INDIAN_PLATE_REGEX.match(best_plate))
                 or (len(best_plate) == 7 and UK_EU_PLATE_REGEX.match(best_plate))
             )
         )
@@ -2062,8 +2078,8 @@ def _extract_genuine_plate_bg(
             ):
                 return
 
-            # 2. Groq LPU Vision AI (qwen/qwen3.8-27b) — only when ANPR_ENGINE_MODE="llm" OR when a real plate box was found (`direct_plate_crop is not None`)
-            if (engine_mode == "llm" or (engine_mode == "hybrid" and direct_plate_crop is not None and not best_plate)) and get_groq_api_key():
+            # 2. Groq LPU Vision AI (qwen/qwen3.8-27b) — in "llm" mode OR "hybrid" fallback when local OCR doesn't find a complete plate
+            if (engine_mode == "llm" or (engine_mode == "hybrid" and not best_plate and best_roi_crop is not None and best_roi_crop.size > 0)) and get_groq_api_key():
                 groq_plate, groq_conf = _extract_plate_via_groq_vision(
                     veh_crop,
                     best_roi_crop,
@@ -2112,8 +2128,38 @@ def _extract_genuine_plate_bg(
             now_ts = time.time()
             _LIVE_PLATE_CACHE[camera_id] = (best_plate, is_threat, now_ts)
 
+            # Calculate plate offset relative to vehicle center for motion compensation
+            plate_offset_x = None
+            plate_offset_y = None
+            if best_roi_crop is not None and best_roi_crop.size > 0:
+                # Estimate where the plate was found within the vehicle crop
+                plate_crop_height, plate_crop_width = best_roi_crop.shape[:2]
+                if plate_crop_width > 0 and plate_crop_height > 0:
+                    # For license plates, estimate position:
+                    # Typically plates are in the lower 60% and horizontally centered
+                    plate_center_x = plate_crop_width // 2
+                    plate_center_y = int(plate_crop_height * 0.65)  # Focus on lower area (plates are usually lower)
+
+                    # Convert to normalized coordinates relative to vehicle crop
+                    norm_plate_x_in_crop = plate_center_x / plate_crop_width
+                    norm_plate_y_in_crop = plate_center_y / plate_crop_height
+
+                    # Convert to offset from vehicle center (0.5, 0.5 in normalized vehicle coords)
+                    plate_offset_x = (norm_plate_x_in_crop - 0.5) * 0.4  # Reduced range
+                    plate_offset_y = (norm_plate_y_in_crop - 0.5) * 0.4
+
+                    # Apply heuristics based on typical plate positioning:
+                    # Plates are usually horizontally centered
+                    plate_offset_x = plate_offset_x * 0.5  # Strong centering bias
+                    # Plates are usually in the lower part (positive y offset from center)
+                    if plate_offset_y < 0:
+                        plate_offset_y = abs(plate_offset_y) * 0.3  # Reduced downward bias
+
             # Lock best plate directly onto the persistent SORT track (`track_id` / `car_id`)
-            _lock_plate_to_camera_track(camera_id, norm_cx, norm_cy, best_plate, best_conf, is_threat, track_id)
+            _lock_plate_to_camera_track(
+                camera_id, norm_cx, norm_cy, best_plate, best_conf, is_threat, track_id,
+                plate_offset_x, plate_offset_y
+            )
 
             # Update per-track spatial plate cache for this camera
             track_list = _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])
@@ -2277,10 +2323,12 @@ def _save_vehicle_capture_to_camera_folder(
                         return
                     decoded_plate = prev_plate
 
-            if prev_plate and decoded_plate:
+            if prev_plate and not decoded_plate:
+                decoded_plate = prev_plate
+            elif prev_plate and decoded_plate:
                 if _is_valid_complete_plate(prev_plate) and not is_threat:
                     decoded_plate = prev_plate
-                elif len(prev_plate) == 10 and INDIAN_PLATE_REGEX.match(prev_plate) and len(decoded_plate) < 10:
+                elif len(prev_plate) in (9, 10) and INDIAN_PLATE_REGEX.match(prev_plate) and len(decoded_plate) < len(prev_plate):
                     decoded_plate = prev_plate
                 elif len(prev_plate) >= len(decoded_plate):
                     decoded_plate = prev_plate
@@ -2671,10 +2719,15 @@ def get_fast_plate_ocr_model():
             if _FAST_PLATE_OCR_MODEL is None:
                 try:
                     from fast_plate_ocr import LicensePlateRecognizer
-                    _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v1-global-model")
-                    logger.info("⚡ Initialized Local FastPlateOCR Neural Transformer (cct-xs-v1-global-model)")
-                except Exception as e:
-                    logger.warning(f"FastPlateOCR init warning: {e}")
+                    _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v2-global-model", device="auto")
+                    logger.info("⚡ Initialized Local FastPlateOCR Neural Transformer (cct-xs-v2-global-model)")
+                except Exception:
+                    try:
+                        from fast_plate_ocr import LicensePlateRecognizer
+                        _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v1-global-model")
+                        logger.info("⚡ Initialized Local FastPlateOCR Neural Transformer fallback (cct-xs-v1-global-model)")
+                    except Exception as e:
+                        logger.warning(f"FastPlateOCR init warning: {e}")
     return _FAST_PLATE_OCR_MODEL
 
 
@@ -2701,8 +2754,8 @@ def _recover_10char_indian_hsrp(
     rapid_ocr: Any,
 ) -> str:
     """
-    Fast (<25ms) 10-character Indian HSRP recovery (e.g. GJ25AA4345, GJ05JF6480) when FastPlateOCR
-    (`cct-xs-v1-global-model`) hits its 9-character architectural slot ceiling (`max_plate_slots=9`).
+    Fast (<25ms) 9/10-character Indian HSRP recovery (e.g. GJ25AA4345, GJ32K9819, GJ03PD2863)
+    when FastPlateOCR hits its 9-character architectural slot ceiling (`max_plate_slots=9`).
     Uses a dedicated `_RAPID_OCR_LOCK` so `/api/cameras/{id}/detect` bounding boxes are NEVER blocked!
     """
     import cv2
@@ -2710,47 +2763,54 @@ def _recover_10char_indian_hsrp(
     if crop_img is None or crop_img.size == 0:
         return ""
 
-    zoom = cv2.resize(crop_img, (232, 68), interpolation=cv2.INTER_CUBIC)
+    test_zooms = [cv2.resize(crop_img, (232, 68), interpolation=cv2.INTER_CUBIC)]
+    ch_z, cw_z = crop_img.shape[:2]
+    if ch_z >= 16 and cw_z >= 36:
+        # 12% outer border trimmed to strip bezel & bracket shadow
+        trim_c = crop_img[int(ch_z * 0.12):int(ch_z * 0.88), int(cw_z * 0.10):int(cw_z * 0.90)]
+        if trim_c.size > 0:
+            test_zooms.append(cv2.resize(trim_c, (232, 68), interpolation=cv2.INTER_CUBIC))
 
-    # 1. Ultra-fast (~6ms) Split-Window FastPlateOCR (Left 56% + Right 56% stitched overlap)
-    if fast_ocr is not None:
-        try:
-            rw = zoom.shape[1]
-            left_crop = zoom[:, :int(rw * 0.56)]
-            right_crop = zoom[:, int(rw * 0.44):]
-            p_left = fast_ocr.run(left_crop)
-            p_right = fast_ocr.run(right_crop)
-            l_str = re.sub(r"[^A-Z0-9]", "", str(getattr(p_left[0] if isinstance(p_left, list) else p_left, "plate", "")).upper())
-            r_str = re.sub(r"[^A-Z0-9]", "", str(getattr(p_right[0] if isinstance(p_right, list) else p_right, "plate", "")).upper())
-            if len(l_str) >= 4 and len(r_str) >= 5:
-                for stitched in (l_str[:4] + r_str[-6:], l_str[:5] + r_str[-5:]):
-                    if len(stitched) == 10:
-                        s = sanitize_indian_plate(stitched)
-                        if len(s) == 10 and INDIAN_PLATE_REGEX.match(s):
-                            return s
-        except Exception:
-            pass
+    for zoom in test_zooms:
+        # 1. Ultra-fast (~6ms) Split-Window FastPlateOCR (Left 56% + Right 56% stitched overlap)
+        if fast_ocr is not None:
+            try:
+                rw = zoom.shape[1]
+                left_crop = zoom[:, :int(rw * 0.56)]
+                right_crop = zoom[:, int(rw * 0.44):]
+                p_left = fast_ocr.run(left_crop)
+                p_right = fast_ocr.run(right_crop)
+                l_str = re.sub(r"[^A-Z0-9]", "", str(getattr(p_left[0] if isinstance(p_left, list) else p_left, "plate", "")).upper())
+                r_str = re.sub(r"[^A-Z0-9]", "", str(getattr(p_right[0] if isinstance(p_right, list) else p_right, "plate", "")).upper())
+                if len(l_str) >= 4 and len(r_str) >= 5:
+                    for stitched in (l_str[:4] + r_str[-6:], l_str[:5] + r_str[-5:]):
+                        if len(stitched) in (9, 10):
+                            s = sanitize_indian_plate(stitched)
+                            if len(s) in (9, 10) and INDIAN_PLATE_REGEX.match(s):
+                                return s
+            except Exception:
+                pass
 
-    # 2. RapidOCR PP-OCRv4 Direct CRNN Recognizer (~11ms, 10x faster than DBNet use_det=True!)
-    if rapid_ocr is not None:
-        try:
-            with _RAPID_OCR_LOCK:
-                r_rec, _ = rapid_ocr(zoom, use_det=False, use_cls=False, use_rec=True)
-            for item in (r_rec or []):
-                txt = str(item[0]).strip().upper()
-                s = sanitize_indian_plate(txt)
-                if len(s) == 10 and INDIAN_PLATE_REGEX.match(s):
-                    return s  # FIXED: fast recognizer succeeded; skip the slower full detection pass
-            # FIXED: only run full DBNet detection pass when fast recognizer found nothing
-            with _RAPID_OCR_LOCK:
-                r_det, _ = rapid_ocr(zoom)
-            for item in (r_det or []):
-                txt = str(item[1]).strip().upper()
-                s = sanitize_indian_plate(txt)
-                if len(s) == 10 and INDIAN_PLATE_REGEX.match(s):
-                    return s
-        except Exception:
-            pass
+        # 2. RapidOCR PP-OCRv4 Direct CRNN Recognizer (~11ms, 10x faster than DBNet use_det=True!)
+        if rapid_ocr is not None:
+            try:
+                with _RAPID_OCR_LOCK:
+                    r_rec, _ = rapid_ocr(zoom, use_det=False, use_cls=False, use_rec=True)
+                for item in (r_rec or []):
+                    txt = str(item[0]).strip().upper()
+                    s = sanitize_indian_plate(txt)
+                    if len(s) in (9, 10) and INDIAN_PLATE_REGEX.match(s):
+                        return s  # FIXED: fast recognizer succeeded; skip the slower full detection pass
+                # Full DBNet detection pass
+                with _RAPID_OCR_LOCK:
+                    r_det, _ = rapid_ocr(zoom)
+                for item in (r_det or []):
+                    txt = str(item[1]).strip().upper()
+                    s = sanitize_indian_plate(txt)
+                    if len(s) in (9, 10) and INDIAN_PLATE_REGEX.match(s):
+                        return s
+            except Exception:
+                pass
 
     return ""
 
@@ -2777,63 +2837,59 @@ def _extract_plate_via_local_ai_ensemble(
     fast_ocr = get_fast_plate_ocr_model()
     rapid_ocr = get_rapid_ocr_model()
 
-    # Stage A: Dedicated FastPlateOCR Neural Transformer (cct-xs-v1-global-model) + 10-Char Indian HSRP Recovery
-    for (crop_img, has_pbox) in roi_candidates[:2]:
+    # Stage A: Dedicated FastPlateOCR Neural Transformer (cct-xs-v2-global-model) + 10-Char Indian HSRP Recovery
+    for (crop_img, has_pbox) in roi_candidates[:3]:
         if crop_img is None or crop_img.size == 0:
             continue
         ch_i, cw_i = crop_img.shape[:2]
         if ch_i < 6 or cw_i < 14:
             continue
 
-        # 1. FastPlateOCR CCT-XS (trained 100% on cropped license plates)
+        # 1. FastPlateOCR CCT-XS v2 (trained 100% on cropped license plates)
         if fast_ocr is not None:
             try:
-                if ch_i < 8 or cw_i < 24:
-                    continue
-                test_crops = [crop_img]
-                if cw_i < 160:
-                    test_crops.append(cv2.resize(crop_img, (192, 56), interpolation=cv2.INTER_LANCZOS4))
-                for tc in test_crops:
-                    with _LOCAL_PLATE_AI_LOCK:
-                        res = fast_ocr.run(tc, return_confidence=True)
-                    pred = res[0] if isinstance(res, list) else res
-                    raw_txt = str(getattr(pred, "plate", "")).replace("_", "").strip().upper()
-                    c_probs = getattr(pred, "char_probs", None)
-                    if c_probs is not None and len(c_probs) > 0:
-                        mean_cf = float(np.mean(c_probs))
-                        min_cf = float(np.min(c_probs))
-                    else:
-                        mean_cf, min_cf = 0.90, 0.70
+                if ch_i >= 8 and cw_i >= 20:
+                    test_crops = [crop_img]
+                    if cw_i < 160:
+                        test_crops.append(cv2.resize(crop_img, (192, 56), interpolation=cv2.INTER_LANCZOS4))
+                    for tc in test_crops:
+                        with _LOCAL_PLATE_AI_LOCK:
+                            res = fast_ocr.run(tc, return_confidence=True)
+                        pred = res[0] if isinstance(res, list) else res
+                        raw_txt = str(getattr(pred, "plate", "")).replace("_", "").strip().upper()
+                        c_probs = getattr(pred, "char_probs", None)
+                        if c_probs is not None and len(c_probs) > 0:
+                            mean_cf = float(np.mean(c_probs))
+                            min_cf = float(np.min(c_probs))
+                        else:
+                            mean_cf, min_cf = 0.90, 0.70
 
-                    # Per-character probability gate — lowered for real-world 320p plate crops
-                    if mean_cf < 0.68 or min_cf < 0.18:
-                        continue
+                        # Per-character probability gate
+                        if mean_cf < 0.48 or min_cf < 0.10:
+                            continue
 
-                    # Check if this plate is an Indian HSRP candidate (starts with Indian State Prefix or length >= 8)
-                    # Because FastPlateOCR has a 9-character slot limit (max_plate_slots=9), 10-char Indian plates
-                    # like GJ25AA4345 or GJ05JF6480 drop 1 char in FastPlateOCR. Recover all 10 chars via RapidOCR + Split-FPO!
-                    is_indian_candidate = (
-                        len(raw_txt) >= 8
-                        or raw_txt[:2] in INDIAN_NON_UK_PREFIXES
-                    )
-                    recovered_10 = ""
-                    if is_indian_candidate:
-                        recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
+                        # Check if this plate is an Indian HSRP candidate or standard plate
+                        is_indian_candidate = (
+                            len(raw_txt) >= 7
+                            or raw_txt[:2] in INDIAN_NON_UK_PREFIXES
+                            or any(raw_txt.startswith(p) for p in ("GJ", "6J", "5J", "3J", "MH", "DL", "KA", "HR", "RJ", "UP"))
+                        )
+                        recovered_10 = ""
+                        if is_indian_candidate:
+                            recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
 
-                    sanitized = recovered_10 or sanitize_indian_plate(raw_txt)
-                    if sanitized and len(sanitized) >= 5:
-                        is_std = bool(INDIAN_PLATE_REGEX.match(sanitized) or UK_EU_PLATE_REGEX.match(sanitized))
-                        cf_val = 0.97 if recovered_10 else min(0.99, max(0.88, mean_cf))
-                        # Always run temporal vote — accumulation can complete partial plates
-                        voted_p, voted_cf = _record_temporal_plate_vote(camera_id, norm_cx, norm_cy, sanitized, cf_val)
-                        final_p = voted_p or sanitized
-                        final_cf = max(cf_val, voted_cf)
-                        # Accept if standard format OR vote-confirmed with enough confidence
-                        if is_std or (voted_cf >= 0.94 and len(final_p) >= 7):
-                            if final_cf > best_conf or is_plate_threat(final_p):
-                                best_plate, best_conf, best_crop = final_p, final_cf, crop_img
-                            logger.info(f"⚡ [Local AI FastPlateOCR+RapidOCR] Verified plate: {best_plate} (len={len(best_plate)}, mean={mean_cf:.3f})")
-                            return best_plate, best_conf, best_crop
+                        sanitized = recovered_10 or sanitize_indian_plate(raw_txt)
+                        if sanitized and len(sanitized) >= 5:
+                            is_std = bool(INDIAN_PLATE_REGEX.match(sanitized) or UK_EU_PLATE_REGEX.match(sanitized))
+                            cf_val = 0.97 if recovered_10 else min(0.99, max(0.85, mean_cf))
+                            voted_p, voted_cf = _record_temporal_plate_vote(camera_id, norm_cx, norm_cy, sanitized, cf_val)
+                            final_p = voted_p or sanitized
+                            final_cf = max(cf_val, voted_cf)
+                            if is_std or (voted_cf >= 0.92 and len(final_p) >= 7):
+                                if final_cf > best_conf or is_plate_threat(final_p):
+                                    best_plate, best_conf, best_crop = final_p, final_cf, crop_img
+                                logger.info(f"⚡ [Local AI FastPlateOCR+RapidOCR] Verified plate: {best_plate} (len={len(best_plate)}, mean={mean_cf:.3f})")
+                                return best_plate, best_conf, best_crop
             except Exception as e:
                 logger.debug(f"FastPlateOCR notice: {e}")
 
@@ -3051,12 +3107,16 @@ def _lock_plate_to_camera_track(
     plate_score: float,
     is_threat: bool,
     track_id: Optional[int] = None,
+    plate_offset_x: Optional[float] = None,
+    plate_offset_y: Optional[float] = None,
 ) -> None:
     """
     C:\\Yolov8 `visualize.py` real-time equivalent:
     Locks the highest-confidence license plate string (`best_plate`, `best_score`)
     permanently onto the vehicle's persistent `track_id` (`car_id`).
     Once a track has a valid, complete plate, it is locked permanently and never mutated by jitter.
+
+    Also stores plate position offset relative to vehicle center for motion compensation.
     """
     if not plate_str:
         return
@@ -3081,6 +3141,11 @@ def _lock_plate_to_camera_track(
                 if is_threat and not target_trk.get("is_threat"):
                     target_trk["best_plate"] = plate_str
                     target_trk["is_threat"] = True
+                # Still update plate offset if provided
+                if plate_offset_x is not None and plate_offset_y is not None:
+                    target_trk["plate_offset_x"] = plate_offset_x
+                    target_trk["plate_offset_y"] = plate_offset_y
+                    target_trk["plate_offset_timestamp"] = time.time()
                 return
 
             if (
@@ -3092,6 +3157,11 @@ def _lock_plate_to_camera_track(
                 target_trk["best_plate"] = plate_str
                 target_trk["best_score"] = max(old_sc, float(plate_score), 0.94)
                 target_trk["is_threat"] = bool(is_threat or target_trk.get("is_threat"))
+                # Store plate offset for motion compensation
+                if plate_offset_x is not None and plate_offset_y is not None:
+                    target_trk["plate_offset_x"] = plate_offset_x
+                    target_trk["plate_offset_y"] = plate_offset_y
+                    target_trk["plate_offset_timestamp"] = time.time()
 
 
 def _match_or_create_sort_track(
@@ -3244,6 +3314,9 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
     try:
         if is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
             return []
+
+        # Use standard confidence threshold for YOLO detection
+        # Speed-based adjustments can be applied per-track later in the pipeline if needed
         results = yolo_veh.predict(
             frame, verbose=False, imgsz=infer_sz, device=0 if use_cuda else "cpu", conf=0.15, iou=0.45, agnostic_nms=True, classes=[0, 1, 2, 3, 5, 7]
         )[0]
@@ -3403,11 +3476,73 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
             # FIXED: lowered min size 46×28→32×20 px — distant vehicles at CCTV mounting height are smaller than old threshold
             and (ref_vw >= 32 and ref_vh >= 20)
         ):
-            pad_vx = max(8, int(vw * 0.10))
-            pad_vy = max(8, int(vh * 0.10))
-            ix1, iy1 = max(0, int(x1) - pad_vx), max(0, int(y1) - pad_vy)
-            ix2, iy2 = min(w, int(x2) + pad_vx), min(h, int(y2) + pad_vy)
-            if (ix2 - ix1) >= 24 and (iy2 - iy1) >= 16:
+            # Calculate motion-compensated ROI based on vehicle velocity and historical plate position
+            track_data = _CAMERA_SORT_TRACKERS.get(camera_id, {}).get(tid, {})
+            prev_plate_offset_x = track_data.get("plate_offset_x", 0.0)
+            prev_plate_offset_y = track_data.get("plate_offset_y", 0.0)
+            prev_offset_timestamp = track_data.get("plate_offset_timestamp", 0)
+
+            # Calculate time since last plate (with safety)
+            time_since_last_plate = 0.0
+            if prev_offset_timestamp > 0:
+                time_since_last_plate = time.time() - prev_offset_timestamp
+                # Cap at reasonable value to prevent extreme confidence factors
+                time_since_last_plate = min(time_since_last_plate, 2.0)
+
+            # Predict vehicle movement since last plate detection
+            pred_norm_cx = norm_cx
+            pred_norm_cy = norm_cy
+            if time_since_last_plate > 0 and len(track_data) > 2:  # Only predict if we have velocity data
+                pred_norm_cx = norm_cx + (track_data.get("vx", 0.0) * time_since_last_plate * 0.1)
+                pred_norm_cy = norm_cy + (track_data.get("vy", 0.0) * time_since_last_plate * 0.1)
+
+            # Predict plate position based on vehicle movement + historical offset
+            predicted_plate_norm_x = pred_norm_cx + prev_plate_offset_x
+            predicted_plate_norm_y = pred_norm_cy + prev_plate_offset_y
+
+            # Clamp to valid range [0, 1]
+            predicted_plate_norm_x = max(0.0, min(1.0, predicted_plate_norm_x))
+            predicted_plate_norm_y = max(0.0, min(1.0, predicted_plate_norm_y))
+
+            # Convert to pixel coordinates
+            plate_pixel_x = int(predicted_plate_norm_x * w)
+            plate_pixel_y = int(predicted_plate_norm_y * h)
+
+            # Calculate ROI based on vehicle dimensions with vertical bias for plate position
+            # This ensures we capture sufficient vehicle context for storage while biasing toward
+            # the lower vehicle area where license plates are typically found
+
+            # Bias factor for vertical position (0.0 = center, 0.5 = fully biased to bottom)
+            plate_bias_y = 0.25  # Bias downward to favor lower vehicle area
+
+            # Base dimensions - vehicle size with modest padding (similar to fallback approach)
+            pad_ratio = 0.05  # 5% padding each side
+            base_width = vw + 2 * max(8, int(vw * pad_ratio))
+            base_height = vh + 2 * max(8, int(vh * pad_ratio))
+
+            # Apply confidence factor to prevent excessive growth when prediction is uncertain
+            # Less aggressive decay than before to ensure we always get reasonable vehicle context
+            confidence_factor = max(0.7, 1.0 - (time_since_last_plate * 0.2))  # 70% min confidence
+            width = int(base_width * confidence_factor)
+            height = int(base_height * confidence_factor)
+
+            # Ensure minimum viable size for both OCR and vehicle representation
+            width = max(width, 60)
+            height = max(height, 40)
+
+            # Use predicted plate position as the center of the ROI
+            # This incorporates both motion prediction and historical plate offset data
+            center_x = int(predicted_plate_norm_x * w)
+            center_y = int(predicted_plate_norm_y * h)
+
+            # Calculate final ROI boundaries with bounds checking
+            ix1 = max(0, center_x - width // 2)
+            iy1 = max(0, center_y - height // 2)
+            ix2 = min(w, center_x + width // 2)
+            iy2 = min(h, center_y + height // 2)
+
+            # Validate ROI is large enough for processing
+            if (ix2 - ix1) >= 20 and (iy2 - iy1) >= 12:
                 veh_crop_arr = frame[iy1:iy2, ix1:ix2].copy()
                 unclipped_bonus = 400000 if (0.35 <= (y2 / float(h)) <= 0.96) else 0
                 undecoded_bonus = 2000000 if (sync_decoded_plate and len(sync_decoded_plate) < 10) else (0 if already_decoded else 1500000)
@@ -3425,6 +3560,30 @@ def detect_vehicles_on_frame_bytes(camera_id: str, raw_jpeg_bytes: bytes, is_cus
                     sync_decoded_plate,
                     tid,
                 ))
+            else:
+                # Fallback to original fixed padding if motion compensation fails
+                pad_vx = max(8, int(vw * 0.10))
+                pad_vy = max(8, int(vh * 0.10))
+                ix1, iy1 = max(0, int(x1) - pad_vx), max(0, int(y1) - pad_vy)
+                ix2, iy2 = min(w, int(x2) + pad_vx), min(h, int(y2) + pad_vy)
+                if (ix2 - ix1) >= 24 and (iy2 - iy1) >= 16:
+                    veh_crop_arr = frame[iy1:iy2, ix1:ix2].copy()
+                    unclipped_bonus = 400000 if (0.35 <= (y2 / float(h)) <= 0.96) else 0
+                    undecoded_bonus = 2000000 if (sync_decoded_plate and len(sync_decoded_plate) < 10) else (0 if already_decoded else 1500000)
+                    priority_score = area + undecoded_bonus + unclipped_bonus
+                    ocr_jobs.append((
+                        priority_score,
+                        veh_crop_arr,
+                        style_key,
+                        display_style,
+                        conf,
+                        norm_cx,
+                        norm_cy,
+                        False,
+                        None,
+                        sync_decoded_plate,
+                        tid,
+                    ))
 
         is_sync_threat = bool(sort_trk.get("is_threat") or (sync_decoded_plate and is_plate_threat(sync_decoded_plate)))
         tracks.append({
