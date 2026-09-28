@@ -17,8 +17,10 @@ Federating heterogeneous surveillance cameras across **26 Government Departments
 
 ---
 
-## 📖 Complete Documentation
-* 📘 **Full Technical Proposal & High-Level Design (HLD):** [PROJECT_DOCUMENTATION.md](PROJECT_DOCUMENTATION.md)
+## 📖 Complete Documentation & Submission Suite
+* 📘 **Full Technical Proposal & High-Level Design (HLD):** [PROJECT_DOCUMENTATION.html](PROJECT_DOCUMENTATION.html) | [Markdown](PROJECT_DOCUMENTATION.md)
+* 🌐 **Official Submission Pack (HTML & PDF Ready):** [submission_html/index.html](submission_html/index.html)
+* 🗺️ **Architecture Workflow Diagram (Interactive Viewer & SVG):** [submission_html/architecture_workflow.html](submission_html/architecture_workflow.html) | [Raw .MMD](architecture_workflow.mmd)
 * 📋 **Official Challenge Statement & Requirements:** [hackathon.txt](hackathon.txt)
 * ⚙️ **Environment Configuration Template:** [.env.example](.env.example)
 
@@ -37,8 +39,8 @@ Federating heterogeneous surveillance cameras across **26 Government Departments
                                       ▼
 [ TIER 3: SENTINEL GPU AI VIDEO ANALYTICS & DUAL ANPR ENGINE (CUDA:0) ]
   1. YOLOv8 Vehicle Detector (12ms) ──> Two-Stage Plate Localizer (YOLO Plate @ 640p + Morphological Sobel)
-  2. Local Offline AI: FastPlateOCR (CCT-XS Vision Transformer) + RapidOCR (PP-OCRv4 CRNN ONNX)
-  3. Tri-Cloud Vision Fallback: Google Gemini 3.1/2.5 Pro | OpenAI GPT-4o | Groq LPU (qwen3.8-27b)
+  2. Primary Cloud Multimodal Vision: Google Gemini 3.1/2.5 Pro | OpenAI GPT-4o | Groq LPU (Zero-shot ANPR & JSON Attributes)
+  3. Offline Edge Backup: FastPlateOCR (CCT-XS Vision Transformer) + RapidOCR (PP-OCRv4 CRNN ONNX) (12ms Zero-Bandwidth Fallback)
   4. Temporal Peak-Quality Buffer (850ms debounce) + Pre-Cloud Quality Gate (Aspect Ratio, Sharpness, Contrast)
   5. Multi-Attribute JSON Extraction: Plate Number + Country + Brand + Model + Vehicle Type
                                       │
@@ -60,12 +62,13 @@ Federating heterogeneous surveillance cameras across **26 Government Departments
    - Preserves 100% of existing cameras, NVRs, and VMS investments across all 26 departments.
    - Completely eliminates forced hardware rip-and-replace costs.
 
-2. **Ultra-Low-Latency WebRTC WHEP Streaming:**
-   - Delivers butter-smooth 60 FPS live video at sub-150ms latency directly inside HTML5 `<video>` elements with 0 persistent server-side decoding overhead.
+2. **Ultra-Low-Latency WebRTC WHEP Streaming with Automatic RTSP Failover:**
+   - Delivers butter-smooth 60 FPS live video at sub-150ms latency directly inside HTML5 `<video>` elements with zero persistent server-side decoding overhead.
+   - Automatically switches to native RTSP/OpenCV (`/api/cameras/{id}/raw`) at 1080p if WebRTC times out, guaranteeing zero black screens during evaluation.
 
-3. **Dual-Tier ANPR Pipeline (Local Offline AI + Tri-Cloud Vision Fallback):**
-   - **100% Offline Edge Mode**: `FastPlateOCR (CCT-XS Transformer)` and `RapidOCR (PP-OCRv4 ONNX)` deliver sub-15ms inference with 0 API tokens consumed.
-   - **Tri-Cloud Vision AI**: Users can dynamically switch or cascade between **Google Gemini (3.1 Pro / 2.5 Pro)**, **OpenAI (GPT-4o / GPT-4o-mini)**, and **Groq (`qwen/qwen3.8-27b`)** directly from the UI.
+3. **Dual-Engine ANPR Architecture (Primary Cloud Vision + Offline Edge Backup):**
+   - **Primary Cloud Vision Engine**: Google Gemini (3.1 Pro / 2.5 Pro), OpenAI (GPT-4o), and Groq (`qwen3.8-27b`) deliver zero-shot vehicle detection, character recognition, and complete multi-attribute forensic JSON extraction.
+   - **100% Offline Edge Backup**: `FastPlateOCR (CCT-XS Transformer)` and `RapidOCR (PP-OCRv4 ONNX)` provide instant sub-12ms failover with 0 API tokens consumed during network outages or at offline checkposts.
 
 4. **Temporal Peak-Quality Frame Selector (`queue_high_res_ocr_crop`):**
    - Rather than executing OCR on the first distant, blurry frame entering a camera FOV, the system buffers candidate crops for $\sim 850\text{ ms}$, computes focus variance, crop area, and detector confidence, and dispatches **only the sharpest peak-quality frame** as the vehicle nears the camera.
