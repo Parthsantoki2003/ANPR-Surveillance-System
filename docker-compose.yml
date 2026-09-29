@@ -1,7 +1,4 @@
-version: '3.8'
-
 services:
-  # PostgreSQL with PostGIS Spatial Extensions
   postgres:
     image: postgis/postgis:15-3.3
     container_name: sentinel-postgres
@@ -14,18 +11,19 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./infra/docker/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./infra/docker/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sentinel_user -d sentinel"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 12
+      start_period: 10s
 
-  # Redis for O(1) Hot Watchlist Cache
   redis:
     image: redis:7-alpine
     container_name: sentinel-redis
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379"
     volumes:
@@ -34,88 +32,37 @@ services:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 12
 
-  # Apache Kafka Event Broker
-  kafka:
-    image: confluentinc/cp-kafka:7.5.0
-    container_name: sentinel-kafka
-    restart: unless-stopped
-    environment:
-      KAFKA_BROKER_ID: 1
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
-    ports:
-      - "9092:9092"
-      - "29092:29092"
-    depends_on:
-      - zookeeper
-    healthcheck:
-      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  # Zookeeper (Distributed Coordinator for Kafka)
-  zookeeper:
-    image: confluentinc/cp-zookeeper:7.5.0
-    container_name: sentinel-zookeeper
-    restart: unless-stopped
-    environment:
-      ZOOKEEPER_CLIENT_PORT: 2181
-      ZOOKEEPER_TICK_TIME: 2000
-    ports:
-      - "2181:2181"
-
-  # Elasticsearch for Timeline & Historical Search (Optional)
-  elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.10.0
-    container_name: sentinel-elasticsearch
-    restart: unless-stopped
-    environment:
-      discovery.type: single-node
-      xpack.security.enabled: "false"
-      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
-    ports:
-      - "9200:9200"
-    volumes:
-      - elasticsearch_data:/usr/share/elasticsearch/data
-
-  # FastAPI Core REST Backend & Real-Time SSE Streamer
   backend:
     build:
-      context: ./backend
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: backend/Dockerfile
     container_name: sentinel-backend
     restart: unless-stopped
-    ports:
-      - "8000:8000"
     env_file:
-      - ./backend/.env
+      - ./.env
     environment:
       DATABASE_URL: postgresql+asyncpg://sentinel_user:sentinel_pass@postgres:5432/sentinel
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SYNC_DATABASE_URL: postgresql://sentinel_user:sentinel_pass@postgres:5432/sentinel
       REDIS_URL: redis://redis:6379/0
-      ELASTICSEARCH_URL: http://elasticsearch:9000
-      ANPR_ENGINE_MODE: ${ANPR_ENGINE_MODE:-hybrid}
-      GROQ_API_KEY: ${GROQ_API_KEY:-}
-      SENTINEL_EMAIL: ${SENTINEL_EMAIL:-parthsantoki5834%40gmail.com}
-      SENTINEL_PASSWORD: ${SENTINEL_PASSWORD:-9D4P-2WNN-ZFG2}
-      SENTINEL_IP: ${SENTINEL_IP:-103.250.160.189}
-      SENTINEL_HLS_HOST: ${SENTINEL_HLS_HOST:-https://cctv.corp8.cloud}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      PYTHONUNBUFFERED: "1"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./custom_feeds:/app/custom_feeds
+      - ./captured_vehicles:/app/captured_vehicles
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    volumes:
-      - ./backend:/app
-      - ./custom_feeds:/custom_feeds
-      - ./captured_vehicles:/captured_vehicles
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent http://localhost:8000/api/feeds/status > /dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 45s
     deploy:
       resources:
         reservations:
@@ -124,7 +71,6 @@ services:
               count: all
               capabilities: [gpu]
 
-  # React Frontend Dashboard (Nginx Reverse Proxy + SPA)
   frontend:
     build:
       context: ./frontend
@@ -134,12 +80,12 @@ services:
     ports:
       - "3000:3000"
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   postgres_data:
   redis_data:
-  elasticsearch_data:
 
 networks:
   default:

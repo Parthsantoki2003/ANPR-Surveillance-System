@@ -24,7 +24,8 @@ redis>=5.0.0
 ultralytics>=8.0.0                   # YOLOv8 vehicle detector (CUDA)
 fast-plate-ocr[onnx]>=0.1.0          # FastPlateOCR CCT-XS dedicated plate neural transformer
 rapidocr-onnxruntime>=1.3.0          # RapidOCR PP-OCRv4 10-char HSRP recovery
-onnxruntime>=1.16.0
+# GPU package uses CUDA when available and safely falls back to CPU.
+onnxruntime-gpu>=1.16.0
 opencv-python-headless>=4.8.0
 numpy>=1.24.3
 # REMOVED: easyocr — initialized and warmed up but _evaluate_ocr_results never called in active OCR path

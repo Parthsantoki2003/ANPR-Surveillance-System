@@ -1,0 +1,32 @@
+# Local environments and VCS
+.git
+.gitignore
+.env
+backend/.env
+venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+
+# Runtime data is supplied by Compose mounts.
+captured_vehicles
+custom_feeds
+backend/sentinel.db
+sentinel.db
+backend.log
+backend/backend.log
+*.log
+
+# Frontend output and local dependencies
+frontend/node_modules
+frontend/dist
+frontend/vite.config.js.timestamp-*
+
+# Non-runtime project material
+.codex
+.agents
+scratch
+deepstream
+demos
+submission_html
+*.bak
