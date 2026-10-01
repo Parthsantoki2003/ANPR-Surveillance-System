@@ -1404,10 +1404,10 @@ async def upload_camera_custom_feed(camera_id: str, file: UploadFile = File(...)
         import shutil
         shutil.copyfileobj(file.file, buffer)
     
-    from utils.video_streamer import _STREAMER_HUB
+    from utils.video_streamer import get_camera_stream_hub
     os.environ[f"CUSTOM_RTSP_URL_{camera_id.upper()}"] = file_location
     
-    worker = _STREAMER_HUB.get_worker(camera_id)
+    worker = get_camera_stream_hub().get_worker(camera_id)
     if worker:
         worker.force_reopen = True
         
