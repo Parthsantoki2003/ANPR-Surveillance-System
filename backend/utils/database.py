@@ -39,6 +39,14 @@ class Database:
                 existing.whep_url = camera.whep_url
                 existing.zone_id = camera.zone_id
                 existing.status = camera.status
+                existing.installation_date = camera.installation_date
+                existing.maintenance_status = camera.maintenance_status
+                existing.vendor_name = camera.vendor_name
+                existing.storage_type = camera.storage_type
+                existing.retention_days = camera.retention_days
+                existing.department_owner = camera.department_owner
+                if camera.last_seen:
+                    existing.last_seen = camera.last_seen
                 existing.updated_at = datetime.now(timezone.utc)
                 db_camera = existing
             else:
@@ -52,6 +60,13 @@ class Database:
                     whep_url=camera.whep_url,
                     zone_id=camera.zone_id,
                     status=camera.status or "active",
+                    installation_date=camera.installation_date,
+                    maintenance_status=camera.maintenance_status,
+                    vendor_name=camera.vendor_name,
+                    storage_type=camera.storage_type,
+                    retention_days=camera.retention_days,
+                    department_owner=camera.department_owner,
+                    last_seen=camera.last_seen
                 )
                 session.add(db_camera)
 

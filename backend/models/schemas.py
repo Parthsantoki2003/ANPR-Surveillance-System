@@ -17,6 +17,13 @@ class CameraCreate(BaseModel):
     whep_url: Optional[str] = Field(None, description="WebRTC WHEP preview URL")
     zone_id: Optional[str] = Field("default-zone", description="Zone identifier")
     status: Optional[str] = Field("active", description="Camera status: active, offline, degraded")
+    installation_date: Optional[datetime] = Field(None, description="Installation timestamp")
+    maintenance_status: Optional[str] = Field("Online", description="Online, Offline, Degraded")
+    vendor_name: Optional[str] = Field(None, description="Vendor or manufacturer name")
+    storage_type: Optional[str] = Field("Edge", description="Storage architecture: Edge, Cloud, Local")
+    retention_days: Optional[int] = Field(7, description="Video retention period in days")
+    department_owner: Optional[str] = Field("Police", description="Department: Police, RTO, Civil Supplies")
+    last_seen: Optional[datetime] = Field(None, description="Timestamp of last successful ping")
 
 class CameraResponse(CameraCreate):
     id: UUID

@@ -2727,8 +2727,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                         {item.plate_number ? (
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                             <div className={`hsrp-plate-badge ${item.is_threat ? 'hsrp-threat' : ''}`}>
-                              <span className="hsrp-ind">IND</span>
-                              <span className="hsrp-num">{item.plate_number}</span>
+                                                            <span className="hsrp-num">{item.plate_number}</span>
                             </div>
                             {onSelectVehicle && (
                               <button
@@ -3282,8 +3281,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                               {veh.plate_text ? (
                                 <div className="lv-plate-verified-row">
                                   <div className={`hsrp-plate-badge ${veh.is_threat ? 'hsrp-threat' : ''}`}>
-                                    <span className="hsrp-ind">IND</span>
-                                    <span className="hsrp-num">{veh.plate_text}</span>
+                                                                        <span className="hsrp-num">{veh.plate_text}</span>
                                   </div>
                                   {onSelectVehicle && (
                                     <button
@@ -3351,8 +3349,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                             <div className="log-row-bottom">
                               {item.plate_number ? (
                                 <div className={`hsrp-plate-badge ${item.is_threat ? 'hsrp-threat' : ''}`}>
-                                  <span className="hsrp-ind">IND</span>
-                                  <span className="hsrp-num">{item.plate_number}</span>
+                                                                    <span className="hsrp-num">{item.plate_number}</span>
                                 </div>
                               ) : (
                                 <div className="log-unreadable-pill">

@@ -32,6 +32,16 @@ class Camera(Base):
     whep_url = Column(String(512), nullable=True)
     zone_id = Column(String(100), default="default-zone", index=True)
     status = Column(String(50), default="active")
+    
+    # Model 1 Hackathon Required Fields
+    installation_date = Column(DateTime(timezone=True), nullable=True)
+    maintenance_status = Column(String(50), default="Online")
+    vendor_name = Column(String(100), nullable=True)
+    storage_type = Column(String(50), default="Edge")
+    retention_days = Column(Integer, default=7)
+    department_owner = Column(String(100), default="Police")
+    last_seen = Column(DateTime(timezone=True), default=now_utc)
+    
     created_at = Column(DateTime(timezone=True), default=now_utc)
     updated_at = Column(DateTime(timezone=True), default=now_utc, onupdate=now_utc)
 

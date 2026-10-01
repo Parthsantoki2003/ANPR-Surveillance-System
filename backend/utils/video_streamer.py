@@ -500,10 +500,8 @@ def _sanitize_single_indian_candidate(cleaned: str) -> str:
 
 def sanitize_indian_plate(raw_text: str) -> str:
     """
-    Universal High-Precision License Plate Sanitizer:
-    1. Validates & corrects Indian HSRP & Bharat Series plates (e.g. GJ01AB1234, 22BH4318AA).
-    2. Validates & corrects UK / European 7-char standard plates (LLNN LLL, e.g. GX15OGJ, AP05JEO, KH05ZZK, LM13VCV).
-    3. Applies sliding-window recovery to strip 1-2 leading/trailing plate frame border noise characters.
+    Universal High-Precision License Plate Sanitizer (Universal Alphanumeric):
+    Just detects and returns valid alphanumeric numberplate text.
     """
     if not raw_text:
         return ""
@@ -516,44 +514,9 @@ def sanitize_indian_plate(raw_text: str) -> str:
     elif cleaned.startswith(("GB", "UK")) and len(cleaned) > 7:
         cleaned = cleaned[2:]
 
-    if len(cleaned) < 6:
-        return ""
-
-    # 2. Direct Indian HSRP / Bharat Series attempt (length 8..11)
-    if len(cleaned) >= 8:
-        direct_ind = _sanitize_single_indian_candidate(cleaned)
-        if direct_ind:
-            return direct_ind
-
-    # 3. Direct UK / EU 7-character plate attempt (LLNN LLL, e.g. GX15OGJ, AP05JEO, KH05ZZK)
-    if len(cleaned) == 7:
-        direct_uk = _sanitize_uk_eu_plate(cleaned)
-        if direct_uk:
-            return direct_uk
-
-    # 4. Sliding window recovery for Indian plates (length 8..10) when border noise chars are attached
-    if len(cleaned) > 8:
-        for win_len in (10, 9, 8):
-            if len(cleaned) >= win_len:
-                for start_i in range(0, min(3, len(cleaned) - win_len + 1)):
-                    sub = cleaned[start_i:start_i + win_len]
-                    res = _sanitize_single_indian_candidate(sub)
-                    if res:
-                        return res
-
-    # 5. Sliding window recovery for 7-char UK/EU plates when 1-2 border noise chars are attached (e.g. 'LPOSJEO}' or 'IGX15OGJ')
-    if len(cleaned) in (8, 9):
-        for start_i in range(0, len(cleaned) - 7 + 1):
-            sub = cleaned[start_i:start_i + 7]
-            res_uk = _sanitize_uk_eu_plate(sub)
-            if res_uk:
-                return res_uk
-
-    # 6. Prefix recovery for 7-8 char Indian plates missing State Code (e.g. '03PD2863', '32K9819' on Gujarat cameras)
-    if len(cleaned) in (7, 8):
-        res_pfx = _sanitize_single_indian_candidate("GJ" + cleaned)
-        if res_pfx:
-            return res_pfx
+    # For universal plate detection, any clean alphanumeric string between 4 and 12 chars is accepted.
+    if 4 <= len(cleaned) <= 12:
+        return cleaned
 
     return ""
 
@@ -4594,10 +4557,7 @@ def detect_vehicles_on_frame_bytes(
         is_complete_locked = bool(
             locked_plate
             and locked_score >= 0.92
-            and (
-                (len(locked_plate) == 10 and INDIAN_PLATE_REGEX.match(locked_plate))
-                or (len(locked_plate) == 7 and UK_EU_PLATE_REGEX.match(locked_plate))
-            )
+            and (4 <= len(locked_plate) <= 12)
         )
         sync_decoded_plate = locked_plate if locked_plate else ""
 
@@ -4620,9 +4580,14 @@ def detect_vehicles_on_frame_bytes(
 
         ref_vw = int(vw * (1280.0 / w))
         ref_vh = int(vh * (720.0 / h))
+        
+        # Wait until the vehicle fully appears inside the frame (not clipped by borders)
+        is_fully_visible = (x1 > w * 0.02) and (y1 > h * 0.02) and (x2 < w * 0.98) and (y2 < h * 0.98)
+
         # Submit HD vehicle crop to background worker (`_extract_genuine_plate_bg`)
         if (
             not is_complete_locked
+            and is_fully_visible
             # FIXED: lowered min size 46×28→32×20 px — distant vehicles at CCTV mounting height are smaller than old threshold
             and (ref_vw >= 32 and ref_vh >= 20)
         ):

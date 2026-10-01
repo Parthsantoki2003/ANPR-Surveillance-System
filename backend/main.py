@@ -222,6 +222,131 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+import csv
+from io import StringIO
+
+# ==============================================================================
+# GOVERNMENT DATABASE MOCK APIS (PHASE 3)
+# ==============================================================================
+import random
+
+@app.get("/mock/vahan/{plate}", tags=["Mocks"])
+async def mock_vahan(plate: str):
+    """Simulate VAHAN registry lookup"""
+    return {
+        "plate": plate,
+        "owner": f"Owner_{random.randint(1000, 9999)}",
+        "registration_date": "2020-05-12",
+        "vehicle_class": "LMV",
+        "fitness_valid_upto": "2035-05-11",
+        "insurance_valid_upto": "2027-01-01"
+    }
+
+@app.get("/mock/egujcop/{plate}", tags=["Mocks"])
+async def mock_egujcop(plate: str):
+    """Simulate eGujCop criminal/stolen vehicle lookup"""
+    is_stolen = random.random() > 0.95
+    return {
+        "plate": plate,
+        "status": "STOLEN" if is_stolen else "CLEAN",
+        "fir_number": f"FIR-{random.randint(100, 999)}" if is_stolen else None,
+        "station": "Ahmedabad Crime Branch" if is_stolen else None
+    }
+
+# ==============================================================================
+# REPORTING AUTOMATION (PHASE 4)
+# ==============================================================================
+from fastapi.responses import PlainTextResponse
+
+@app.get("/api/reports/gap-analysis", tags=["Reports"])
+async def export_gap_analysis():
+    """Generates a Gap Analysis CSV report for Model 1 requirements."""
+    cameras = await db.get_all_cameras()
+    
+    # Calculate coverage by zone
+    zone_counts = {}
+    for cam in cameras:
+        zone = cam.zone_id or "Unknown"
+        zone_counts[zone] = zone_counts.get(zone, 0) + 1
+        
+    csv_content = "Zone_Name,Active_Cameras,Coverage_Radius_KM,Status,Recommendation\n"
+    expected_zones = ["zone-ahmedabad", "zone-gandhinagar", "zone-surat", "zone-rajkot", "zone-vadodara", "zone-junagadh"]
+    
+    for zone in expected_zones:
+        count = zone_counts.get(zone, 0)
+        status = "OPTIMAL" if count >= 5 else ("ADEQUATE" if count >= 2 else "CRITICAL GAP")
+        rec = "None" if status == "OPTIMAL" else "Deploy additional ANPR nodes immediately"
+        radius = count * 2.5  # mock radius calculation
+        csv_content += f"{zone},{count},{radius},{status},{rec}\n"
+        
+    return PlainTextResponse(
+        content=csv_content,
+        headers={"Content-Disposition": "attachment; filename=sentinel_gap_analysis.csv"},
+        media_type="text/csv"
+    )
+
+@app.get("/api/reports/detections", tags=["Reports"])
+async def export_detections_report():
+    """Generates the required hackathon Output Report (CSV format) with timestamps."""
+    events = await db.get_recent_events(limit=1000)
+    
+    csv_content = "Timestamp,Camera_ID,Plate_Number,Vehicle_Type,Confidence\n"
+    for e in events:
+        ts = e.detected_at.isoformat() if e.detected_at else "N/A"
+        csv_content += f"{ts},{e.camera_id},{e.plate_number},{e.vehicle_type},{e.confidence:.2f}\n"
+        
+    return PlainTextResponse(
+        content=csv_content,
+        headers={"Content-Disposition": "attachment; filename=sentinel_output_report.csv"},
+        media_type="text/csv"
+    )
+
+# ==============================================================================
+# CAMERA REGISTRY (MODEL 1) ENDPOINTS
+# ==============================================================================
+
+@app.post("/api/registry/bulk-upload", tags=["Registry"])
+async def bulk_upload_cameras(file: UploadFile = File(...)):
+    """Model 1 Foundation: Bulk onboard cameras via CSV."""
+    if not file.filename.endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Only CSV files are supported")
+    
+    contents = await file.read()
+    try:
+        text = contents.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="Invalid file encoding. Must be UTF-8")
+        
+    csv_reader = csv.DictReader(StringIO(text))
+    required_cols = {"camera_id", "name", "latitude", "longitude", "rtsp_url"}
+    if not required_cols.issubset(set(csv_reader.fieldnames or [])):
+        raise HTTPException(status_code=400, detail=f"CSV missing required columns: {required_cols}")
+        
+    success_count = 0
+    errors = []
+    
+    for idx, row in enumerate(csv_reader, start=1):
+        try:
+            cam_data = CameraCreate(
+                camera_id=row["camera_id"].strip(),
+                name=row["name"].strip(),
+                latitude=float(row["latitude"]),
+                longitude=float(row["longitude"]),
+                rtsp_url=row["rtsp_url"].strip(),
+                zone_id=row.get("zone_id", "default-zone"),
+                status=row.get("status", "active"),
+                maintenance_status=row.get("maintenance_status", "Online"),
+                vendor_name=row.get("vendor_name"),
+                storage_type=row.get("storage_type", "Edge"),
+                department_owner=row.get("department_owner", "Police")
+            )
+            await db.create_camera(cam_data)
+            success_count += 1
+        except Exception as e:
+            errors.append(f"Row {idx} ({row.get('camera_id')}): {str(e)}")
+            
+    return {"message": f"Successfully onboarded {success_count} cameras.", "errors": errors}
+
 # ==============================================================================
 # CAMERA ENDPOINTS
 # ==============================================================================
