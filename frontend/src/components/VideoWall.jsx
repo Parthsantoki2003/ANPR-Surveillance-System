@@ -2273,7 +2273,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                   </button>
                 </div>
 
-                <div style={{ display: 'flex', gap: '8px' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   {customVideoMode || Object.keys(cameraCustomVideos).length > 0 ? (
                     <button
                       onClick={() => {
@@ -2852,65 +2852,9 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     </label>
                     <p className="tab-desc">Requires a localized plate with adequate size, focus, and contrast. Filtered frames are saved and still receive local OCR.</p>
                   </div>
-                  <div className="form-group">
-                    <label>Google Gemini API Key (<code>GEMINI_API_KEY</code> from Google AI Studio)</label>
-                    <input
-                      type="text"
-                      placeholder="AIzaSy..."
-                      value={geminiApiKey}
-                      onChange={e => setGeminiApiKey(e.target.value)}
-                      className="form-input"
-                    />
-                  </div>
-                  <div className="form-group">
-                    <label>Gemini Vision Model (<code>GEMINI_MODEL</code>)</label>
-                    <select
-                      value={geminiModel}
-                      onChange={e => setGeminiModel(e.target.value)}
-                      className="form-input"
-                    >
-                      <option value="gemini-2.5-pro">gemini-2.5-pro (High Accuracy &amp; Quality)</option>
-                      <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Gemini 3.1 Pro Preview)</option>
-                      <option value="gemini-2.5-flash">gemini-2.5-flash (Low Latency / High RPM)</option>
-                      <option value="gemini-2.0-flash">gemini-2.0-flash (Fast &amp; Efficient)</option>
-                    </select>
-                  </div>
-                  <div className="form-group">
-                    <label>OpenAI API Key (<code>OPENAI_API_KEY</code> for GPT Vision)</label>
-                    <input
-                      type="password"
-                      placeholder="sk-..."
-                      value={openaiApiKey}
-                      onChange={e => setOpenaiApiKey(e.target.value)}
-                      className="form-input"
-                    />
-                  </div>
-                  <div className="form-group">
-                    <label>GPT Vision Model (<code>OPENAI_MODEL</code>)</label>
-                    <select
-                      value={openaiModel}
-                      onChange={e => setOpenaiModel(e.target.value)}
-                      className="form-input"
-                    >
-                      <option value="gpt-4o">gpt-4o — Recommended: stronger OCR with lower high-detail image token use</option>
-                      <option value="gpt-4o-mini">gpt-4o-mini — low text-token price, high-detail images use ~8,500 tokens each</option>
-                      <option value="gpt-4.1-mini">gpt-4.1-mini — Higher-detail Vision OCR</option>
-                      <option value="gpt-5-mini">gpt-5-mini — Advanced Vision OCR</option>
-                    </select>
-                  </div>
-                  <div className="form-group">
-                    <label>Groq API Key (<code>GROQ_API_KEY</code> — Live Vision Provider)</label>
-                    <input
-                      type="text"
-                      placeholder="gsk_..."
-                      value={groqApiKey}
-                      onChange={e => setGroqApiKey(e.target.value)}
-                      className="form-input"
-                    />
-                  </div>
-                  <button className="btn-modal-action" onClick={() => handleSaveSettings('sentinel')}>
-                    <Check size={13} /> Save ANPR Engine &amp; .env Config
-                  </button>
+                  <button className="btn-modal-action" onClick={() => handleSaveSettings('sentinel')} style={{ marginTop: '16px' }}>
+<Check size={13} /> Save ANPR Engine &amp; .env Config
+</button>
                 </div>
               )}
               {activeTab === 'sentinel' && (
@@ -2945,8 +2889,35 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     <input type="text" placeholder="rtsp://user:pass@192.168.1.1:554/live" value={customRtspUrl} onChange={e => setCustomRtspUrl(e.target.value)} className="form-input" />
                   </div>
                   <button className="btn-modal-action" onClick={() => handleSaveSettings('custom')}>
-                    <Check size={13} /> Connect
+                    <Check size={13} /> Connect Global Custom Feed
                   </button>
+
+                  <div className="form-group" style={{ marginTop: '20px', borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: '20px' }}>
+                    <label>Per-Camera Custom Video File (Override for Simulation)</label>
+                    <p style={{ fontSize: '11px', color: '#888', marginBottom: '8px' }}>Assign a unique local .mp4 video feed to a specific camera ID.</p>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                      <select id="camOverrideSelect" className="form-input" style={{ width: '100%' }}>
+                        {cameras.map(c => <option key={c.camera_id} value={c.camera_id}>{c.camera_id.toUpperCase()} - {c.name}</option>)}
+                      </select>
+                      <input type="file" id="camOverrideFile" className="form-input" accept="video/mp4,video/x-m4v,video/*" />
+                      <button className="btn-action" style={{ background: '#3291ff', color: 'white', padding: '0 16px', borderRadius: '4px', border: 'none', cursor: 'pointer', fontWeight: 600 }} onClick={async () => {
+                        const camId = document.getElementById('camOverrideSelect').value;
+                        const file = document.getElementById('camOverrideFile').files[0];
+                        if (!file) return alert('Select a file first');
+                        const formData = new FormData();
+                        formData.append('file', file);
+                        const btn = document.getElementById('uploadFeedBtn');
+                        const oldTxt = btn.innerText;
+                        btn.innerText = 'Uploading...';
+                        try {
+                            const res = await fetch(`/api/settings/cameras/${camId}/upload-custom-feed`, { method: 'POST', body: formData });
+                            if (res.ok) alert(`Success! ${camId} is now streaming from ${file.name}`);
+                            else alert('Upload failed');
+                        } catch(e) { alert(e); }
+                        btn.innerText = oldTxt;
+                      }} id="uploadFeedBtn">Upload</button>
+                    </div>
+                  </div>
                 </div>
               )}
               {saveStatus && <div className="save-status-msg">{saveStatus}</div>}
@@ -3602,3 +3573,4 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 }
 
 export default VideoWall
+

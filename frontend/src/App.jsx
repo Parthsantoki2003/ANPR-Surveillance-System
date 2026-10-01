@@ -3,6 +3,8 @@ import {
   MapPin,
   Video,
   ShieldAlert,
+  AlertTriangle,
+  X,
   Search,
   ListFilter,
   Radio,
@@ -101,6 +103,14 @@ function App() {
   }
 
   const [liveToastAlert, setLiveToastAlert] = useState(null)
+
+  useEffect(() => {
+    if (liveToastAlert) {
+      const timer = setTimeout(() => setLiveToastAlert(null), 8000);
+      return () => clearTimeout(timer);
+    }
+  }, [liveToastAlert]);
+
   const seenAlertIdsRef = useRef(new Set())
   const initializedAlertsRef = useRef(false)
 
@@ -256,7 +266,46 @@ function App() {
         </header>
         
         {/* Live Toast Overlay */}
-{/* Main Viewport */}
+        {liveToastAlert && (
+          <div style={{
+            position: 'absolute',
+            top: '80px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            background: 'rgba(255, 69, 58, 0.15)',
+            border: '1px solid rgba(255, 69, 58, 0.4)',
+            backdropFilter: 'blur(16px)',
+            color: '#ff453a',
+            padding: '16px 32px',
+            borderRadius: '12px',
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '16px',
+            boxShadow: '0 8px 32px rgba(255, 69, 58, 0.25)',
+            animation: 'slideDown 0.4s cubic-bezier(0.16, 1, 0.3, 1)',
+            cursor: 'pointer'
+          }} onClick={() => setLiveToastAlert(null)}>
+            <AlertTriangle size={32} color="#ff453a" />
+            <div>
+              <h3 style={{ margin: 0, fontSize: '18px', fontWeight: '700', letterSpacing: '1px' }}>
+                WATCHLIST THREAT INTERCEPTED
+              </h3>
+              <p style={{ margin: '4px 0 0 0', fontSize: '15px', color: '#fff' }}>
+                <strong style={{ color: '#ff453a' }}>{liveToastAlert.plate_number}</strong> detected at <strong>{liveToastAlert.camera_id}</strong>
+              </p>
+              <p style={{ margin: '2px 0 0 0', fontSize: '12px', opacity: 0.8, color: '#fff' }}>
+                {liveToastAlert.message || 'Immediate action required.'}
+              </p>
+            </div>
+            <button style={{
+              background: 'none', border: 'none', color: '#fff', opacity: 0.6, cursor: 'pointer', marginLeft: '16px'
+            }} onClick={(e) => { e.stopPropagation(); setLiveToastAlert(null); }}>
+              <X size={20} />
+            </button>
+          </div>
+        )}
+        {/* Main Viewport */}
       <main className="enterprise-viewport">
         {activeTab === 'map' && (
           <GISMap

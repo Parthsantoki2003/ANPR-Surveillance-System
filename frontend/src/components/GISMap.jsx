@@ -229,7 +229,7 @@ function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, o
   const [useCleanCartoUrl, setUseCleanCartoUrl] = useState(false)
   const [showKeyModal, setShowKeyModal] = useState(false)
   const [tempKey, setTempKey] = useState(cartoKey)
-  const [provider, setProvider] = useState('carto_dark') // carto_dark, carto_light, esri_dark, osm
+  const [provider, setProvider] = useState('osm') // carto_dark, carto_light, esri_dark, osm
 
   // Center on Gujarat Surveillance Grid (Ahmedabad / Gandhinagar / Junagadh / Rajkot region)
   const defaultCenter = [22.3039, 71.6000]
@@ -354,28 +354,7 @@ function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, o
       {/* Top Map Controls Bar */}
       <div className="map-toolbar-overlay">
         <div className="map-provider-select">
-          <button
-            className={`btn-map-tab ${provider === 'carto_dark' ? 'active' : ''}`}
-            onClick={() => setProvider('carto_dark')}
-          >
-            🛰️ Carto Dark
-          </button>
-          <button
-            className={`btn-map-tab ${provider === 'carto_light' ? 'active' : ''}`}
-            onClick={() => setProvider('carto_light')}
-          >
-            🗺️ Carto Voyager
-          </button>
-          <button
-            className={`btn-map-tab ${provider === 'esri_dark' ? 'active' : ''}`}
-            onClick={() => setProvider('esri_dark')}
-          >
-            🌑 Esri Dark
-          </button>
-          <button
-            className={`btn-map-tab ${provider === 'osm' ? 'active' : ''}`}
-            onClick={() => setProvider('osm')}
-          >
+          <button className="btn-map-tab active">
             🌐 OpenStreetMap
           </button>
         </div>

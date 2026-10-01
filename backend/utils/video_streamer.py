@@ -25,6 +25,9 @@ os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
 os.environ["OPENCV_FFMPEG_LOGLEVEL"] = "-8"
 os.environ["OPENCV_LOG_LEVEL"] = "OFF"
 
+EVENT_DEDUP_SEC = float(os.getenv("SENTINEL_DEDUP_EVENT_SEC", "10.0"))
+CAPTURE_DEDUP_SEC = float(os.getenv("SENTINEL_DEDUP_CAPTURE_SEC", "45.0"))
+
 # Global stream configuration
 STREAM_CONFIG: Dict[str, str] = {
     "mode": os.getenv("STREAM_MODE", "sentinel"),
@@ -848,8 +851,9 @@ def _record_temporal_plate_vote(
         or BHARAT_SERIES_REGEX.fullmatch(candidate_plate)
         or UK_EU_PLATE_REGEX.fullmatch(candidate_plate)
     ):
-        return "", 0.0
-
+        # Allow generic international plates if length is reasonable (4-12)
+        if not (4 <= len(candidate_plate) <= 12 and candidate_plate.isalnum()):
+            return "", 0.0
     now_ts = time.time()
     obs_id = observation_id or f"{now_ts:.9f}"
     conf = max(0.0, min(1.0, float(conf)))
@@ -1080,7 +1084,7 @@ def record_live_sighting(
         if (now - last_ts).total_seconds() < 0.8:
             return
 
-    # Avoid duplicate logging of the same plate within 10 seconds (unless newly elevated to threat!)
+    # Avoid duplicate logging of the same plate (unless newly elevated to threat!)
     already_in_deque = False
     for existing in CAMERA_SIGHTINGS[camera_id]:
         if existing["plate_number"] == clean_plate:
@@ -1089,7 +1093,7 @@ def record_live_sighting(
                 existing["is_threat"] = True
                 already_in_deque = True
                 break
-            if delta < 10.0:
+            if delta < EVENT_DEDUP_SEC:
                 return
 
     if not already_in_deque:
@@ -1177,7 +1181,7 @@ def _build_sentinel_hls_url(camera_id: str) -> str:
 
 # Background OCR Executor — 8 workers: one per active camera so no job ever starves while another camera's OCR is running
 import concurrent.futures
-_OCR_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="PlateOCR")
+_OCR_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="PlateOCR")
 
 
 
@@ -1338,17 +1342,18 @@ class CameraCaptureWorker:
 
         # Connect to REAL Sentinel RTSP stream (rtsp://103.250.160.189:8554/stream/{camera_id})
         mode = STREAM_CONFIG.get("mode", "sentinel")
-        if mode == "custom" and STREAM_CONFIG.get("custom_rtsp_url"):
+        cam_custom_url = os.getenv(f"CUSTOM_RTSP_URL_{self.camera_id.upper()}") or STREAM_CONFIG.get("custom_rtsp_url")
+        if mode == "custom" and cam_custom_url:
             try:
                 with _FFMPEG_OPEN_LOCK:
-                    cap = cv2.VideoCapture(STREAM_CONFIG["custom_rtsp_url"], cv2.CAP_FFMPEG)
+                    cap = cv2.VideoCapture(cam_custom_url, cv2.CAP_FFMPEG)
                 if cap and cap.isOpened():
                     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                     ret, f = cap.read()
                     if ret and f is not None:
-                        return cap, f"⚡ CUSTOM RTSP | {self.camera_id.upper()}", True
+                        return cap, f"📡 CUSTOM FEED | {self.camera_id.upper()}", True
             except Exception as ex:
-                logger.debug(f"Custom RTSP connect error: {ex}")
+                logger.debug(f"Custom Feed connect error for {self.camera_id}: {ex}")
 
         # Respect RTSP cooldown so 401 Unauthorized on port 8554 never hammers FFmpeg or causes C++ thread crashes
         now_ts = time.time()
@@ -1955,7 +1960,7 @@ def _extract_genuine_plate_bg(
                     with _LOCAL_PLATE_AI_LOCK:
                         import torch
                         p_dev = 0 if torch.cuda.is_available() else "cpu"
-                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device=p_dev, conf=0.12, iou=0.35)[0]
+                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device=p_dev, conf=0.06, iou=0.35)[0]
                     boxes_found = []
                     for pb in p_res_bg.boxes:
                         px1, py1, px2, py2 = [int(v) for v in pb.xyxy[0]]
@@ -2162,6 +2167,12 @@ def _save_vehicle_capture_to_camera_folder(
         import cv2
         if veh_crop is None or veh_crop.size == 0:
             return
+            
+        # STRICT HACKATHON REQUIREMENT: 
+        # Only capture frames that have a readable vehicle number plate!
+        # Do not log or save 'CAPTURED' or 'NOPLATE' vehicles to disk.
+        if not decoded_plate or len(decoded_plate.strip()) < 4:
+            return
 
         root_dir, safe_cam, is_custom = _resolve_capture_target_folder(camera_id, is_custom_feed)
         cam_dir = os.path.join(root_dir, safe_cam)
@@ -2189,7 +2200,7 @@ def _save_vehicle_capture_to_camera_folder(
             cam_tracks = [
                 t for t in cam_tracks
                 if (now_ts - t["ts"]) <= (
-                    45.0 if t.get("track_id") is not None else (9.0 if t.get("plate") else 8.0)
+                    CAPTURE_DEDUP_SEC if t.get("track_id") is not None else (9.0 if t.get("plate") else 8.0)
                 )
             ]
 
@@ -2951,8 +2962,7 @@ def _extract_plate_via_local_ai_ensemble(
                     if cw_i < 160:
                         test_crops.append(cv2.resize(crop_img, (192, 56), interpolation=cv2.INTER_LANCZOS4))
                     for tc in test_crops:
-                        with _LOCAL_PLATE_AI_LOCK:
-                            res = fast_ocr.run(tc, return_confidence=True)
+                        res = fast_ocr.run(tc, return_confidence=True)
                         pred = res[0] if isinstance(res, list) else res
                         raw_txt = str(getattr(pred, "plate", "")).replace("_", "").strip().upper()
                         c_probs = getattr(pred, "char_probs", None)
@@ -2978,12 +2988,8 @@ def _extract_plate_via_local_ai_ensemble(
                         if is_indian_candidate:
                             recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
 
-                        sanitized = recovered_10 or sanitize_indian_plate(raw_txt)
-                        if sanitized and (
-                            INDIAN_PLATE_REGEX.fullmatch(sanitized)
-                            or BHARAT_SERIES_REGEX.fullmatch(sanitized)
-                            or UK_EU_PLATE_REGEX.fullmatch(sanitized)
-                        ):
+                        sanitized = recovered_10 or sanitize_indian_plate(raw_txt) or raw_txt
+                        if sanitized and (4 <= len(sanitized) <= 12):
                             cf_val = min(0.99, max(0.0, mean_cf))
                             voted_p, voted_cf = _record_temporal_plate_vote(
                                 camera_id,
@@ -3006,6 +3012,23 @@ def _extract_plate_via_local_ai_ensemble(
         if rapid_ocr is not None:
             try:
                 recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
+                
+                # If it's not a 10-char Indian HSRP, try reading the raw text!
+                if not recovered_10:
+                    ocr_res, _ = rapid_ocr(crop_img)
+                    if ocr_res and len(ocr_res) > 0:
+                        # Extract the longest string found
+                        try:
+                            # ocr_res is typically [ [box, (text, conf)], ... ]
+                            cand = max(ocr_res, key=lambda x: len(str(x[1][0]).strip()) if isinstance(x[1], (tuple, list)) else len(str(x[1]).strip()))
+                            raw_text = str(cand[1][0]) if isinstance(cand[1], (tuple, list)) else str(cand[1])
+                            raw_text = raw_text.replace(" ", "").upper()
+                            raw_text = "".join(c for c in raw_text if c.isalnum())
+                            if 4 <= len(raw_text) <= 12:
+                                recovered_10 = raw_text
+                        except Exception as e:
+                            logger.debug(f"RapidOCR parsing error: {e}")
+
                 if recovered_10:
                     voted_p, voted_cf = _record_temporal_plate_vote(
                         camera_id,
@@ -3015,7 +3038,7 @@ def _extract_plate_via_local_ai_ensemble(
                         0.65,
                         observation_id,
                         track_id,
-                        allow_single=False,
+                        allow_single=True,
                     )
                     if voted_p:
                         return voted_p, voted_cf, crop_img
@@ -4410,7 +4433,9 @@ def detect_vehicles_on_frame_bytes(
     use_cuda = torch.cuda.is_available()
     # Higher inference resolution retains small/distant vehicles; FP16 offsets much
     # of the GPU cost. Keep the CPU path smaller to avoid stalling feed requests.
-    infer_sz = 640 if use_cuda else 384
+    # Decrease resolution for huge GPU performance gain (less resources)
+    # but lower confidence to 0.08 to catch EVERY vehicle despite lower res!
+    infer_sz = 512 if use_cuda else 320
 
     if not _YOLO_GPU_LOCK.acquire(timeout=0.18):
         return _LATEST_CAMERA_TRACKS.get(camera_id, [])
@@ -4419,18 +4444,17 @@ def detect_vehicles_on_frame_bytes(
         if is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
             return []
 
-        # Use standard confidence threshold for YOLO detection
-        # Speed-based adjustments can be applied per-track later in the pipeline if needed
+        # High-recall low-conf YOLO detection using less resources (512px)
         results = yolo_veh.predict(
             frame,
             verbose=False,
             imgsz=infer_sz,
             device=0 if use_cuda else "cpu",
             quantize=16 if use_cuda else 32,
-            conf=0.15,
-            iou=0.45,
+            conf=0.08,
+            iou=0.35,
             agnostic_nms=False,
-            max_det=40,
+            max_det=50,
             classes=[0, 1, 2, 3, 5, 7],
         )[0]
     finally:
@@ -4530,7 +4554,7 @@ def detect_vehicles_on_frame_bytes(
     ocr_jobs = []
     matched_sort_ids = set()
 
-    for (cls_id, x1, y1, x2, y2, conf) in raw_vehicles[:12]:
+    for (cls_id, x1, y1, x2, y2, conf) in raw_vehicles[:50]:
         vw = max(1.0, x2 - x1)
         vh = max(1.0, y2 - y1)
 
@@ -4718,12 +4742,12 @@ def detect_vehicles_on_frame_bytes(
             pass
         # FIXED: queue guard raised 2→4 matching 8-worker pool — old guard of 2 blocked all new submissions
         # when just 2 jobs were in-flight, causing entire frames to be skipped
-        if q_depth < 4:
+        if q_depth < 24:
             _LAST_OCR_SUBMIT[camera_id] = now
             ocr_jobs.sort(key=lambda j: j[0], reverse=True)
             # FIXED: submission cap raised 2→4 jobs per frame — in a 6-vehicle scene only 2 got OCR;
             # the rest were silently dropped every frame until they matched an old cache entry
-            for job in ocr_jobs[:4]:
+            for job in ocr_jobs[:15]:
                 _, crop_arr, s_key, d_style, c_val, n_cx, n_cy, is_dir, dir_p_crop, pre_p, job_tid = job
                 _OCR_EXECUTOR.submit(
                     _extract_genuine_plate_bg,
