@@ -217,36 +217,8 @@ Key groups:
 
 ---
 
-## Documentation
-A detailed technical design document is available as a separate artifact:
-
-**[Sentinel_Documentation.md](docs/Sentinel_Documentation.md)**
-
-It includes deeper architecture explanations, performance benchmarks, security analysis, and the full set of mermaid diagrams.
-
----
-
-## Contributing
-1. Fork the repo.
-2. Create a feature branch (`git checkout -b feature/awesome-feature`).
-3. Add tests (`pytest`).
-4. Run lint (`ruff`) and type‑check (`mypy`).
-5. Submit a PR with a clear description.
-
-See `CONTRIBUTING.md` for full guidelines.
-
----
-
-## License
-MIT – see the `LICENSE` file.
-
----
 
 ## Contact & Acknowledgements
-- **Lead Engineer** – Parth S. (parth@example.com)
-- **Sponsors** – Government of Gujarat, MoRTH, Gujarat Police.
+- **Lead Engineer** – Parth S. (parthsantoki5834@gmail.com)
 - **Thanks** – FastAPI, MediaMTX, YOLOv8, FastPlateOCR, and the broader open‑source ecosystem.
 
----
-
-*Documentation generated on 2026‑10‑02.*
