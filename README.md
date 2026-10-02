@@ -1,6 +1,5 @@
 # Sentinel – Statewide Video‑Analytics Platform
 
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)  
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.11-blue?logo=python)](https://www.python.org/)  
 [![Build Status](https://img.shields.io/badge/build-passing-success)](#)  
 
