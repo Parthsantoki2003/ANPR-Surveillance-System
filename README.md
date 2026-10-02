@@ -39,7 +39,7 @@
 | **Statewide Watchlist & Anti‑Retroactive Alerts** | Live‑only matching, 15‑minute deduplication, multi‑channel dispatch (HUD, siren, GeoJSON). |
 | **GIS Trajectory Reconstruction** | Leaflet map shows vehicle routes and predicts intercept vectors (~3.5 min warning). |
 | **Scalable Compute & Storage** | Hierarchical edge‑to‑core GPU clusters, three‑tier storage (Hot → Warm → Cold), **99.5 % WAN bandwidth reduction**. |
-| **DPDP & Section 65B Compliance** | End‑to‑end TLS 1.3, DTLS‑SRTP, SHA‑256 audit ledger, PII masking, role‑based access control. |
+| **DPDP & Section 65B Compliance** | End‑to‑end TLS 1.3, DTLS‑SRTP, immutable audit logging, PII masking, role‑based access control. |
 | **Rapid Departmental On‑boarding (≤ 15 min)** | Automated network handshake, camera registration, edge activation. |
 | **Comprehensive REST API** | 20+ endpoints covering camera management, detection, watchlist, alerts, and government database connectors. |
 
@@ -59,10 +59,10 @@ flowchart TD
 
     subgraph HybridCore["🛰️ SENTINEL HYBRID ARCHITECTURE (MODEL 1 + 2 + 4)"]
         direction TB
-        M1["Model 1: Central Registry<br/> & PostGIS Asset Map"]
+        M1["Model 1: Central Registry<br/> & GIS Asset Map"]
         M2["Model 2: WebRTC (WHEP) /<br/>RTSP Live Viewer"]
         M4["Model 4: Primary Cloud Vision<br/>+ Edge FastPlateOCR"]
-        M3["Model 3: Kafka Event Bus<br/> & Federation Gateway"]
+        M3["Model 3: FastAPI SSE Stream<br/> & Federation Gateway"]
     end
 
     subgraph GovDBs["🔐 State & National Databases"]
@@ -104,7 +104,7 @@ flowchart TD
     %% TIER 3: AI ANALYTICS PIPELINE
     subgraph TIER3["TIER 3: DUAL‑TIER GPU AI VIDEO ANALYTICS PIPELINE"]
         direction TB
-        AI1["YOLOv8s & ByteTrack\n12ms Vehicle Class & Track"]
+        AI1["YOLOv8 & Custom SORT Tracker\n12ms Vehicle Class & Track"]
         AI2["Quality Gate & Buffer\nLaplacian Focus > 45 & 850ms"]
         AI4["Tier 1: Cloud Vision LLMs\nGemini 3.1 / GPT‑4o / Groq"]
         AI5["Tier 2: FastPlateOCR\nCCT‑XS Offline Backup"]
@@ -118,7 +118,7 @@ flowchart TD
         BUS["Redis O(1) Hot Watchlist\nFuzzy Normalization"]
         RULE{"Active Target?"}
         ALERT["TACTICAL ALARM\nRed HUD + Siren + PCR Dispatch"]
-        SAFE["Audit Sighting Ledger\nSHA‑256 Section 65B Hash"]
+        SAFE["Audit Sighting Ledger\nImmutable Audit Logging"]
     end
 
     %% TIER 5: COMMAND CENTRE
@@ -126,7 +126,7 @@ flowchart TD
         direction TB
         UI1["Multi‑Camera Video Wall\nDynamic Grid + 60 FPS AI HUD"]
         UI2["GIS Trajectory Route Trace\nCorridor Movement Reconstruction"]
-        UI3["Central PostGIS Map\nStatewide Camera Health"]
+        UI3["Central GIS Map\nStatewide Camera Health"]
         UI4["Forensic Evidence Dossier\nCourt‑Admissible PDF / CSV"]
     end
 
@@ -220,7 +220,7 @@ Key groups:
 ## Documentation
 A detailed technical design document is available as a separate artifact:
 
-**[Sentinel_Documentation.md](file:///C:/Users/parth/.gemini/antigravity/brain/d33fa6eb-1262-46d6-a184-6119310b4924/Sentinel_Documentation.md)**
+**[Sentinel_Documentation.md](docs/Sentinel_Documentation.md)**
 
 It includes deeper architecture explanations, performance benchmarks, security analysis, and the full set of mermaid diagrams.
 
