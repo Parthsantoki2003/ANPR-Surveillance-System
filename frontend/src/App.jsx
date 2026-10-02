@@ -190,7 +190,7 @@ function App() {
           </div>
           <div className="brand-text">
             <div className="brand-title">SENTINEL</div>
-            <div className="brand-subtitle">Gov Dashboard</div>
+            <div className="brand-subtitle">AI Surveillance Grid</div>
           </div>
         </div>
 
@@ -218,7 +218,7 @@ function App() {
             <Search size={18} /><span>Vehicle Search</span>
           </button>
 
-          <p className="sidebar-section-title" style={{marginTop: '24px'}}>ADMINISTRATION (MODEL 1)</p>
+          <p className="sidebar-section-title" style={{marginTop: '24px'}}>ADMINISTRATION</p>
           <button className={`sidebar-btn ${activeTab === 'registry' ? 'active' : ''}`} onClick={() => setActiveTab('registry')}>
             <FileSpreadsheet size={18} /><span>Camera Registry</span>
           </button>

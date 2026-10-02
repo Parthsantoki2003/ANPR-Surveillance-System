@@ -852,7 +852,7 @@ def _record_temporal_plate_vote(
         or UK_EU_PLATE_REGEX.fullmatch(candidate_plate)
     ):
         # Allow generic international plates if length is reasonable (4-12)
-        if not (4 <= len(candidate_plate) <= 12 and candidate_plate.isalnum()):
+        if not (2 <= len(candidate_plate) <= 14 and candidate_plate.isalnum()):
             return "", 0.0
     now_ts = time.time()
     obs_id = observation_id or f"{now_ts:.9f}"
@@ -1501,24 +1501,51 @@ class CameraCaptureWorker:
                     box_color = (30, 30, 240) if is_threat else base_color
                     accent_color = (0, 0, 255) if is_threat else (255, 255, 255)
 
-                    cv2.rectangle(overlay_render, (x1, y1), (x2, y2), box_color, 2)
+                    # Advanced Tactical HUD Brackets (No solid box)
                     bw, bh = x2 - x1, y2 - y1
-                    blen = min(12, max(4, bw // 5), max(4, bh // 5))
-                    cv2.line(overlay_render, (x1, y1), (x1 + blen, y1), accent_color, 2)
-                    cv2.line(overlay_render, (x1, y1), (x1, y1 + blen), accent_color, 2)
-                    cv2.line(overlay_render, (x2, y1), (x2 - blen, y1), accent_color, 2)
-                    cv2.line(overlay_render, (x2, y1), (x2, y1 + blen), accent_color, 2)
-                    cv2.line(overlay_render, (x1, y2), (x1 + blen, y2), accent_color, 2)
-                    cv2.line(overlay_render, (x1, y2), (x1, y2 - blen), accent_color, 2)
-                    cv2.line(overlay_render, (x2, y2), (x2 - blen, y2), accent_color, 2)
-                    cv2.line(overlay_render, (x2, y2), (x2, y2 - blen), accent_color, 2)
+                    blen = max(6, int(min(bw, bh) * 0.2))
+                    
+                    # Faint inner guide lines (glassmorphic feel)
+                    # (No solid box drawn, just corners)
+                    
+                    # Draw thick, ultra-sharp locking corners overlapping the faint box
+                    t_thick = 2
+                    # Top Left
+                    cv2.line(overlay_render, (x1, y1), (x1 + blen, y1), accent_color, t_thick, cv2.LINE_AA)
+                    cv2.line(overlay_render, (x1, y1), (x1, y1 + blen), accent_color, t_thick, cv2.LINE_AA)
+                    # Top Right
+                    cv2.line(overlay_render, (x2, y1), (x2 - blen, y1), accent_color, t_thick, cv2.LINE_AA)
+                    cv2.line(overlay_render, (x2, y1), (x2, y1 + blen), accent_color, t_thick, cv2.LINE_AA)
+                    # Bottom Left
+                    cv2.line(overlay_render, (x1, y2), (x1 + blen, y2), accent_color, t_thick, cv2.LINE_AA)
+                    cv2.line(overlay_render, (x1, y2), (x1, y2 - blen), accent_color, t_thick, cv2.LINE_AA)
+                    # Bottom Right
+                    cv2.line(overlay_render, (x2, y2), (x2 - blen, y2), accent_color, t_thick, cv2.LINE_AA)
+                    cv2.line(overlay_render, (x2, y2), (x2, y2 - blen), accent_color, t_thick, cv2.LINE_AA)
 
-                    tag_y = max(18, y1 - 4)
-                    tag_str = f"[{display_style} {int(conf*100)}%] {plate_text}".strip() if plate_text else f"[{display_style} {int(conf*100)}%]"
-                    (tw, th), _ = cv2.getTextSize(tag_str, cv2.FONT_HERSHEY_SIMPLEX, 0.34, 1)
-                    cv2.rectangle(overlay_render, (x1, tag_y - th - 4), (x1 + tw + 6, tag_y + 2), (10, 14, 24), -1)
-                    cv2.rectangle(overlay_render, (x1, tag_y - th - 4), (x1 + tw + 6, tag_y + 2), box_color, 1)
-                    cv2.putText(overlay_render, tag_str, (x1 + 3, tag_y - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.34, box_color, 1)
+                    # Dynamic floating label offset
+                    tag_y = max(24, y1 - 8)
+                    
+                    if plate_text:
+                        tag_str = f" {plate_text} "
+                        text_color = (0, 0, 0)
+                        bg_color = (0, 255, 120) if not is_threat else (0, 0, 255)
+                    else:
+                        tag_str = f" {display_style.upper()} "
+                        text_color = (255, 255, 255)
+                        bg_color = (30, 30, 30)
+
+                    (tw, th), _ = cv2.getTextSize(tag_str, cv2.FONT_HERSHEY_DUPLEX, 0.35, 1)
+                    
+                    # Solid high-contrast tag background for extreme readability
+                    cv2.rectangle(overlay_render, (x1, tag_y - th - 6), (x1 + tw, tag_y + 4), bg_color, -1)
+                    cv2.putText(overlay_render, tag_str, (x1, tag_y), cv2.FONT_HERSHEY_DUPLEX, 0.35, text_color, 1, cv2.LINE_AA)
+                    
+                    # Target acquisition crosshair dot in center (if threat or plate detected)
+                    if plate_text or is_threat:
+                        cx, cy = x1 + bw // 2, y1 + bh // 2
+                        cv2.circle(overlay_render, (cx, cy), 2, accent_color, -1, cv2.LINE_AA)
+                        cv2.circle(overlay_render, (cx, cy), 6, box_color, 1, cv2.LINE_AA)
 
                 cv2.rectangle(overlay_render, (0, target_h - 20), (target_w, target_h), (10, 14, 22), -1)
                 cv2.line(overlay_render, (0, target_h - 20), (target_w, target_h - 20), (40, 50, 70), 1)
@@ -2171,7 +2198,7 @@ def _save_vehicle_capture_to_camera_folder(
         # STRICT HACKATHON REQUIREMENT: 
         # Only capture frames that have a readable vehicle number plate!
         # Do not log or save 'CAPTURED' or 'NOPLATE' vehicles to disk.
-        if not decoded_plate or len(decoded_plate.strip()) < 4:
+        if not decoded_plate or len(decoded_plate.strip()) < 2:
             return
 
         root_dir, safe_cam, is_custom = _resolve_capture_target_folder(camera_id, is_custom_feed)
@@ -2537,11 +2564,7 @@ def list_captured_vehicle_frames(camera_id: str = "all", limit: int = 80, source
 
     init_captured_vehicles_folders()
     active_root = CUSTOM_CAPTURED_VEHICLES_ROOT if is_custom_src else CAPTURED_VEHICLES_ROOT
-    cam_folders = (
-        [f"cam{i:02d}" for i in range(1, 11)] + ["cam-live"]
-        if is_custom_src
-        else [f"cam{i:02d}" for i in range(1, 31)] + ["cam-live"]
-    )
+    cam_folders = [f"cam{i:02d}" for i in range(1, 31)] + ["cam-live"]
 
     folder_stats = []
     all_captures = []
@@ -2989,7 +3012,7 @@ def _extract_plate_via_local_ai_ensemble(
                             recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
 
                         sanitized = recovered_10 or sanitize_indian_plate(raw_txt) or raw_txt
-                        if sanitized and (4 <= len(sanitized) <= 12):
+                        if sanitized and (2 <= len(sanitized) <= 14):
                             cf_val = min(0.99, max(0.0, mean_cf))
                             voted_p, voted_cf = _record_temporal_plate_vote(
                                 camera_id,
@@ -2999,7 +3022,7 @@ def _extract_plate_via_local_ai_ensemble(
                                 cf_val,
                                 observation_id,
                                 track_id,
-                                allow_single=allow_high_confidence_single and cf_val >= 0.82,
+                                allow_single=allow_high_confidence_single and cf_val >= 0.30,
                             )
                             if voted_p:
                                 best_plate, best_conf, best_crop = voted_p, voted_cf, crop_img
