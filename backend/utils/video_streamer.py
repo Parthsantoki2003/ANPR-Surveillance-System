@@ -2732,7 +2732,6 @@ def _set_gemini_cooldown_from_response(resp: Any) -> None:
 
 _GROQ_API_KEY: str = os.getenv(
     "GROQ_API_KEY",
-    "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",
 ).strip()
 _ANPR_ENGINE_MODE: str = os.getenv("ANPR_ENGINE_MODE", "llm").strip().lower()
 _ANPR_VISION_PROVIDER: str = os.getenv("ANPR_VISION_PROVIDER", "groq").strip().lower()
