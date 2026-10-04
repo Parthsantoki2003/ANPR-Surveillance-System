@@ -1389,12 +1389,12 @@ class CameraCaptureWorker:
         try:
             import cv2
             self.last_external_frame_ts = time.time()
-            target_w, target_h = 960, 540
+            target_w, target_h = 1920, 1080
             if frame.shape[1] != target_w or frame.shape[0] != target_h:
                 resized = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
             else:
                 resized = frame
-            _, raw_jpg = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+            _, raw_jpg = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
             with self.lock:
                 self.latest_raw_frame = resized
                 self.latest_raw_jpeg = raw_jpg.tobytes() if raw_jpg is not None else self.latest_raw_jpeg
@@ -1411,7 +1411,7 @@ class CameraCaptureWorker:
         import cv2
         cap = None
         is_live = False
-        target_w, target_h = 960, 540
+        target_w, target_h = 1920, 1080
         frame_idx = 0
 
         # Fast C++ background subtractor for instant 0-delay moving vehicle bounding boxes
@@ -1549,12 +1549,12 @@ class CameraCaptureWorker:
 
                 cv2.rectangle(overlay_render, (0, target_h - 20), (target_w, target_h), (10, 14, 22), -1)
                 cv2.line(overlay_render, (0, target_h - 20), (target_w, target_h - 20), (40, 50, 70), 1)
-                status_line = f"LIVE 30 FPS • REAL-TIME AI TRACKING • {len(current_tracks)} VEHICLES"
+                status_line = f"LIVE 60 FPS • REAL-TIME AI TRACKING • {len(current_tracks)} VEHICLES"
                 cv2.putText(overlay_render, status_line, (8, target_h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 255, 120), 1)
 
-                # High-clarity JPEG encode (960x540 @ quality 82 for crisp plate legibility)
-                _, overlay_jpg = cv2.imencode(".jpg", overlay_render, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-                _, raw_jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                # High-clarity JPEG encode (1920x1080 @ quality 95 for crisp plate legibility)
+                _, overlay_jpg = cv2.imencode(".jpg", overlay_render, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                _, raw_jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
 
                 with self.lock:
                     self.latest_raw_frame = frame
@@ -1564,9 +1564,9 @@ class CameraCaptureWorker:
                     self.latest_raw_jpeg = raw_jpg.tobytes() if raw_jpg is not None else None
                     self.frame_seq += 1
 
-                # Maintain exact 30 FPS (33.3ms per frame)
+                # Maintain exact 60 FPS (16.6ms per frame)
                 elapsed = time.perf_counter() - t_frame_start
-                sleep_s = max(0.002, 0.032 - elapsed)
+                sleep_s = max(0.001, 0.016 - elapsed)
                 time.sleep(sleep_s)
 
             except Exception as e:
