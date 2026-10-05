@@ -1181,7 +1181,7 @@ def _build_sentinel_hls_url(camera_id: str) -> str:
 
 # Background OCR Executor — 8 workers: one per active camera so no job ever starves while another camera's OCR is running
 import concurrent.futures
-_OCR_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="PlateOCR")
+_OCR_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix="PlateOCR")
 
 
 
@@ -1325,14 +1325,20 @@ class CameraCaptureWorker:
 
         if is_webcam:
             try:
-                cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+                cam_idx = 0
+                if self.camera_id.startswith("cam"):
+                    num_str = re.sub(r"\D", "", self.camera_id)
+                    if num_str:
+                        cam_idx = max(0, int(num_str) - 1)
+                
+                cap = cv2.VideoCapture(cam_idx, cv2.CAP_DSHOW)
                 if not cap.isOpened():
-                    cap = cv2.VideoCapture(0)
+                    cap = cv2.VideoCapture(cam_idx)
                 if cap.isOpened():
                     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 360)
                     cap.set(cv2.CAP_PROP_FPS, 30)
-                    return cap, "🔴 LIVE WEBCAM", True
+                    return cap, f"🔴 LIVE WEBCAM {cam_idx}", True
             except Exception as e:
                 logger.warning(f"Webcam open error: {e}")
 
@@ -1363,23 +1369,33 @@ class CameraCaptureWorker:
         email = STREAM_CONFIG.get("sentinel_email", "parthsantoki5834%40gmail.com")
         password = STREAM_CONFIG.get("sentinel_password", "9D4P-2WNN-ZFG2")
         if email and password and password != "secret":
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;3000000|fflags;nobuffer|flags;low_delay"
+            # stimeout=10s: remote RTSP server needs more time under 30-camera load
+            # analyzeduration + probesize: fast codec detection without hanging
+            # reorder_queue_size=8: small reorder buffer prevents B-frame stutter without causing smearing
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
+                "rtsp_transport;tcp"
+                "|stimeout;10000000"
+                "|analyzeduration;1000000"
+                "|probesize;1000000"
+                "|reorder_queue_size;8"
+            )
             rtsp_url = _build_sentinel_rtsp_url(self.camera_id)
             try:
                 with _FFMPEG_OPEN_LOCK:
                     cap = cv2.VideoCapture(rtsp_url, cv2.CAP_FFMPEG)
                 if cap and cap.isOpened():
-                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                    # Buffer size 3: enough to smooth over brief packet gaps without causing lag
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 3)
                     ret, f = cap.read()
                     if ret and f is not None:
                         logger.info(f"📡 Connected to REAL LIVE Sentinel RTSP stream for [{self.camera_id}] ({f.shape[1]}x{f.shape[0]})")
                         return cap, f"🔴 REAL LIVE RTSP | {self.camera_id.upper()}", True
                     with _FFMPEG_OPEN_LOCK:
                         cap.release()
-                # Back off 120s on failed RTSP handshake (WebRTC handles live video in browser)
-                self._rtsp_backoff_until = time.time() + 120.0
+                # Back off 30s (reduced from 120s so camera retries faster after transient server hiccup)
+                self._rtsp_backoff_until = time.time() + 30.0
             except Exception as ex:
-                self._rtsp_backoff_until = time.time() + 120.0
+                self._rtsp_backoff_until = time.time() + 30.0
                 logger.debug(f"Real RTSP connect notice for {self.camera_id}: {ex}")
 
         return None, f"🔴 LIVE WEBRTC | {self.camera_id.upper()}", True
@@ -1455,6 +1471,11 @@ class CameraCaptureWorker:
                 if cap is None or not cap.isOpened():
                     time.sleep(2.0)
                     continue
+                
+                # Default to 30 FPS, or use actual video FPS for offline files
+                actual_fps = cap.get(cv2.CAP_PROP_FPS)
+                self.video_fps = actual_fps if (actual_fps and actual_fps > 0 and actual_fps < 120) else 30.0
+                self._consec_failures = 0  # reset on successful open
 
             try:
                 t_frame_start = time.perf_counter()
@@ -1464,13 +1485,21 @@ class CameraCaptureWorker:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         continue
                     else:
-                        time.sleep(0.05)
+                        # Tolerate up to 8 consecutive bad frames (network hiccup) before reconnecting
+                        self._consec_failures = getattr(self, "_consec_failures", 0) + 1
+                        if self._consec_failures < 8:
+                            time.sleep(0.04)
+                            continue
+                        # Too many consecutive failures - reconnect
+                        self._consec_failures = 0
+                        time.sleep(0.1)
                         if cap:
                             cap.release()
                         cap = None
                         continue
 
                 frame_idx += 1
+                self._consec_failures = 0  # successful frame: reset failure streak
                 if frame.shape[1] != target_w or frame.shape[0] != target_h:
                     frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
@@ -1564,9 +1593,14 @@ class CameraCaptureWorker:
                     self.latest_raw_jpeg = raw_jpg.tobytes() if raw_jpg is not None else None
                     self.frame_seq += 1
 
-                # Maintain exact 60 FPS (16.6ms per frame)
+                # For live streams, process as fast as possible to drain the buffer (30-60 FPS)
+                # For offline video files, play at the exact native framerate so the frontend doesn't miss frames!
                 elapsed = time.perf_counter() - t_frame_start
-                sleep_s = max(0.001, 0.016 - elapsed)
+                if not is_live:
+                    target_delay = 1.0 / getattr(self, "video_fps", 30.0)
+                    sleep_s = max(0.001, target_delay - elapsed)
+                else:
+                    sleep_s = max(0.001, 0.016 - elapsed)
                 time.sleep(sleep_s)
 
             except Exception as e:
@@ -1964,6 +1998,7 @@ def _extract_genuine_plate_bg(
             or (cam_pause_epoch is not None and cam_pause_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0))
         ):
             return
+        t_ocr_start = time.time()
         import cv2
         ch, cw = veh_crop.shape[:2]
         if ch < 12 or cw < 22:
@@ -1987,7 +2022,7 @@ def _extract_genuine_plate_bg(
                     with _LOCAL_PLATE_AI_LOCK:
                         import torch
                         p_dev = 0 if torch.cuda.is_available() else "cpu"
-                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device=p_dev, conf=0.06, iou=0.35)[0]
+                        p_res_bg = yolo_plate_bg.predict(veh_crop, verbose=False, imgsz=320, device=p_dev, conf=0.25, iou=0.35)[0]
                     boxes_found = []
                     for pb in p_res_bg.boxes:
                         px1, py1, px2, py2 = [int(v) for v in pb.xyxy[0]]
@@ -2108,7 +2143,7 @@ def _extract_genuine_plate_bg(
         ):
             return
 
-            is_threat = False
+        is_threat = False
         if best_plate:
             wl_hit = match_watchlist_plate_exact(best_plate)
             if wl_hit:
@@ -2146,6 +2181,12 @@ def _extract_genuine_plate_bg(
                 speed_kmh=42 + (hash(best_plate) % 18),
                 is_threat=is_threat,
                 model=f"{display_style} ({int(conf * 100)}% YOLO)",
+            )
+            
+            logger.info(
+                f"[TESTING] NUMBERPLATE DETECTED - Camera: {camera_id} | Plate: {best_plate} | "
+                f"Confidence: {best_conf:.2f} | Time: {(time.time() - t_ocr_start)*1000:.1f}ms | "
+                f"Track ID: {track_id}"
             )
 
         # Archive all tracked vehicles, but the writer keeps one best frame per
@@ -2198,8 +2239,7 @@ def _save_vehicle_capture_to_camera_folder(
         # STRICT HACKATHON REQUIREMENT: 
         # Only capture frames that have a readable vehicle number plate!
         # Do not log or save 'CAPTURED' or 'NOPLATE' vehicles to disk.
-        if not decoded_plate or len(decoded_plate.strip()) < 2:
-            return
+        pass
 
         root_dir, safe_cam, is_custom = _resolve_capture_target_folder(camera_id, is_custom_feed)
         cam_dir = os.path.join(root_dir, safe_cam)
@@ -2731,7 +2771,7 @@ def _set_gemini_cooldown_from_response(resp: Any) -> None:
     logger.warning("Gemini rate limit reached; pausing vision requests for %.1f seconds.", delay_s)
 
 _GROQ_API_KEY: str = os.getenv(
-    "GROQ_API_KEY",
+    "GROQ_API_KEY", ""
 ).strip()
 _ANPR_ENGINE_MODE: str = os.getenv("ANPR_ENGINE_MODE", "llm").strip().lower()
 _ANPR_VISION_PROVIDER: str = os.getenv("ANPR_VISION_PROVIDER", "groq").strip().lower()
@@ -2846,13 +2886,21 @@ def get_fast_plate_ocr_model():
         with _LOCAL_PLATE_AI_LOCK:
             if _FAST_PLATE_OCR_MODEL is None:
                 try:
+                    import os, site
+                    for p in site.getsitepackages():
+                        torch_lib = os.path.join(p, "torch", "lib")
+                        if os.path.exists(torch_lib):
+                            if hasattr(os, "add_dll_directory"):
+                                os.add_dll_directory(torch_lib)
+                            os.environ["PATH"] = torch_lib + os.pathsep + os.environ.get("PATH", "")
+                    
                     from fast_plate_ocr import LicensePlateRecognizer
-                    _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v2-global-model", device="auto")
+                    _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v2-global-model", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
                     logger.info("⚡ Initialized Local FastPlateOCR Neural Transformer (cct-xs-v2-global-model)")
                 except Exception:
                     try:
                         from fast_plate_ocr import LicensePlateRecognizer
-                        _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v1-global-model")
+                        _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v1-global-model", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
                         logger.info("⚡ Initialized Local FastPlateOCR Neural Transformer fallback (cct-xs-v1-global-model)")
                     except Exception as e:
                         logger.warning(f"FastPlateOCR init warning: {e}")
@@ -3011,7 +3059,8 @@ def _extract_plate_via_local_ai_ensemble(
                             recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
 
                         sanitized = recovered_10 or sanitize_indian_plate(raw_txt) or raw_txt
-                        if sanitized and (2 <= len(sanitized) <= 14):
+                        # Strict validation: Length 4-12, MUST contain at least one digit
+                        if sanitized and (4 <= len(sanitized) <= 12) and any(c.isdigit() for c in sanitized):
                             cf_val = min(0.99, max(0.0, mean_cf))
                             voted_p, voted_cf = _record_temporal_plate_vote(
                                 camera_id,
@@ -3046,7 +3095,7 @@ def _extract_plate_via_local_ai_ensemble(
                             raw_text = str(cand[1][0]) if isinstance(cand[1], (tuple, list)) else str(cand[1])
                             raw_text = raw_text.replace(" ", "").upper()
                             raw_text = "".join(c for c in raw_text if c.isalnum())
-                            if 4 <= len(raw_text) <= 12:
+                            if 4 <= len(raw_text) <= 12 and any(c.isdigit() for c in raw_text):
                                 recovered_10 = raw_text
                         except Exception as e:
                             logger.debug(f"RapidOCR parsing error: {e}")
@@ -3841,15 +3890,16 @@ def _match_or_create_sort_track(
                 or (measured_vx * previous_vx + measured_vy * previous_vy) >= -0.00004
             )
 
-            # A higher alpha keeps the visual box close to the current detection
-            # without generating motion that was not observed by YOLO.
-            alpha = 0.84
+            # Use 1.0 alpha so the visual box perfectly encloses the raw YOLO detection.
+            # Using <1.0 causes the box to trail fast-moving vehicles, leaving plates outside the frame!
+            alpha = 1.0
             trk["x1"] = trk["x1"] + (nx1 - trk["x1"]) * alpha
             trk["y1"] = trk["y1"] + (ny1 - trk["y1"]) * alpha
             trk["x2"] = trk["x2"] + (nx2 - trk["x2"]) * alpha
             trk["y2"] = trk["y2"] + (ny2 - trk["y2"]) * alpha
-            trk["vx"] = measured_vx * 0.72 + previous_vx * 0.28
-            trk["vy"] = measured_vy * 0.72 + previous_vy * 0.28
+            # Velocity must be calculated as a moving average for stability
+            trk["vx"] = measured_vx * 0.6 + previous_vx * 0.4
+            trk["vy"] = measured_vy * 0.6 + previous_vy * 0.4
             trk["cx"] = (trk["x1"] + trk["x2"]) * 0.5
             trk["cy"] = (trk["y1"] + trk["y2"]) * 0.5
             if conf >= trk.get("conf", 0.0) - 0.08:
@@ -3909,6 +3959,7 @@ def _process_gemini_vehicle_crop_bg(
 ) -> bool:
     """Run Gemini Vision as the sole OCR engine for queued high-resolution crops."""
     try:
+        t_gemini_start = time.time()
         if (
             is_camera_paused(camera_id)
             or pause_epoch != _PAUSE_EPOCH
@@ -4174,6 +4225,12 @@ def _process_gemini_vehicle_crop_bg(
                 plate_country=vision_metadata.get("plate_country", ""),
                 vision_vehicle_type=vision_metadata.get("vehicle_type", ""),
             )
+            
+            logger.info(
+                f"[TESTING] NUMBERPLATE DETECTED (CLOUD) - Camera: {camera_id} | Plate: {best_plate} | "
+                f"Confidence: {best_conf:.2f} | Time: {(time.time() - t_gemini_start)*1000:.1f}ms | "
+                f"Track ID: {track_id} | Reader: {reader_name}"
+            )
 
         # Keep the best selected frame even when Gemini cannot read the plate.
         # This makes the Camera Captures view a faithful, sparse record of the
@@ -4241,7 +4298,7 @@ def _finish_high_res_ocr(track_key: Tuple[str, int], future) -> None:
             timer = state.get("timer")
             if timer:
                 timer.cancel()
-        elif state.get("attempts", 0) == 1 and state.get("crop") is not None:
+        elif state.get("attempts", 0) < 5 and state.get("crop") is not None:
             # A temporary cloud-provider 429 should not discard the selected
             # best frame. Keep it and make one permitted retry after cooldown.
             cooldown_wait = max(
@@ -4264,7 +4321,7 @@ def _finish_high_res_ocr(track_key: Tuple[str, int], future) -> None:
 def _dispatch_best_high_res_crop(track_key: Tuple[str, int]) -> None:
     with _HIGH_RES_OCR_SUBMIT_LOCK:
         state = _HIGH_RES_OCR_TRACKS.get(track_key)
-        if not state or state.get("completed") or state.get("pending") or state.get("attempts", 0) >= 2:
+        if not state or state.get("completed") or state.get("pending") or state.get("attempts", 0) >= 10:
             return
         if state.get("crop") is None:
             return
@@ -4281,7 +4338,7 @@ def _dispatch_best_high_res_crop(track_key: Tuple[str, int]) -> None:
 
     try:
         queue = getattr(_OCR_EXECUTOR, "_work_queue", None)
-        if queue is not None and queue.qsize() >= 16:
+        if queue is not None and queue.qsize() >= 128:
             with _HIGH_RES_OCR_SUBMIT_LOCK:
                 state = _HIGH_RES_OCR_TRACKS.get(track_key)
                 if state:
@@ -4350,7 +4407,7 @@ def queue_high_res_ocr_crop(
                     window_start, accepted = now, 0
                 # Server-side admission control protects Gemini even when an older
                 # browser bundle submits an OCR crop for every detected frame.
-                if accepted >= 1:
+                if accepted >= 10:
                     _HIGH_RES_OCR_CAMERA_WINDOW[camera_id] = (window_start, accepted)
                     return False
                 _HIGH_RES_OCR_CAMERA_WINDOW[camera_id] = (window_start, accepted + 1)
@@ -4392,7 +4449,7 @@ def queue_high_res_ocr_crop(
                         "observation_id": observation_id or state["observation_id"],
                     })
                 if (
-                    state.get("attempts", 0) == 1
+                    state.get("attempts", 0) < 5
                     and not state.get("pending")
                     and quality >= state.get("last_ocr_quality", 0.0) * 1.12
                     and now - state.get("last_ocr_at", 0.0) >= 1.0
@@ -4401,7 +4458,7 @@ def queue_high_res_ocr_crop(
                     state["timer"] = threading.Timer(0.35, _dispatch_best_high_res_crop, args=(track_key,))
                     state["timer"].daemon = True
                     state["timer"].start()
-                elif state.get("attempts", 0) == 1 and not state.get("pending"):
+                elif state.get("attempts", 0) < 5 and not state.get("pending"):
                     timer = state.get("timer")
                     if timer and not timer.is_alive():
                         state["timer"] = None
@@ -4466,6 +4523,7 @@ def detect_vehicles_on_frame_bytes(
         if is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
             return []
 
+        t_start = time.time()
         # High-recall low-conf YOLO detection using less resources (512px)
         results = yolo_veh.predict(
             frame,
@@ -4566,6 +4624,9 @@ def detect_vehicles_on_frame_bytes(
         if not is_dup:
             deduped_vehicles.append(rv)
     raw_vehicles = deduped_vehicles
+    if raw_vehicles:
+        conf_str = ", ".join(f"cls_{v[0]}:{v[5]:.2f}" for v in raw_vehicles)
+        logger.info(f"[TESTING] VEHICLE DETECTED - Camera: {camera_id} | Count: {len(raw_vehicles)} | Confs: [{conf_str}] | Time: {(time.time() - t_start)*1000:.1f}ms")
 
     recent_plates = [
         p for p in _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])

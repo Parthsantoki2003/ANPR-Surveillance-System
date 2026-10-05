@@ -489,7 +489,7 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
 
 import concurrent.futures
 # Scale to 6 workers to process multiple camera streams simultaneously without queue latency
-_DETECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="FastDetect")
+_DETECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=32, thread_name_prefix="FastDetect")
 
 
 @app.post("/api/cameras/{camera_id}/detect", tags=["Cameras"])

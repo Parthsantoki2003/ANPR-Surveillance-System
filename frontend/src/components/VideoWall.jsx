@@ -590,14 +590,11 @@ export function RealTimeAICanvasPlayer({
                     const rawVx = Number(t.vx || 0) * cw
                     const rawVy = Number(t.vy || 0) * ch
                     // The returned box belongs to the frame captured before the
-                    // network/YOLO round trip. Apply a short, capped lead only
-                    // for confirmed direction-stable movement, so it stays on a
-                    // fast vehicle without crossing into a neighbouring lane.
-                    const expectedGapMs = isGridProfile ? 95 : 36
-                    const leadRatio = stableMotion
-                      ? Math.min(0.68, responseDelayMs / Math.max(1, expectedGapMs))
-                      : 0
-                    const leadLimit = isGridProfile ? 18 : 26
+                    // network/YOLO round trip. We must apply a full 1.0x velocity lead
+                    // to snap it to the present frame, with a large enough limit to
+                    // enclose fast-moving vehicles.
+                    const leadRatio = stableMotion ? 1.15 : 0
+                    const leadLimit = 150 // Uncap from 18px so plates don't slip out of the box
                     const leadX = Math.max(-leadLimit, Math.min(leadLimit, rawVx * leadRatio))
                     const leadY = Math.max(-leadLimit, Math.min(leadLimit, rawVy * leadRatio))
                     const boxWidth = (t.x2 - t.x1) * cw
@@ -694,7 +691,7 @@ export function RealTimeAICanvasPlayer({
                       // Leave YOLO's live detection cadence unchanged, but submit
                       // at most two clear vehicle crops per camera each second.
                       // One upload per track prevents repeated frames of the same car.
-                      if (trackState.pending || trackState.submitted || captureBudget.used >= 2) continue
+                      if (trackState.pending || (trackState.submitCount || 0) >= 3 || captureBudget.used >= 10) continue
                       const padX = Math.max(10, Math.round((det.norm_x2 - det.norm_x1) * ocrSource.width * 0.14))
                       const padY = Math.max(8, Math.round((det.norm_y2 - det.norm_y1) * ocrSource.height * 0.14))
                       const sx = Math.max(0, Math.floor(det.norm_x1 * ocrSource.width) - padX)
@@ -747,7 +744,7 @@ export function RealTimeAICanvasPlayer({
                       const finishCapture = (accepted) => {
                         trackState.pending = false
                         if (accepted) {
-                          trackState.submitted = true
+                          trackState.submitCount = (trackState.submitCount || 0) + 1
                           trackState.lastSent = Date.now()
                         }
                         ocrTrackLastSubmitRef.current.set(trackKey, trackState)
@@ -1106,7 +1103,10 @@ export function RealTimeAICanvasPlayer({
 
     let animId = null
 
-    const renderLoop = () => {
+    // Track render timestamps for per-frame delta-time smoothing
+    const _raf_last = { t: performance.now() }
+
+    const renderLoop = (now) => {
       if (pausedRef.current) return
       animId = requestAnimationFrame(renderLoop)
       const canvasEl = canvasRef.current
@@ -1119,22 +1119,47 @@ export function RealTimeAICanvasPlayer({
 
       if (!showAI) return
 
+      // Delta-time in seconds, capped to avoid huge jumps after tab-switch
+      const dt = Math.min(0.1, (now - _raf_last.t) / 1000)
+      _raf_last.t = now
+
       const activeTracks = tracksRef.current
       const wlSet = watchlistSetRef.current
       activeTracks.forEach((trk) => {
-        // Snappy zero-lag interpolation toward real ground-truth detected target (no velocity distortion)
-        if (!Number.isFinite(trk.x1) || Math.abs(trk.tx1 - trk.x1) > cw * 0.25) {
-          trk.x1 = trk.tx1
-          trk.y1 = trk.ty1
-          trk.x2 = trk.tx2
-          trk.y2 = trk.ty2
+        // --- Smooth velocity-based box tracking ---
+        // 1. First-frame: snap directly to target
+        if (!Number.isFinite(trk.x1) || Math.abs(trk.tx1 - trk.x1) > cw * 0.30) {
+          trk.x1 = trk.tx1; trk.y1 = trk.ty1
+          trk.x2 = trk.tx2; trk.y2 = trk.ty2
+          trk._vx = 0; trk._vy = 0
         } else {
-          const dist = Math.hypot(trk.tx1 - trk.x1, trk.ty1 - trk.y1)
-          const lerp = dist > 16 ? 0.94 : 0.88
-          trk.x1 = Math.abs(trk.tx1 - trk.x1) < 0.5 ? trk.tx1 : trk.x1 + (trk.tx1 - trk.x1) * lerp
-          trk.y1 = Math.abs(trk.ty1 - trk.y1) < 0.5 ? trk.ty1 : trk.y1 + (trk.ty1 - trk.y1) * lerp
-          trk.x2 = Math.abs(trk.tx2 - trk.x2) < 0.5 ? trk.tx2 : trk.x2 + (trk.tx2 - trk.x2) * lerp
-          trk.y2 = Math.abs(trk.ty2 - trk.y2) < 0.5 ? trk.ty2 : trk.y2 + (trk.ty2 - trk.y2) * lerp
+          // 2. Compute per-frame smooth factor: faster when far, gentler when close
+          //    Uses a critically-damped spring (exponential decay) keyed to dt
+          //    so smoothness is FPS-independent (works identically at 30 or 120 fps)
+          const dx = trk.tx1 - trk.x1
+          const dy = trk.ty1 - trk.y1
+          const dist = Math.hypot(dx, dy)
+
+          // Spring constant: 40-45 provides near-instant snapping while hiding 30Hz jitter
+          const speed = trk.motion_speed || 0
+          const springK = speed > 0.025 ? 45 : (dist > 20 ? 35 : 28)
+          const factor = 1.0 - Math.exp(-springK * dt)
+
+          // 3. Advance box position using spring + carry stored render velocity
+          trk._vx = (trk._vx || 0) * 0.5 + dx * factor * 0.5
+          trk._vy = (trk._vy || 0) * 0.5 + dy * factor * 0.5
+
+          trk.x1 = Math.abs(dx) < 0.4 ? trk.tx1 : trk.x1 + (dx * factor + trk._vx * dt * 0.5)
+          trk.y1 = Math.abs(dy) < 0.4 ? trk.ty1 : trk.y1 + (dy * factor + trk._vy * dt * 0.5)
+
+          // Width & height: lerp independently so box doesn't reshape weirdly
+          const dwR = trk.tx2 - trk.tx1   // target width
+          const dhR = trk.ty2 - trk.ty1   // target height
+          const curW = trk.x2 - trk.x1
+          const curH = trk.y2 - trk.y1
+          const sizeF = 1.0 - Math.exp(-25 * dt)
+          trk.x2 = trk.x1 + curW + (dwR - curW) * sizeF
+          trk.y2 = trk.y1 + curH + (dhR - curH) * sizeF
         }
 
         const { x1, y1, x2, y2, style, conf } = trk
