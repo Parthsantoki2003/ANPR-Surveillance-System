@@ -2920,6 +2920,13 @@ _SAVE_COUNTER: Dict[str, int] = {}
 _CAPTURES_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
+def _capture_plate_number(filename: str, metadata: Dict[str, Any]) -> str:
+    match = re.search(r"_PLATE_([A-Z0-9]+)", filename)
+    if match:
+        return match.group(1)
+    return normalize_plate_key(str(metadata.get("plate_number") or ""))
+
+
 def list_captured_vehicle_frames(camera_id: str = "all", limit: int = 80, source: str = "live") -> Dict[str, Any]:
     """
     Lists captured vehicle frames & folder stats for either:
@@ -2970,9 +2977,6 @@ def list_captured_vehicle_frames(camera_id: str = "all", limit: int = 80, source
                 except Exception:
                     mtime = now
                 plate_num = ""
-                m_plate = re.search(r"_PLATE_([A-Z0-9]+)", fname)
-                if m_plate:
-                    plate_num = m_plate.group(1)
                 m_conf = re.search(r"_conf(\d+)", fname)
                 conf_val = int(m_conf.group(1)) if m_conf else 90
                 parts = fname.split("_")
@@ -2986,6 +2990,7 @@ def list_captured_vehicle_frames(camera_id: str = "all", limit: int = 80, source
                             metadata = parsed_metadata
                 except Exception:
                     metadata = {}
+                plate_num = _capture_plate_number(fname, metadata)
 
                 all_captures.append({
                     "id": f"{'custom' if is_custom_src else 'live'}/{c_folder}/{fname}",
