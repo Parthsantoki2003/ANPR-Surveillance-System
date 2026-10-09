@@ -1,17 +1,100 @@
 import React, { useState, useEffect, useRef } from 'react'
-import Hls from 'hls.js'
 import {
   Video, Radio, Car, ChevronDown, ChevronUp, ChevronLeft, ChevronRight,
   Navigation, Search, ShieldAlert, Gauge,
-  RefreshCw, Settings, Camera, Globe, Key,
+  RefreshCw, Settings, Camera, Globe, Clock3, Key,
   Check, X, Play, Pause, Square, Eye, EyeOff, Download,
   Cpu, Sparkles, Maximize2, Minimize2, ArrowLeft, Activity, ScanLine
 } from 'lucide-react'
+import { inferCaptureCountry } from '../utils/captureCountry'
 
-// The grid can contain 30 live decoders. Limit its background detector work
-// globally so canvas encoding and GPU inference never compete with playback.
-// The expanded inspector is intentionally outside this limit.
-const GRID_DETECT_MAX_IN_FLIGHT = 4
+// Vite exposes only VITE_-prefixed root .env values to this UI. Keep the grid
+// admission cap at the backend's six detector slots; OCR uploads use a separate pool.
+const boundedInt = (value, fallback, low, high) => {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? Math.max(low, Math.min(high, Math.round(parsed))) : fallback
+}
+const boundedFloat = (value, fallback, low, high) => {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? Math.max(low, Math.min(high, parsed)) : fallback
+}
+const GRID_DETECT_MAX_IN_FLIGHT = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_MAX_IN_FLIGHT, 8, 1, 8
+)
+const INSPECTOR_DETECT_INTERVAL_MS = boundedInt(
+  import.meta.env.VITE_ANPR_INSPECTOR_DETECT_INTERVAL_MS, 80, 50, 250
+)
+const CUSTOM_DETECT_INTERVAL_MS = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_DETECT_INTERVAL_MS, 100, 50, 250
+)
+const CUSTOM_DETECT_WIDTH = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_DETECT_WIDTH, 960, 960, 1920
+)
+const GRID_FAST_DELAY_MS = boundedInt(import.meta.env.VITE_ANPR_GRID_FAST_DELAY_MS, 58, 20, 250)
+const GRID_IDLE_DELAY_MS = boundedInt(import.meta.env.VITE_ANPR_GRID_IDLE_DELAY_MS, 95, 40, 500)
+const GRID_FAST_MOTION_THRESHOLD = boundedFloat(
+  import.meta.env.VITE_ANPR_GRID_FAST_MOTION_THRESHOLD, 0.012, 0.001, 0.2
+)
+const GRID_OCR_HIT_RESET_MS = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_OCR_HIT_RESET_MS, 5000, 500, 15000
+)
+const GRID_OCR_REQUIRED_HITS = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_OCR_REQUIRED_HITS, 2, 1, 5
+)
+const GRID_OCR_MIN_CONFIDENCE = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_OCR_MIN_CONFIDENCE, 15, 0, 100
+)
+const GRID_OCR_MIN_VEHICLE_WIDTH = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_OCR_MIN_VEHICLE_WIDTH, 32, 16, 300
+)
+const GRID_OCR_MIN_VEHICLE_HEIGHT = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_OCR_MIN_VEHICLE_HEIGHT, 20, 12, 200
+)
+const GRID_OCR_FAST_SINGLE_HIT_CONFIDENCE = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_FAST_SINGLE_HIT_CONFIDENCE, 75, 15, 100
+)
+const GRID_OCR_FAST_SINGLE_HIT_WIDTH = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_FAST_SINGLE_HIT_WIDTH, 64, 24, 500
+)
+const GRID_OCR_FAST_SINGLE_HIT_HEIGHT = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_FAST_SINGLE_HIT_HEIGHT, 32, 16, 300
+)
+const GRID_OCR_CAPTURE_BUDGET = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_OCR_CAPTURE_BUDGET, 10, 1, 30
+)
+const GRID_OCR_MAX_SUBMITS_PER_TRACK = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_OCR_MAX_SUBMITS_PER_TRACK, 3, 1, 5
+)
+const GRID_OCR_SOURCE_WIDTH = boundedInt(
+  import.meta.env.VITE_ANPR_GRID_OCR_SOURCE_WIDTH, 960, 480, 1920
+)
+const CUSTOM_OCR_REQUIRED_HITS = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_REQUIRED_HITS, 1, 1, 10
+)
+const CUSTOM_OCR_MIN_CONFIDENCE = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_MIN_CONFIDENCE, 0, 0, 100
+)
+const CUSTOM_OCR_MIN_VEHICLE_WIDTH = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_MIN_VEHICLE_WIDTH, 16, 16, 300
+)
+const CUSTOM_OCR_MIN_VEHICLE_HEIGHT = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_MIN_VEHICLE_HEIGHT, 12, 12, 200
+)
+const CUSTOM_OCR_CAPTURE_BUDGET = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_CAPTURE_BUDGET, 8, 1, 30
+)
+const CUSTOM_OCR_MAX_SUBMITS_PER_TRACK = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_MAX_SUBMITS_PER_TRACK, 3, 1, 5
+)
+const CUSTOM_OCR_FAST_SINGLE_HIT_CONFIDENCE = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_FAST_SINGLE_HIT_CONFIDENCE, 75, 15, 100
+)
+const CUSTOM_OCR_FAST_SINGLE_HIT_WIDTH = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_FAST_SINGLE_HIT_WIDTH, 48, 24, 500
+)
+const CUSTOM_OCR_FAST_SINGLE_HIT_HEIGHT = boundedInt(
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_FAST_SINGLE_HIT_HEIGHT, 24, 12, 200
+)
 let gridDetectRequestsInFlight = 0
 
 const CAMERA_CITY = {
@@ -91,6 +174,7 @@ export function RealTimeAICanvasPlayer({
   const cropCanvasRef = useRef(null)
   const plateCropCanvasRef = useRef(null)
   const tracksRef = useRef([])
+  const trackMotionRef = useRef(new Map())
   const targetTracksRef = useRef([])
   const detectInFlightRef = useRef(false)
   const abortControllerRef = useRef(null)
@@ -122,6 +206,8 @@ export function RealTimeAICanvasPlayer({
   // Reset MJPEG fallback when camera or customVideoSrc changes
   useEffect(() => {
     setUseMjpegFallback(false)
+    trackMotionRef.current.clear()
+    tracksRef.current = []
   }, [cameraId, customVideoSrc, isWebcam])
 
   // Synchronize HTML5 <video> element and WebRTC tracks with `paused` state so pausing genuinely halts everything
@@ -154,7 +240,7 @@ export function RealTimeAICanvasPlayer({
     }
   }, [paused])
 
-  // 1. Connect <video> either to Custom Project Video OR to REAL LIVE Sentinel Camera via WebRTC (WHEP) / Live HLS
+  // 1. Connect the camera <video> through authenticated WHEP/WebRTC or the RTSP-backed MJPEG fallback.
   useEffect(() => {
     const video = videoRef.current
     if (!video) return
@@ -219,8 +305,8 @@ export function RealTimeAICanvasPlayer({
     let retryTimer = null
     let connectTimeoutTimer = null
 
-    // Live fallback ONLY connects to live HLS stream or retries WebRTC — NEVER switches live cameras to local/custom MP4 files
-    const fallbackToLiveHlsOrRetry = () => {
+    // Live recovery retries authenticated WebRTC, then falls back to the backend RTSP stream.
+    const fallbackToRtspOrRetry = () => {
       if (cancelled || pausedRef.current || !videoRef.current) return
       try {
         if (pc) {
@@ -289,7 +375,7 @@ export function RealTimeAICanvasPlayer({
         if (!cancelled && !pausedRef.current) {
           const hasDecodedFrame = Boolean(videoRef.current && videoRef.current.videoWidth > 0 && !videoRef.current.paused)
           if (!hasDecodedFrame) {
-            fallbackToLiveHlsOrRetry()
+            fallbackToRtspOrRetry()
           }
         }
       }, 7500)
@@ -332,7 +418,7 @@ export function RealTimeAICanvasPlayer({
             if (connectTimeoutTimer) clearTimeout(connectTimeoutTimer)
             setStreamStatus('LIVE WEBRTC • 60 FPS')
           } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-            fallbackToLiveHlsOrRetry()
+            fallbackToRtspOrRetry()
           }
         }
 
@@ -363,7 +449,7 @@ export function RealTimeAICanvasPlayer({
           window.__whepSem = { active: 0, queue: [] }
         }
         const sem = window.__whepSem
-        if (sem.active >= 6) {
+        if (sem.active >= 10) {
           await new Promise((r) => sem.queue.push(r))
         }
         sem.active += 1
@@ -392,7 +478,7 @@ export function RealTimeAICanvasPlayer({
         }
       } catch (err) {
         if (!cancelled && !pausedRef.current) {
-          fallbackToLiveHlsOrRetry()
+          fallbackToRtspOrRetry()
         }
       }
     }
@@ -419,6 +505,8 @@ export function RealTimeAICanvasPlayer({
   // 2. Real-Time CUDA YOLOv8 Vehicle + License Plate Detection & EasyOCR Loop
   useEffect(() => {
     if (paused || pauseDetection) {
+      trackMotionRef.current.clear()
+      tracksRef.current = []
       if (abortControllerRef.current) {
         try {
           abortControllerRef.current.abort()
@@ -433,9 +521,10 @@ export function RealTimeAICanvasPlayer({
     let nextTimer = null
     detectInFlightRef.current = false
     const isGridProfile = processingProfile === 'grid'
+    const isCustomFeed = Boolean(customVideoSrc)
     const isHdPass = !isGridProfile && Boolean(highResCapture || customVideoSrc)
-    const capW = isHdPass ? 960 : isGridProfile ? 480 : 640
-    const capH = isHdPass ? 540 : isGridProfile ? 270 : 360
+    const capW = isGridProfile ? 480 : isCustomFeed ? CUSTOM_DETECT_WIDTH : isHdPass ? 960 : 640
+    const capH = isGridProfile ? 270 : Math.round(capW * 9 / 16)
     if (!offscreenRef.current || offscreenRef.current.width !== capW) {
       const off = document.createElement('canvas')
       off.width = capW
@@ -455,24 +544,26 @@ export function RealTimeAICanvasPlayer({
       nextTimer = setTimeout(runYoloPass, delayMs)
     }
 
-    const gridDelay = () => {
-      if (!isGridProfile) return 12
+    const detectionDelay = () => {
+      if (!isGridProfile) {
+        return isCustomFeed ? CUSTOM_DETECT_INTERVAL_MS : INSPECTOR_DETECT_INTERVAL_MS
+      }
       // Let a camera containing a direction-stable fast vehicle receive its
       // next observation first. Empty or slow scenes keep the lighter cadence.
       const hasFastVehicle = tracksRef.current.some((track) =>
-        track.motion_stable && Number(track.motion_speed || 0) >= 0.012
+        track.motion_stable && Number(track.motion_speed || 0) >= GRID_FAST_MOTION_THRESHOLD
       )
-      return hasFastVehicle ? 58 : 95
+      return hasFastVehicle ? GRID_FAST_DELAY_MS : GRID_IDLE_DELAY_MS
     }
 
     const runYoloPass = () => {
       if (cancelled || paused || pauseDetection) return
       if (detectInFlightRef.current) {
-        scheduleNextPass(gridDelay())
+        scheduleNextPass(detectionDelay())
         return
       }
       if (isGridProfile && gridDetectRequestsInFlight >= GRID_DETECT_MAX_IN_FLIGHT) {
-        scheduleNextPass(gridDelay())
+        scheduleNextPass(detectionDelay())
         return
       }
       const isImgMode = useMjpegFallback && !customVideoSrc && !isWebcam
@@ -497,7 +588,7 @@ export function RealTimeAICanvasPlayer({
       // and 640x360 for grid tiles (zero CPU/network lag while liveInspectorVehicles still crops directly from native HD sourceEl)
       const nativeW = isImgMode ? (sourceEl.naturalWidth || capW) : (sourceEl.videoWidth || capW)
       const nativeH = isImgMode ? (sourceEl.naturalHeight || capH) : (sourceEl.videoHeight || capH)
-      const targetCapW = isHdPass ? 960 : 640
+      const targetCapW = isGridProfile ? 640 : isCustomFeed ? CUSTOM_DETECT_WIDTH : isHdPass ? 960 : 640
       const targetCapH = Math.round(targetCapW * (nativeH / Math.max(1, nativeW)))
       if (offCanvas.width !== targetCapW || offCanvas.height !== targetCapH) {
         offCanvas.width = targetCapW
@@ -521,8 +612,8 @@ export function RealTimeAICanvasPlayer({
         // request remains small so inference and frame sampling stay responsive.
         const ocrFrame = ocrFrameCanvasRef.current || document.createElement('canvas')
         const ocrW = isGridProfile
-          ? Math.min(960, Math.max(640, nativeW))
-          : Math.min(1920, Math.max(960, nativeW))
+          ? Math.min(GRID_OCR_SOURCE_WIDTH, nativeW)
+          : Math.min(1920, nativeW)
         const ocrH = Math.round(ocrW * (nativeH / Math.max(1, nativeW)))
         if (ocrFrame.width !== ocrW || ocrFrame.height !== ocrH) {
           ocrFrame.width = ocrW
@@ -556,7 +647,8 @@ export function RealTimeAICanvasPlayer({
                 if (!cancelled && Array.isArray(data.tracks)) {
                   const cw = 640
                   const ch = 360
-                  const responseDelayMs = Math.max(0, performance.now() - frameCapturedAt)
+                  const responseReceivedAt = performance.now()
+                  const responseDelayMs = Math.max(0, responseReceivedAt - frameCapturedAt)
                   let foundThreatInPass = false
                   const usedPlatesInPass = new Set()
 
@@ -589,16 +681,47 @@ export function RealTimeAICanvasPlayer({
                     const stableMotion = t.motion_stable !== false
                     const rawVx = Number(t.vx || 0) * cw
                     const rawVy = Number(t.vy || 0) * ch
-                    // The returned box belongs to the frame captured before the
-                    // network/YOLO round trip. We must apply a full 1.0x velocity lead
-                    // to snap it to the present frame, with a large enough limit to
-                    // enclose fast-moving vehicles.
-                    const leadRatio = stableMotion ? 1.15 : 0
-                    const leadLimit = 150 // Uncap from 18px so plates don't slip out of the box
-                    const leadX = Math.max(-leadLimit, Math.min(leadLimit, rawVx * leadRatio))
-                    const leadY = Math.max(-leadLimit, Math.min(leadLimit, rawVy * leadRatio))
                     const boxWidth = (t.x2 - t.x1) * cw
                     const detectedBoxHeight = (t.y2 - t.y1) * ch
+                    const centerX = (t.x1 + t.x2) * 0.5
+                    const centerY = (t.y1 + t.y2) * 0.5
+                    const previousMotion = t.track_id != null
+                      ? trackMotionRef.current.get(t.track_id)
+                      : null
+                    const sampleAgeMs = previousMotion
+                      ? frameCapturedAt - previousMotion.capturedAt
+                      : 0
+                    let velocityX = 0
+                    let velocityY = 0
+                    if (
+                      stableMotion
+                      && previousMotion
+                      && sampleAgeMs >= 40
+                      && sampleAgeMs <= 2000
+                    ) {
+                      const measuredX = (centerX - previousMotion.centerX) * cw * 1000 / sampleAgeMs
+                      const measuredY = (centerY - previousMotion.centerY) * ch * 1000 / sampleAgeMs
+                      velocityX = Math.max(-900, Math.min(900, previousMotion.velocityX * 0.4 + measuredX * 0.6))
+                      velocityY = Math.max(-900, Math.min(900, previousMotion.velocityY * 0.4 + measuredY * 0.6))
+                    }
+                    if (t.track_id != null) {
+                      trackMotionRef.current.set(t.track_id, {
+                        centerX, centerY, capturedAt: frameCapturedAt, velocityX, velocityY,
+                      })
+                      if (trackMotionRef.current.size > 256) {
+                        for (const [id, motion] of trackMotionRef.current) {
+                          if (frameCapturedAt - motion.capturedAt > 5000) trackMotionRef.current.delete(id)
+                        }
+                      }
+                    }
+                    const leadLimitX = Math.min(120, Math.max(32, boxWidth * 0.65))
+                    const leadLimitY = Math.min(96, Math.max(24, detectedBoxHeight * 0.55))
+                    const leadX = stableMotion
+                      ? Math.max(-leadLimitX, Math.min(leadLimitX, velocityX * responseDelayMs / 1000))
+                      : 0
+                    const leadY = stableMotion
+                      ? Math.max(-leadLimitY, Math.min(leadLimitY, velocityY * responseDelayMs / 1000))
+                      : 0
                     const tx1 = Math.max(0, Math.min(cw - boxWidth, t.x1 * cw + leadX))
                     const ty1 = Math.max(0, Math.min(ch - detectedBoxHeight, t.y1 * ch + leadY))
                     // Vehicle classifiers can end a front-facing box at the
@@ -618,12 +741,16 @@ export function RealTimeAICanvasPlayer({
 
                     return {
                       track_id: t.track_id || null,
+                      tentative: Boolean(t.tentative),
                       tx1,
                       ty1,
                       tx2: tx1 + boxWidth,
                       ty2,
-                      vx: Math.max(-leadLimit, Math.min(leadLimit, rawVx * 0.35)),
-                      vy: Math.max(-leadLimit, Math.min(leadLimit, rawVy * 0.35)),
+                      vx: Math.max(-120, Math.min(120, rawVx * 0.35)),
+                      vy: Math.max(-96, Math.min(96, rawVy * 0.35)),
+                      velocityX,
+                      velocityY,
+                      targetAt: responseReceivedAt,
                       motion_speed: Number(t.motion_speed || 0),
                       motion_stable: stableMotion,
                       norm_x1: t.x1,
@@ -656,86 +783,147 @@ export function RealTimeAICanvasPlayer({
                   // detection. This avoids blurring plates by resizing the entire feed.
                   const ocrSource = ocrFrameCanvasRef.current
                   if (ocrSource && ocrSource.width > 0 && ocrSource.height > 0) {
+                    const cropSource = isCustomFeed ? sourceEl : ocrSource
+                    const cropSourceWidth = isCustomFeed ? srcW : ocrSource.width
+                    const cropSourceHeight = isCustomFeed ? srcH : ocrSource.height
                     const nowForOcr = Date.now()
                     const captureBudget = ocrCaptureBudgetRef.current
                     if (nowForOcr - captureBudget.windowStart >= 1000) {
                       captureBudget.windowStart = nowForOcr
                       captureBudget.used = 0
                     }
-                    for (const det of detected) {
+                    const ocrCandidates = isCustomFeed ? detected.slice(0, 8) : detected
+                    for (const det of ocrCandidates) {
                       if (det.track_id == null || det.plate_text) continue
                       const trackKey = String(det.track_id)
                       const trackState = ocrTrackLastSubmitRef.current.get(trackKey) || {
                         hits: 0, lastSeen: 0, lastSent: 0, pending: false, submitted: false,
                       }
-                      if (nowForOcr - trackState.lastSeen > 1200) trackState.hits = 0
+                      const hitResetMs = isGridProfile ? GRID_OCR_HIT_RESET_MS : 1200
+                      if (nowForOcr - trackState.lastSeen > hitResetMs) trackState.hits = 0
                       trackState.hits += 1
                       trackState.lastSeen = nowForOcr
                       ocrTrackLastSubmitRef.current.set(trackKey, trackState)
 
-                      // A direction-stable fast vehicle gets an earlier capture so it
-                      // is not lost before a fourth observation. Ordinary traffic
-                      // retains the existing four-hit quality gate.
-                      const vehicleW = (det.norm_x2 - det.norm_x1) * ocrSource.width
-                      const vehicleH = (det.norm_y2 - det.norm_y1) * ocrSource.height
-                      const fastStableTrack = det.motion_stable && det.motion_speed >= 0.012
-                      const requiredHits = fastStableTrack ? 2 : 4
-                      const minimumConfidence = fastStableTrack ? 60 : 55
-                      const minimumVehicleWidth = fastStableTrack ? 104 : 88
+                      // The 30-camera grid samples each source less often, so two
+                      // observed hits are enough to request one bounded best crop.
+                      const vehicleW = (det.norm_x2 - det.norm_x1) * cropSourceWidth
+                      const vehicleH = (det.norm_y2 - det.norm_y1) * cropSourceHeight
+                      const fastStableTrack = (
+                        det.motion_stable
+                        && det.motion_speed >= GRID_FAST_MOTION_THRESHOLD
+                      )
+                      const singleFrameCandidate = Boolean(
+                        isGridProfile
+                        && (det.tentative || fastStableTrack)
+                        && (det.conf || 0) >= GRID_OCR_FAST_SINGLE_HIT_CONFIDENCE
+                        && vehicleW >= GRID_OCR_FAST_SINGLE_HIT_WIDTH
+                        && vehicleH >= GRID_OCR_FAST_SINGLE_HIT_HEIGHT
+                      )
+                      const customQuickCapture = Boolean(
+                        isCustomFeed
+                        && (det.tentative || fastStableTrack)
+                        && (det.conf || 0) >= CUSTOM_OCR_FAST_SINGLE_HIT_CONFIDENCE
+                        && vehicleW >= CUSTOM_OCR_FAST_SINGLE_HIT_WIDTH
+                        && vehicleH >= CUSTOM_OCR_FAST_SINGLE_HIT_HEIGHT
+                      )
+                      const requiredHits = isCustomFeed
+                        ? customQuickCapture ? 1 : CUSTOM_OCR_REQUIRED_HITS
+                        : isGridProfile
+                          ? singleFrameCandidate ? 1 : GRID_OCR_REQUIRED_HITS
+                          : fastStableTrack ? 2 : 4
+                      const minimumConfidence = isGridProfile
+                        ? singleFrameCandidate
+                          ? GRID_OCR_FAST_SINGLE_HIT_CONFIDENCE
+                          : GRID_OCR_MIN_CONFIDENCE
+                        : isCustomFeed ? CUSTOM_OCR_MIN_CONFIDENCE : fastStableTrack ? 60 : 55
+                      const minimumVehicleWidth = isGridProfile
+                        ? singleFrameCandidate
+                          ? GRID_OCR_FAST_SINGLE_HIT_WIDTH
+                          : GRID_OCR_MIN_VEHICLE_WIDTH
+                        : isCustomFeed ? CUSTOM_OCR_MIN_VEHICLE_WIDTH : fastStableTrack ? 104 : 88
+                      const minimumVehicleHeight = isGridProfile
+                        ? singleFrameCandidate
+                          ? GRID_OCR_FAST_SINGLE_HIT_HEIGHT
+                          : GRID_OCR_MIN_VEHICLE_HEIGHT
+                        : isCustomFeed ? CUSTOM_OCR_MIN_VEHICLE_HEIGHT : 48
                       if (
                         trackState.hits < requiredHits
                         || (det.conf || 0) < minimumConfidence
                         || vehicleW < minimumVehicleWidth
-                        || vehicleH < 48
+                        || vehicleH < minimumVehicleHeight
                       ) continue
-                      // Leave YOLO's live detection cadence unchanged, but submit
-                      // at most two clear vehicle crops per camera each second.
-                      // One upload per track prevents repeated frames of the same car.
-                      if (trackState.pending || (trackState.submitCount || 0) >= 3 || captureBudget.used >= 10) continue
-                      const padX = Math.max(10, Math.round((det.norm_x2 - det.norm_x1) * ocrSource.width * 0.14))
-                      const padY = Math.max(8, Math.round((det.norm_y2 - det.norm_y1) * ocrSource.height * 0.14))
-                      const sx = Math.max(0, Math.floor(det.norm_x1 * ocrSource.width) - padX)
-                      const sy = Math.max(0, Math.floor(det.norm_y1 * ocrSource.height) - padY)
-                      const sw = Math.min(ocrSource.width - sx, Math.ceil((det.norm_x2 - det.norm_x1) * ocrSource.width) + 2 * padX)
-                      const sh = Math.min(ocrSource.height - sy, Math.ceil((det.norm_y2 - det.norm_y1) * ocrSource.height) + 2 * padY)
-                      if (sw < 48 || sh < 28) continue
+                      // Bound expensive OCR uploads separately from frame detection;
+                      // custom videos get more throughput without repeatedly sending one car.
+                      const maxTrackSubmits = isCustomFeed
+                        ? CUSTOM_OCR_MAX_SUBMITS_PER_TRACK
+                        : isGridProfile ? GRID_OCR_MAX_SUBMITS_PER_TRACK : 2
+                      const captureBudgetLimit = isCustomFeed
+                        ? CUSTOM_OCR_CAPTURE_BUDGET
+                        : isGridProfile ? GRID_OCR_CAPTURE_BUDGET : 6
+                      if (
+                        trackState.pending
+                        || (trackState.submitCount || 0) >= maxTrackSubmits
+                        || captureBudget.used >= captureBudgetLimit
+                      ) continue
+                      const baseX = Math.max(0, Math.floor(det.norm_x1 * cropSourceWidth))
+                      const baseY = Math.max(0, Math.floor(det.norm_y1 * cropSourceHeight))
+                      const baseW = Math.max(1, Math.min(
+                        cropSourceWidth - baseX,
+                        Math.ceil((det.norm_x2 - det.norm_x1) * cropSourceWidth),
+                      ))
+                      const baseH = Math.max(1, Math.min(
+                        cropSourceHeight - baseY,
+                        Math.ceil((det.norm_y2 - det.norm_y1) * cropSourceHeight),
+                      ))
+                      const padX = isCustomFeed ? 0 : Math.max(10, Math.round(baseW * 0.14))
+                      const padY = isCustomFeed ? 0 : Math.max(8, Math.round(baseH * 0.14))
+                      const sx = Math.max(0, baseX - padX)
+                      const sy = Math.max(0, baseY - padY)
+                      const sw = Math.min(cropSourceWidth - sx, baseW + 2 * padX)
+                      const sh = Math.min(cropSourceHeight - sy, baseH + 2 * padY)
+                      if (sw < (isCustomFeed ? 16 : 48) || sh < (isCustomFeed ? 14 : 28)) continue
 
-                      // Keep the native crop detail for plate characters. A 768px
-                      // cap was shrinking many vehicle crops before Gemini saw them.
-                      const scale = Math.min(1, 1280 / Math.max(sw, sh))
+                      // Keep the native crop detail for plate characters; do not upscale or shrink source crops.
+                      const scale = Math.min(1, (isCustomFeed ? 1920 : 1280) / Math.max(sw, sh))
                       const cropCanvas = document.createElement('canvas')
                       cropCanvas.width = Math.max(1, Math.round(sw * scale))
                       cropCanvas.height = Math.max(1, Math.round(sh * scale))
                       cropCanvas.getContext('2d')?.drawImage(
-                        ocrSource, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height
+                        cropSource, sx, sy, sw, sh, 0, 0, cropCanvas.width, cropCanvas.height
                       )
                       if (ocrTrackLastSubmitRef.current.size > 256) {
                         for (const [key, state] of ocrTrackLastSubmitRef.current) {
                           if (nowForOcr - state.lastSeen > 8000) ocrTrackLastSubmitRef.current.delete(key)
                         }
                       }
-                      // Send the same plate-search crop shown in the live inspector,
-                      // at source resolution, paired with its full-vehicle frame.
+                      // Reuse the exact native-frame plate ROI used by the visible vehicle card.
                       let psx, psy, psw, psh
                       if (det.plate_bbox && det.plate_bbox.length === 4) {
                         const [pbx1, pby1, pbx2, pby2] = det.plate_bbox
-                        psx = Math.max(0, Math.floor(pbx1 * ocrSource.width) - 4)
-                        psy = Math.max(0, Math.floor(pby1 * ocrSource.height) - 3)
-                        psw = Math.max(16, Math.min(ocrSource.width - psx, Math.ceil((pbx2 - pbx1) * ocrSource.width) + 8))
-                        psh = Math.max(10, Math.min(ocrSource.height - psy, Math.ceil((pby2 - pby1) * ocrSource.height) + 6))
+                        psx = Math.max(0, Math.floor(pbx1 * cropSourceWidth) - 4)
+                        psy = Math.max(0, Math.floor(pby1 * cropSourceHeight) - 3)
+                        psw = Math.max(16, Math.min(cropSourceWidth - psx, Math.ceil((pbx2 - pbx1) * cropSourceWidth) + 8))
+                        psh = Math.max(10, Math.min(cropSourceHeight - psy, Math.ceil((pby2 - pby1) * cropSourceHeight) + 6))
                       } else {
-                        psx = Math.max(0, Math.floor(sx + sw * 0.14))
-                        psy = Math.max(0, Math.floor(sy + sh * 0.52))
-                        psw = Math.max(16, Math.min(ocrSource.width - psx, Math.ceil(sw * 0.72)))
-                        psh = Math.max(10, Math.min(ocrSource.height - psy, Math.ceil(sh * 0.42)))
+                        const roiX = isCustomFeed ? baseX : sx
+                        const roiY = isCustomFeed ? baseY : sy
+                        const roiW = isCustomFeed ? baseW : sw
+                        const roiH = isCustomFeed ? baseH : sh
+                        psx = Math.max(0, Math.floor(roiX + roiW * 0.14))
+                        psy = Math.max(0, Math.floor(roiY + roiH * 0.52))
+                        psw = Math.max(16, Math.min(cropSourceWidth - psx, Math.ceil(roiW * 0.72)))
+                        psh = Math.max(10, Math.min(cropSourceHeight - psy, Math.ceil(roiH * 0.42)))
                       }
-                      if (psw < 56 || psh < 18) continue
-                      const plateScale = Math.min(1, 1280 / Math.max(psw, psh))
+                      if (!isGridProfile && !isCustomFeed && (psw < 56 || psh < 18)) continue
+                      const plateScale = Math.min(
+                        1, (isCustomFeed ? 1920 : 1280) / Math.max(psw, psh)
+                      )
                       const plateCanvas = document.createElement('canvas')
                       plateCanvas.width = Math.max(1, Math.round(psw * plateScale))
                       plateCanvas.height = Math.max(1, Math.round(psh * plateScale))
                       plateCanvas.getContext('2d')?.drawImage(
-                        ocrSource, psx, psy, psw, psh, 0, 0, plateCanvas.width, plateCanvas.height
+                        cropSource, psx, psy, psw, psh, 0, 0, plateCanvas.width, plateCanvas.height
                       )
 
                       trackState.pending = true
@@ -793,8 +981,8 @@ export function RealTimeAICanvasPlayer({
                               finishCapture(false)
                               console.warn('ANPR crop upload failed', err)
                             })
-                        }, 'image/jpeg', 0.97)
-                      }, 'image/jpeg', 0.94)
+                        }, 'image/jpeg', isCustomFeed ? 0.99 : 0.97)
+                      }, 'image/jpeg', isCustomFeed ? 0.99 : 0.94)
                     }
                   }
 
@@ -826,7 +1014,8 @@ export function RealTimeAICanvasPlayer({
                     }
 
                     const nowMs = Date.now()
-                    const shouldGenThumbnails = (nowMs - lastCropTimeRef.current >= 200)
+                    const thumbnailInterval = isCustomFeed ? 500 : 400
+                    const shouldGenThumbnails = nowMs - lastCropTimeRef.current >= thumbnailInterval
                     if (shouldGenThumbnails) {
                       lastCropTimeRef.current = nowMs
                     }
@@ -995,6 +1184,9 @@ export function RealTimeAICanvasPlayer({
                         ty1: det.ty1,
                         tx2: det.tx2,
                         ty2: det.ty2,
+                        targetAt: det.targetAt,
+                        velocityX: det.velocityX,
+                        velocityY: det.velocityY,
                         vx: (det.tx1 - old.tx1) * 0.12,
                         vy: (det.ty1 - old.ty1) * 0.12,
                         motion_speed: det.motion_speed,
@@ -1018,8 +1210,11 @@ export function RealTimeAICanvasPlayer({
                         ty1: det.ty1,
                         tx2: det.tx2,
                         ty2: det.ty2,
-                        vx: (det.vx || 0) * cw * 0.15,
-                        vy: (det.vy || 0) * ch * 0.15,
+                        targetAt: det.targetAt,
+                        velocityX: det.velocityX,
+                        velocityY: det.velocityY,
+                        vx: (det.vx || 0) * 0.15,
+                        vy: (det.vy || 0) * 0.15,
                         motion_speed: det.motion_speed,
                         motion_stable: det.motion_stable,
                         style: det.style,
@@ -1044,6 +1239,7 @@ export function RealTimeAICanvasPlayer({
                         ty1: Math.max(0, Math.min(ch, old.ty1 + (old.vy || 0))),
                         tx2: Math.max(0, Math.min(cw, old.tx2 + (old.vx || 0))),
                         ty2: Math.max(0, Math.min(ch, old.ty2 + (old.vy || 0))),
+                        targetAt: responseReceivedAt,
                         track_ttl: old.track_ttl - 1,
                       })
                     }
@@ -1060,13 +1256,13 @@ export function RealTimeAICanvasPlayer({
               if (!cancelled && !pausedRef.current && !pauseDetectionRef.current) {
                 // Grid overview samples at a controlled rate; the focused
                 // inspector keeps ultra-low-latency tracking and OCR capture.
-                scheduleNextPass(gridDelay())
+                scheduleNextPass(detectionDelay())
               }
             }
 
           },
           'image/jpeg',
-          0.76
+          isCustomFeed ? 0.82 : 0.76
         )
       } catch (e) {
         releaseGridSlot()
@@ -1126,18 +1322,28 @@ export function RealTimeAICanvasPlayer({
       const activeTracks = tracksRef.current
       const wlSet = watchlistSetRef.current
       activeTracks.forEach((trk) => {
-        // --- Smooth velocity-based box tracking ---
-        // 1. First-frame: snap directly to target
-        if (!Number.isFinite(trk.x1) || Math.abs(trk.tx1 - trk.x1) > cw * 0.30) {
-          trk.x1 = trk.tx1; trk.y1 = trk.ty1
-          trk.x2 = trk.tx2; trk.y2 = trk.ty2
+        const targetAge = Math.max(0, Math.min(0.45, (now - (trk.targetAt || now)) / 1000))
+        const targetWidth = Math.max(1, trk.tx2 - trk.tx1)
+        const targetHeight = Math.max(1, trk.ty2 - trk.ty1)
+        const projectedX = Math.max(0, Math.min(
+          cw - targetWidth, trk.tx1 + Math.max(-120, Math.min(120, (trk.velocityX || 0) * targetAge))
+        ))
+        const projectedY = Math.max(0, Math.min(
+          ch - targetHeight, trk.ty1 + Math.max(-96, Math.min(96, (trk.velocityY || 0) * targetAge))
+        ))
+        const projectedX2 = projectedX + (trk.tx2 - trk.tx1)
+        const projectedY2 = projectedY + (trk.ty2 - trk.ty1)
+        // --- Smooth, motion-predicted box tracking ---
+        if (!Number.isFinite(trk.x1) || Math.abs(projectedX - trk.x1) > cw * 0.55) {
+          trk.x1 = projectedX; trk.y1 = projectedY
+          trk.x2 = projectedX2; trk.y2 = projectedY2
           trk._vx = 0; trk._vy = 0
         } else {
           // 2. Compute per-frame smooth factor: faster when far, gentler when close
           //    Uses a critically-damped spring (exponential decay) keyed to dt
           //    so smoothness is FPS-independent (works identically at 30 or 120 fps)
-          const dx = trk.tx1 - trk.x1
-          const dy = trk.ty1 - trk.y1
+          const dx = projectedX - trk.x1
+          const dy = projectedY - trk.y1
           const dist = Math.hypot(dx, dy)
 
           // Spring constant: 40-45 provides near-instant snapping while hiding 30Hz jitter
@@ -1149,12 +1355,12 @@ export function RealTimeAICanvasPlayer({
           trk._vx = (trk._vx || 0) * 0.5 + dx * factor * 0.5
           trk._vy = (trk._vy || 0) * 0.5 + dy * factor * 0.5
 
-          trk.x1 = Math.abs(dx) < 0.4 ? trk.tx1 : trk.x1 + (dx * factor + trk._vx * dt * 0.5)
-          trk.y1 = Math.abs(dy) < 0.4 ? trk.ty1 : trk.y1 + (dy * factor + trk._vy * dt * 0.5)
+          trk.x1 = Math.abs(dx) < 0.4 ? projectedX : trk.x1 + (dx * factor + trk._vx * dt * 0.5)
+          trk.y1 = Math.abs(dy) < 0.4 ? projectedY : trk.y1 + (dy * factor + trk._vy * dt * 0.5)
 
           // Width & height: lerp independently so box doesn't reshape weirdly
-          const dwR = trk.tx2 - trk.tx1   // target width
-          const dhR = trk.ty2 - trk.ty1   // target height
+          const dwR = projectedX2 - projectedX
+          const dhR = projectedY2 - projectedY
           const curW = trk.x2 - trk.x1
           const curH = trk.y2 - trk.y1
           const sizeF = 1.0 - Math.exp(-25 * dt)
@@ -1255,84 +1461,6 @@ export function RealTimeAICanvasPlayer({
   )
 }
 
-/**
- * HlsPlayer — plays an HLS stream (m3u8) using hls.js for maximum compatibility.
- * Used for live Sentinel CDN feeds in both '60fps' and 'webrtc' feed modes.
- * hls.js lowLatencyMode + backBufferLength=0 minimises live edge delay.
- */
-function HlsPlayer({ hlsUrl, className, fallbackSrc }) {
-  const videoRef = useRef(null)
-  const hlsRef = useRef(null)
-  const [error, setError] = useState(false)
-
-  useEffect(() => {
-    const el = videoRef.current
-    if (!el || !hlsUrl) return
-    el.muted = true
-    el.defaultMuted = true
-
-    if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null }
-
-    if (Hls.isSupported()) {
-      const hls = new Hls({
-        lowLatencyMode: true,
-        backBufferLength: 0,
-        maxBufferLength: 4,
-        maxMaxBufferLength: 8,
-        liveSyncDurationCount: 2,
-        liveMaxLatencyDurationCount: 4,
-        enableWorker: true,
-      })
-      hlsRef.current = hls
-      hls.loadSource(hlsUrl)
-      hls.attachMedia(el)
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        el.muted = true
-        el.play().catch(() => {})
-      })
-      hls.on(Hls.Events.ERROR, (_, data) => {
-        if (data.fatal) {
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            // Auto-recover network errors (common on live streams at segment boundary)
-            setTimeout(() => { if (hlsRef.current) hlsRef.current.startLoad() }, 2000)
-          } else {
-            setError(true)
-          }
-        }
-      })
-      return () => { hls.destroy(); hlsRef.current = null }
-    } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
-      // Safari native HLS
-      el.src = hlsUrl
-      el.addEventListener('loadedmetadata', () => { el.muted = true; el.play().catch(() => {}) })
-    } else {
-      setError(true)
-    }
-  }, [hlsUrl])
-
-  if (error && fallbackSrc) {
-    return (
-      <img
-        src={fallbackSrc}
-        alt="Live CCTV Feed"
-        className={className}
-        onError={(e) => {
-          setTimeout(() => { if (e.target) e.target.src = `${fallbackSrc}?retry=${Date.now()}` }, 2500)
-        }}
-      />
-    )
-  }
-
-  return (
-    <video
-      ref={videoRef}
-      muted autoPlay playsInline
-      className={className}
-      style={{ objectFit: 'cover', width: '100%', height: '100%', display: 'block', backgroundColor: '#070d18' }}
-    />
-  )
-}
-
 function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCameras, onAlertTriggered }) {
   const [selectedZone, setSelectedZone] = useState('ALL')
   const [cameraEvents, setCameraEvents] = useState({})
@@ -1362,9 +1490,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [singleFeedOnly, setSingleFeedOnly] = useState(false)
   const [singleFeedCamId, setSingleFeedCamId] = useState('cam-live')
   const [allFeedsStopped, setAllFeedsStopped] = useState(false)
-  // The full wall prioritizes responsive live playback. Select AI Detection
-  // HUD when live tracking and ANPR processing are needed.
-  const [feedMode, setFeedMode] = useState('live')
+  const [feedMode, setFeedMode] = useState('ai')
   const [currentPage, setCurrentPage] = useState(1)
   const [pageSize, setPageSize] = useState(8)
   const lastCaptureTimeRef = useRef(0)
@@ -2136,18 +2262,10 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
               <button
                 className={`btn-mode-segment ${feedMode === 'live' ? 'active' : ''}`}
                 onClick={() => setFeedMode('live')}
-                title="Clean Raw 60 FPS WebRTC Stream"
+                title="Authenticated WebRTC/WHEP live stream with RTSP-backed recovery"
               >
                 <Radio size={13} />
-                <span>Clean Stream</span>
-              </button>
-              <button
-                className={`btn-mode-segment ${feedMode === 'hls' ? 'active' : ''}`}
-                onClick={() => setFeedMode('hls')}
-                title="CDN HLS Fallback Stream"
-              >
-                <Sparkles size={13} />
-                <span>CDN HLS</span>
+                <span>Authenticated Live</span>
               </button>
             </div>
 
@@ -2730,52 +2848,77 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                           style={{ width: '100%', height: '195px', objectFit: 'contain', background: '#090d16', display: 'block' }}
                         />
                       </a>
-                      <div style={{ padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: '5px' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                          <span
-                            style={{
-                              fontSize: '10.5px',
-                              fontWeight: 700,
-                              color: '#818cf8',
-                              background: 'rgba(129, 140, 248, 0.14)',
-                              padding: '1px 6px',
-                              borderRadius: '4px',
-                            }}
-                          >
-                            {item.camera_id.toUpperCase()}
-                          </span>
-                          <span style={{ fontSize: '10.5px', color: '#a1a1aa' }}>
-                            {item.vehicle_class} ({item.confidence}%)
+                      <div className="capture-card-details">
+                        <div className="capture-card-heading">
+                          <span className="capture-camera-chip">{item.camera_id.toUpperCase()}</span>
+                          <span className="capture-class-confidence">
+                            {item.vehicle_class} <span>{item.confidence}%</span>
                           </span>
                         </div>
 
-                        {item.plate_number ? (
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <div className={`hsrp-plate-badge ${item.is_threat ? 'hsrp-threat' : ''}`}>
-                                                            <span className="hsrp-num">{item.plate_number}</span>
-                            </div>
-                            {onSelectVehicle && (
-                              <button
-                                className="btn-side-track"
-                                onClick={() => {
-                                  setShowCapturesModal(false)
-                                  onSelectVehicle({ plate: item.plate_number })
-                                }}
-                              >
-                                <Navigation size={10} /> GIS
-                              </button>
+                        <div className="capture-meta-tile capture-license-tile">
+                          <div className="capture-plate-content">
+                            <span className="capture-field-label">Licence Plate:</span>
+                            {item.plate_number ? (
+                              <div className={`hsrp-plate-badge ${item.is_threat ? 'hsrp-threat' : ''}`}>
+                                <span className="hsrp-num">{item.plate_number}</span>
+                              </div>
+                            ) : (
+                              <span className="capture-unknown-value">Not detected</span>
                             )}
                           </div>
-                        ) : (
-                          <div style={{ fontSize: '11px', color: '#71717a' }}>
-                            Saved in <code>{item.camera_id}/</code> • 4x Plate Strip Ready
+                          {item.plate_number && onSelectVehicle && (
+                            <button
+                              className="btn-side-track"
+                              onClick={() => {
+                                setShowCapturesModal(false)
+                                onSelectVehicle({ plate: item.plate_number })
+                              }}
+                            >
+                              <Navigation size={10} /> GIS
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="capture-meta-grid">
+                          <div className="capture-meta-tile">
+                            <span className="capture-field-label">Country:</span>
+                            <strong title={item.plate_country || inferCaptureCountry(item.plate_number) || 'Unknown'}>
+                              {item.plate_country || inferCaptureCountry(item.plate_number) || 'Unknown'}
+                            </strong>
                           </div>
-                        )}
-                        {(item.vehicle_brand || item.vehicle_model || item.vision_vehicle_type || item.plate_country) && (
-                          <div style={{ fontSize: '10.5px', color: '#93c5fd', lineHeight: 1.35 }}>
-                            {[item.vehicle_brand, item.vehicle_model, item.vision_vehicle_type, item.plate_country].filter(Boolean).join(' • ')}
+                          <div className="capture-meta-tile">
+                            <span className="capture-field-label">Vehicle Type:</span>
+                            <strong>{getVehicleBadge(item.vision_vehicle_type || item.vehicle_class || 'car').short}</strong>
                           </div>
-                        )}
+                        </div>
+
+                        <div className="capture-meta-detail">
+                          <Camera size={13} />
+                          <div className="capture-meta-detail-copy">
+                            <span className="capture-field-label">Detection camera</span>
+                            <strong title={item.source === 'custom' ? 'Custom feed' : cameras.find(camera => camera.camera_id === item.camera_id)?.name || item.camera_id}>
+                              {item.source === 'custom'
+                                ? 'Custom feed'
+                                : (cameras.find(camera => camera.camera_id === item.camera_id)?.name || item.camera_id.toUpperCase())}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div className="capture-meta-detail">
+                          <Clock3 size={13} />
+                          <div className="capture-meta-detail-copy">
+                            <span className="capture-field-label">Detection time</span>
+                            <strong>
+                              {item.captured_at
+                                ? new Date(item.captured_at).toLocaleString(undefined, {
+                                    month: 'short', day: 'numeric', year: 'numeric',
+                                    hour: 'numeric', minute: '2-digit', second: '2-digit',
+                                  })
+                                : 'Unknown'}
+                            </strong>
+                          </div>
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -3061,29 +3204,21 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 
             {/* Large High-Resolution Video + 60 FPS YOLOv8 Canvas (Freezes on exact frame when paused) */}
             <div className="inspector-video-viewport" style={{ position: 'relative' }}>
-              {feedMode === 'hls' && inspectedCam.camera_id !== 'cam-live' && !getCustomVideoUrlForCamera(inspectedCam.camera_id) ? (
-                <HlsPlayer
-                  hlsUrl={`https://cctv.corp8.cloud/${inspectedCam.camera_id}/index.m3u8`}
-                  className="cctv-feed-img"
-                  fallbackSrc={`/api/cameras/${inspectedCam.camera_id}/live`}
-                />
-              ) : (
-                <RealTimeAICanvasPlayer
-                  cameraId={inspectedCam.camera_id}
-                  cameraName={inspectedCam.name}
-                  showAI={feedMode === 'ai'}
-                  events={inspectedBackendEvents}
-                  paused={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id)}
-                  pauseDetection={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id) || feedMode !== 'ai'}
-                  onRealTimeDetections={handleInspectorDetections}
-                  customVideoSrc={getCustomVideoUrlForCamera(inspectedCam.camera_id)}
-                  highResCapture={true}
-                  processingProfile="inspector"
-                  watchlistSet={watchlistSet}
-                  onAlertTriggered={onAlertTriggered}
-                  className="cctv-feed-img"
-                />
-              )}
+              <RealTimeAICanvasPlayer
+                cameraId={inspectedCam.camera_id}
+                cameraName={inspectedCam.name}
+                showAI={feedMode === 'ai'}
+                events={inspectedBackendEvents}
+                paused={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id)}
+                pauseDetection={allFeedsStopped || !activeStreams.has(inspectedCam.camera_id) || feedMode !== 'ai'}
+                onRealTimeDetections={handleInspectorDetections}
+                customVideoSrc={getCustomVideoUrlForCamera(inspectedCam.camera_id)}
+                highResCapture={true}
+                processingProfile="inspector"
+                watchlistSet={watchlistSet}
+                onAlertTriggered={onAlertTriggered}
+                className="cctv-feed-img"
+              />
 
               {(allFeedsStopped || !activeStreams.has(inspectedCam.camera_id)) && (
                 <div
@@ -3411,8 +3546,8 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
               : displayCameras
             ).map(cam => {
               const events = cameraEvents[cam.camera_id] || []
-              const isWebcam = cam.camera_id === 'cam-live'
               const isStreaming = !allFeedsStopped && activeStreams.has(cam.camera_id)
+              const pauseGridFeed = !isStreaming || Boolean(inspectedCamId)
               const city = CAMERA_CITY[cam.camera_id] || cam.zone_id || ''
               const customSrc = getCustomVideoUrlForCamera(cam.camera_id)
 
@@ -3456,28 +3591,20 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     style={{ position: 'relative' }}
                     title={isStreaming ? 'Click to expand big live window with real-time vehicle & plate inspector' : 'Click to resume camera video & capture'}
                   >
-                    {feedMode === 'hls' && !isWebcam && !customSrc ? (
-                      <HlsPlayer
-                        hlsUrl={`https://cctv.corp8.cloud/${cam.camera_id}/index.m3u8`}
-                        className="cctv-feed-img"
-                        fallbackSrc={`/api/cameras/${cam.camera_id}/live`}
-                      />
-                    ) : (
-                      <RealTimeAICanvasPlayer
-                        cameraId={cam.camera_id}
-                        cameraName={cam.name}
-                        showAI={feedMode === 'ai'}
-                        events={events}
-                        paused={!isStreaming}
-                        pauseDetection={!isStreaming || feedMode !== 'ai'}
-                        customVideoSrc={customSrc}
-                        highResCapture={false}
-                        processingProfile="grid"
-                        watchlistSet={watchlistSet}
-                        onAlertTriggered={onAlertTriggered}
-                        className="cctv-feed-img"
-                      />
-                    )}
+                    <RealTimeAICanvasPlayer
+                      cameraId={cam.camera_id}
+                      cameraName={cam.name}
+                      showAI={feedMode === 'ai'}
+                      events={events}
+                      paused={pauseGridFeed}
+                      pauseDetection={pauseGridFeed || feedMode !== 'ai'}
+                      customVideoSrc={customSrc}
+                      highResCapture={false}
+                      processingProfile="grid"
+                      watchlistSet={watchlistSet}
+                      onAlertTriggered={onAlertTriggered}
+                      className="cctv-feed-img"
+                    />
 
                     {!isStreaming && (
                       <div

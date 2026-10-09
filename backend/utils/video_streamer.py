@@ -1,4 +1,5 @@
 import os
+import queue
 import re
 import json
 import time
@@ -7,11 +8,17 @@ import asyncio
 import logging
 import warnings
 import threading
+from functools import wraps
+from pathlib import Path
 from collections import deque
 from datetime import datetime, timezone, timedelta
 from typing import AsyncGenerator, Dict, List, Optional, Tuple, Any
 import numpy as np
 import cv2
+
+from .anpr_runtime import BoundedExecutor, ThermalThrottle, quality_gate
+from .anpr_tracking import CameraTrackers
+from .anpr_reads import ReadCoordinator
 
 # Suppress PyTorch DataLoader pin_memory CPU warnings and Ultralytics info logs
 warnings.filterwarnings("ignore", message=".*pin_memory.*")
@@ -87,29 +94,200 @@ _PLATE_MODEL_CHECKED = False
 # is never called from _extract_plate_via_local_ai_ensemble (active OCR path).
 # Saves ~300MB VRAM/RAM and ~4s startup time.
 _LAST_BROWSER_DETECT_TS = 0.0
-_YOLO_GPU_LOCK = threading.Lock()
+_YOLO_GPU_LOCK = threading.RLock()
+_ANPR_CPU_FALLBACK = False
+_ANPR_MAX_DETECTIONS = max(
+    30, min(100, int(os.getenv("ANPR_MAX_DETECTIONS", "100")))
+)
+_ANPR_QUALITY_ENABLED = (
+    os.getenv("ANPR_QUALITY_ENABLED", "true").lower() not in {"0", "false", "off"}
+)
+_ANPR_TRACKERS = CameraTrackers(
+    track_threshold=float(os.getenv("ANPR_TRACK_THRESHOLD", "0.0")),
+    max_detections=_ANPR_MAX_DETECTIONS,
+)
+_ANPR_THERMAL = ThermalThrottle(
+    threshold=float(os.getenv("ANPR_THERMAL_WARM", "82")),
+    hot_threshold=float(os.getenv("ANPR_THERMAL_HOT", "86")),
+    recover_threshold=float(os.getenv("ANPR_THERMAL_RECOVER", "78")),
+    enabled=(
+        os.getenv("ANPR_THERMAL_ENABLED", "true").lower() not in {"0", "false", "off"}
+    ),
+)
+_ANPR_DETECT_LOCK = threading.Lock()
+_ANPR_BUSY_CAMERAS: set[str] = set()
+_ANPR_LAST_INFERENCE: Dict[str, float] = {}
+_ANPR_BROWSER_LAST_SEEN: Dict[str, float] = {}
+_ANPR_BROWSER_SOURCE_IS_CUSTOM: Dict[str, bool] = {}
+_ANPR_BROWSER_HEALTH_LOCK = threading.Lock()
+_ANPR_COORDINATOR = None
+_ANPR_COORDINATOR_LOCK = threading.Lock()
 
 
+def _serialize_local_inference(function):
+    @wraps(function)
+    def serialized(*args, **kwargs):
+        with _YOLO_GPU_LOCK:
+            return function(*args, **kwargs)
+
+    return serialized
+
+
+
+def _anpr_float_setting(name: str, default: float, low: float, high: float) -> float:
+    """Read a bounded finite tuning value, falling back safely on invalid input."""
+    try:
+        value = float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    if not math.isfinite(value) or not low <= value <= high:
+        logger.warning("Ignoring invalid %s; using default %.3f", name, default)
+        return default
+    return value
+
+
+def _anpr_int_setting(name: str, default: int, low: int, high: int) -> int:
+    """Read an integer runtime knob without allowing unbounded OCR work."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    if not low <= value <= high:
+        logger.warning("Ignoring invalid %s; using default %d", name, default)
+        return default
+    return value
+
+
+def _cloud_provider_order() -> tuple[str, ...]:
+    """Use one selected cloud provider by default; extras must be explicit."""
+    selected = get_anpr_vision_provider()
+    allowed = {"groq", "gemini", "gpt"}
+    extras = [
+        name.strip().lower()
+        for name in os.getenv("ANPR_CLOUD_FALLBACK_PROVIDERS", "").split(",")
+        if name.strip().lower() in allowed and name.strip().lower() != selected
+    ]
+    return tuple(dict.fromkeys((selected, *extras)))
+
+
+def _anpr_quality(crop: np.ndarray) -> Tuple[bool, dict]:
+    return quality_gate(
+        crop,
+        vol_thresh=float(os.getenv("ANPR_VOL_THRESHOLD", "100")),
+        fft_thresh=float(os.getenv("ANPR_FFT_THRESHOLD", "0.15")),
+        min_w=int(os.getenv("ANPR_MIN_PLATE_WIDTH", "80")),
+        min_h=int(os.getenv("ANPR_MIN_PLATE_HEIGHT", "20")),
+        enabled=_ANPR_QUALITY_ENABLED,
+    )
+
+
+
+def _activate_anpr_cpu_fallback() -> None:
+    """Release our CUDA model allocations after OOM; remain on CPU until restart."""
+    global _ANPR_CPU_FALLBACK, _FAST_PLATE_OCR_MODEL
+    import torch
+
+    with _YOLO_GPU_LOCK:
+        _ANPR_CPU_FALLBACK = True
+        for model in (_VEHICLE_MODEL, _PLATE_MODEL):
+            if model is not None:
+                try:
+                    model.to("cpu")
+                except Exception as exc:
+                    logger.warning(
+                        "Could not release ANPR model to CPU: %s", type(exc).__name__
+                    )
+        _FAST_PLATE_OCR_MODEL = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    logger.warning("ANPR CUDA memory exhausted; switched local inference to CPU")
+
+
+
+def _predict_anpr(model, frame: np.ndarray, *, imgsz: int, conf: float, **kwargs):
+    import torch
+
+    with _YOLO_GPU_LOCK:
+        use_cuda = torch.cuda.is_available() and not _ANPR_CPU_FALLBACK
+        try:
+            return model.predict(
+                frame,
+                imgsz=imgsz,
+                conf=conf,
+                verbose=False,
+                device=0 if use_cuda else "cpu",
+                quantize=16 if use_cuda else 32,
+                **kwargs,
+            )[0]
+        except Exception as exc:
+            if not use_cuda or "out of memory" not in str(exc).lower():
+                raise
+            _activate_anpr_cpu_fallback()
+            return model.predict(
+                frame,
+                imgsz=imgsz,
+                conf=conf,
+                verbose=False,
+                device="cpu",
+                quantize=32,
+                **kwargs,
+            )[0]
+
+
+
+@_serialize_local_inference
 def get_vehicle_model():
     """Returns Ultralytics YOLOv8 vehicle detection model on GPU/CPU"""
     global _VEHICLE_MODEL
     if _VEHICLE_MODEL is None:
         from ultralytics import YOLO
         import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        logger.info(f"🧠 Initializing YOLOv8 Vehicle Detector (yolov8n.pt) on {device.upper()}...")
-        _VEHICLE_MODEL = YOLO("yolov8n.pt")
-        if torch.cuda.is_available():
-            _VEHICLE_MODEL.to("cuda")
-            # Force torchvision.ops.nms CUDA kernel init by conf=0.0001 so CUDA NMS is 100% warmed up!
+
+        base_dir = Path(__file__).resolve().parents[1]
+        weights_path = base_dir / "assets" / "yolov8n.pt"
+        if not weights_path.is_file():
+            weights_path = Path(__file__).resolve().parents[2] / "yolov8n.pt"
+        onnx_path = base_dir / "assets" / "yolov8n.onnx"
+        device = (
+            "cpu" if _ANPR_CPU_FALLBACK or not torch.cuda.is_available() else "cuda"
+        )
+        logger.info("Initializing YOLOv8 vehicle detector on %s", device.upper())
+        if device == "cuda" and onnx_path.is_file():
             try:
-                _dummy = np.random.randint(0, 255, (384, 384, 3), dtype=np.uint8)
-                _VEHICLE_MODEL.predict(_dummy, imgsz=384, device=0, conf=0.0001, iou=0.40, agnostic_nms=True, verbose=False)
-            except Exception:
-                pass
+                from .anpr_onnx import OnnxYolo
+
+                _VEHICLE_MODEL = OnnxYolo(
+                    onnx_path, weights_path, 640, 80, 1200 * 1024 * 1024
+                )
+            except Exception as exc:
+                if device == "cuda" and "out of memory" in str(exc).lower():
+                    _activate_anpr_cpu_fallback()
+                    device = "cpu"
+                logger.warning(
+                    "Vehicle ONNX unavailable; loading original weights: %s",
+                    type(exc).__name__,
+                )
+        if _VEHICLE_MODEL is None:
+            _VEHICLE_MODEL = YOLO(str(weights_path))
+            try:
+                _VEHICLE_MODEL.to(device)
+                if device == "cuda":
+                    dummy = np.zeros((384, 384, 3), dtype=np.uint8)
+                    _VEHICLE_MODEL.predict(
+                        dummy, imgsz=384, device=0, conf=0.25, verbose=False
+                    )
+            except RuntimeError as exc:
+                if device != "cuda" or "out of memory" not in str(exc).lower():
+                    raise
+                _activate_anpr_cpu_fallback()
+                logger.warning(
+                    "Vehicle model loaded on CPU after CUDA initialization OOM"
+                )
     return _VEHICLE_MODEL
 
 
+
+@_serialize_local_inference
 def get_plate_model():
     """Returns YOLO License Plate Detector model on CUDA (falls back to CPU)"""
     global _PLATE_MODEL, _PLATE_MODEL_CHECKED
@@ -117,17 +295,44 @@ def get_plate_model():
         _PLATE_MODEL_CHECKED = True
         from ultralytics import YOLO
         import torch
-        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        weights_path = os.path.join(base_dir, "assets", "license_plate_detector.pt")
-        if os.path.exists(weights_path):
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            logger.info(f"🔍 Initializing YOLO License Plate Detector from {weights_path} on {device.upper()}...")
-            _PLATE_MODEL = YOLO(weights_path)
-            if torch.cuda.is_available():
-                _PLATE_MODEL.to("cuda")
-            else:
-                _PLATE_MODEL.to("cpu")
+
+        base_dir = Path(__file__).resolve().parents[1]
+        weights_path = base_dir / "assets" / "license_plate_detector.pt"
+        onnx_path = base_dir / "assets" / "license_plate_detector.onnx"
+        if weights_path.is_file():
+            device = (
+                "cpu" if _ANPR_CPU_FALLBACK or not torch.cuda.is_available() else "cuda"
+            )
+            logger.info("Loading ANPR plate detector on %s", device.upper())
+            if device == "cuda" and onnx_path.is_file():
+                try:
+                    from .anpr_onnx import OnnxYolo
+
+                    _PLATE_MODEL = OnnxYolo(
+                        onnx_path, weights_path, 320, 1, 400 * 1024 * 1024
+                    )
+                except Exception as exc:
+                    if device == "cuda" and "out of memory" in str(exc).lower():
+                        _activate_anpr_cpu_fallback()
+                        device = "cpu"
+                    logger.warning(
+                        "Plate ONNX unavailable; loading original weights: %s",
+                        type(exc).__name__,
+                    )
+            if _PLATE_MODEL is None:
+                _PLATE_MODEL = YOLO(str(weights_path))
+                try:
+                    _PLATE_MODEL.to(device)
+                except RuntimeError as exc:
+                    if device != "cuda" or "out of memory" not in str(exc).lower():
+                        raise
+                    _activate_anpr_cpu_fallback()
+                    device = "cpu"
+                    _PLATE_MODEL.to(device)
+        else:
+            logger.error("Plate detector weights are missing: %s", weights_path.name)
     return _PLATE_MODEL
+
 
 
 # REMOVED: get_ocr_reader() — EasyOCR is not in the active OCR path (FastPlateOCR + RapidOCR are used instead)
@@ -857,7 +1062,7 @@ def _record_temporal_plate_vote(
     now_ts = time.time()
     obs_id = observation_id or f"{now_ts:.9f}"
     conf = max(0.0, min(1.0, float(conf)))
-    if conf < 0.50:
+    if conf < _anpr_float_setting("ANPR_OCR_MIN_CONFIDENCE", 0.5, 0.0, 1.0):
         return "", 0.0
     with _CAPTURE_LOCK:
         votes_list = _TEMPORAL_PLATE_VOTES.get(camera_id, [])
@@ -866,9 +1071,11 @@ def _record_temporal_plate_vote(
         matched_track = None
         best_dist = 0.075
         for v in votes_list:
-            if track_id is not None and v.get("track_id") == track_id:
-                matched_track = v
-                break
+            if track_id is not None:
+                if v.get("track_id") == track_id:
+                    matched_track = v
+                    break
+                continue
             dist = math.hypot(norm_cx - v["cx"], norm_cy - v["cy"])
             if dist < best_dist:
                 prior_reads = v.get("reads", [])
@@ -1179,9 +1386,8 @@ def _build_sentinel_hls_url(camera_id: str) -> str:
 # Video output NEVER stalls or waits for inference!
 # ==============================================================================
 
-# Background OCR Executor — 8 workers: one per active camera so no job ever starves while another camera's OCR is running
-import concurrent.futures
-_OCR_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=64, thread_name_prefix="PlateOCR")
+# Cloud calls may overlap; local CUDA calls share one lock and bounded admission.
+_OCR_EXECUTOR = BoundedExecutor(max_workers=2, max_queue=4, thread_name_prefix="PlateOCR")
 
 
 
@@ -1264,10 +1470,19 @@ class CameraCaptureWorker:
         self.source_label: str = "LIVE FEED"
         self.active_consumers: int = 0
         self.last_consumer_time: float = time.time()
+        self.started_at: float = time.time()
+        self.last_frame_at: Optional[float] = None
+        self.last_frame_is_live: Optional[bool] = None
         self.current_tracks: list = []
         self.yolo_tracks: list = []
         self.frame_seq: int = 0
         self.plate_cache: Dict[str, Tuple[str, bool, float]] = {}
+        self.inference_frames = queue.Queue(maxsize=2)
+        self.source_generation = 0
+        self.inference_thread = threading.Thread(
+            target=self._inference_loop, daemon=True, name=f"Infer-{camera_id}"
+        )
+        self.inference_thread.start()
 
         self.cap_thread = threading.Thread(target=self._capture_loop, daemon=True, name=f"Cap-{camera_id}")
         self.cap_thread.start()
@@ -1295,6 +1510,54 @@ class CameraCaptureWorker:
             if self.latest_raw_frame is not None:
                 return self.latest_raw_frame.copy(), self.pts_ms
             return None
+
+    def _queue_inference_frame(self, frame: np.ndarray, is_live: bool) -> None:
+        if frame.shape[0] * frame.shape[1] > 3840 * 2160:
+            return
+        packet = (frame.copy(), is_live, self.source_generation)
+        lossless = not is_live and os.getenv(
+            "ANPR_FILE_BACKPRESSURE", "true"
+        ).lower() not in {"0", "false", "off", "no"}
+        while self.running and not is_camera_paused(self.camera_id):
+            try:
+                self.inference_frames.put(packet, timeout=0.1 if lossless else 0)
+                return
+            except queue.Full:
+                if not lossless:
+                    try:
+                        self.inference_frames.get_nowait()
+                    except queue.Empty:
+                        pass
+
+    def _inference_loop(self):
+        generation = None
+        while self.running:
+            try:
+                frame, is_live, current_generation = self.inference_frames.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if is_camera_paused(self.camera_id):
+                continue
+            if generation is not None and generation != current_generation:
+                _get_anpr_coordinator().flush(self.camera_id)
+                _ANPR_TRACKERS.reset(self.camera_id)
+                with _SORT_LOCK:
+                    _CAMERA_SORT_TRACKERS.pop(self.camera_id, None)
+            generation = current_generation
+            # Browser frames are already tracked by /detect; do not count them twice.
+            if time.monotonic() - _ANPR_BROWSER_LAST_SEEN.get(self.camera_id, 0) < 2.0:
+                continue
+            exhaustive_file = (
+                not is_live
+                and os.getenv("ANPR_FILE_BACKPRESSURE", "true").lower()
+                not in {"0", "false", "off", "no"}
+            )
+            try:
+                _detect_anpr_frame(
+                    self.camera_id, frame, not is_live, True, exhaustive_file
+                )
+            except Exception as exc:
+                logger.warning("ANPR capture inference failed camera=%s error=%s", self.camera_id, type(exc).__name__)
 
     def _open_capture(self):
         import cv2
@@ -1415,6 +1678,8 @@ class CameraCaptureWorker:
                 self.latest_raw_frame = resized
                 self.latest_raw_jpeg = raw_jpg.tobytes() if raw_jpg is not None else self.latest_raw_jpeg
                 self.latest_overlay_jpeg = self.latest_raw_jpeg
+                self.last_frame_at = self.last_external_frame_ts
+                self.last_frame_is_live = True
                 self.frame_seq += 1
         except Exception:
             pass
@@ -1475,14 +1740,17 @@ class CameraCaptureWorker:
                 # Default to 30 FPS, or use actual video FPS for offline files
                 actual_fps = cap.get(cv2.CAP_PROP_FPS)
                 self.video_fps = actual_fps if (actual_fps and actual_fps > 0 and actual_fps < 120) else 30.0
-                self._consec_failures = 0  # reset on successful open
+                self.source_generation += 1
+                self._consec_failures = 0
 
             try:
                 t_frame_start = time.perf_counter()
                 ret, frame = cap.read()
                 if not ret or frame is None:
                     if not is_live:
+                        self.source_generation += 1
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        time.sleep(0.03)
                         continue
                     else:
                         # Tolerate up to 8 consecutive bad frames (network hiccup) before reconnecting
@@ -1500,6 +1768,7 @@ class CameraCaptureWorker:
 
                 frame_idx += 1
                 self._consec_failures = 0  # successful frame: reset failure streak
+                self._queue_inference_frame(frame, is_live)
                 if frame.shape[1] != target_w or frame.shape[0] != target_h:
                     frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
 
@@ -1591,6 +1860,8 @@ class CameraCaptureWorker:
                     self.current_tracks = current_tracks
                     self.latest_overlay_jpeg = overlay_jpg.tobytes() if overlay_jpg is not None else None
                     self.latest_raw_jpeg = raw_jpg.tobytes() if raw_jpg is not None else None
+                    self.last_frame_at = time.time()
+                    self.last_frame_is_live = bool(is_live)
                     self.frame_seq += 1
 
                 # For live streams, process as fast as possible to drain the buffer (30-60 FPS)
@@ -1621,17 +1892,10 @@ _ALL_KNOWN_CAMERA_IDS = [f"cam{i:02d}" for i in range(1, 31)] + ["cam-live"]
 
 
 def _purge_pending_ocr_jobs() -> None:
-    """Drains any pending background OCR/capture work items immediately when feeds are paused."""
-    try:
-        q = getattr(_OCR_EXECUTOR, "_work_queue", None)
-        if q is not None:
-            while not q.empty():
-                try:
-                    q.get_nowait()
-                except Exception:
-                    break
-    except Exception:
-        pass
+    """Cancel futures normally so completion callbacks and capacity are released."""
+    _OCR_EXECUTOR.cancel_pending()
+
+
 
 
 def is_camera_paused(camera_id: Optional[str]) -> bool:
@@ -1653,6 +1917,80 @@ def get_feed_control_status() -> Dict[str, Any]:
         "single_feed_mode": _SINGLE_FEED_MODE,
         "single_camera_id": _SINGLE_FEED_CAMERA_ID,
     }
+
+
+def get_camera_stream_health() -> Dict[str, Dict[str, Any]]:
+    """Report recent frames from backend workers and browser-fed camera streams."""
+    now = time.time()
+    monotonic_now = time.monotonic()
+    frame_timeout = 8.0
+    connect_timeout = 15.0
+    controls = get_feed_control_status()
+    hub = get_camera_stream_hub()
+
+    with hub._lock:
+        workers = dict(hub.workers)
+    with _ANPR_BROWSER_HEALTH_LOCK:
+        browser_frames = {
+            camera_id: (last_seen, _ANPR_BROWSER_SOURCE_IS_CUSTOM.get(camera_id, False))
+            for camera_id, last_seen in _ANPR_BROWSER_LAST_SEEN.items()
+        }
+
+    camera_ids = set(workers) | set(browser_frames)
+    camera_health = {}
+    for camera_id in camera_ids:
+        worker = workers.get(camera_id)
+        started_at = now
+        last_frame_at = None
+        last_frame_is_live = None
+        active_consumers = 0
+        frame_seq = 0
+
+        if worker is not None:
+            with worker.lock:
+                started_at = worker.started_at
+                last_frame_at = worker.last_frame_at
+                last_frame_is_live = worker.last_frame_is_live
+                active_consumers = worker.active_consumers
+                frame_seq = worker.frame_seq
+
+        frame_age = max(0.0, now - last_frame_at) if last_frame_at is not None else None
+        browser_observation = browser_frames.get(camera_id)
+        if browser_observation is not None:
+            browser_seen_at, browser_is_custom = browser_observation
+            browser_age = max(0.0, monotonic_now - browser_seen_at)
+            if frame_age is None or browser_age < frame_age:
+                frame_age = browser_age
+                last_frame_at = now - browser_age
+                last_frame_is_live = not browser_is_custom
+
+        if controls["stopped"] or camera_id in controls["paused_cameras"]:
+            status = "Paused"
+        elif (
+            controls["single_feed_mode"]
+            and controls["single_camera_id"]
+            and controls["single_camera_id"] != camera_id
+        ):
+            status = "Standby"
+        elif frame_age is not None and frame_age <= frame_timeout:
+            status = "Online" if last_frame_is_live else "Custom Feed"
+        elif active_consumers <= 0:
+            status = "Idle"
+        elif last_frame_at is None and now - started_at < connect_timeout:
+            status = "Connecting"
+        else:
+            status = "Offline"
+
+        camera_health[camera_id] = {
+            "status": status,
+            "source": "live" if last_frame_is_live else "custom" if last_frame_is_live is False else None,
+            "last_frame_at": datetime.fromtimestamp(last_frame_at, tz=timezone.utc).isoformat() if last_frame_at else None,
+            "frame_age_seconds": round(frame_age, 1) if frame_age is not None else None,
+            "active_consumers": active_consumers,
+            "frame_sequence": frame_seq,
+        }
+
+    return camera_health
 
 
 class CameraStreamHub:
@@ -1704,6 +2042,7 @@ def set_camera_pause_state(camera_id: Optional[str] = None, paused: bool = True)
     if paused:
         _PAUSED_CAMERAS.add(clean_cam)
         _CAMERA_PAUSE_EPOCHS[clean_cam] = _CAMERA_PAUSE_EPOCHS.get(clean_cam, 0) + 1
+        reset_camera_anpr(clean_cam)
         hub = get_camera_stream_hub()
         w = hub.workers.get(clean_cam)
         if w is not None:
@@ -1730,6 +2069,7 @@ def stop_all_camera_feeds() -> Dict[str, Any]:
     global _ALL_FEEDS_STOPPED, _PAUSE_EPOCH
     _ALL_FEEDS_STOPPED = True
     _PAUSE_EPOCH += 1
+    reset_camera_anpr()
     for cid in _ALL_KNOWN_CAMERA_IDS:
         _PAUSED_CAMERAS.add(cid)
         _CAMERA_PAUSE_EPOCHS[cid] = _CAMERA_PAUSE_EPOCHS.get(cid, 0) + 1
@@ -1781,6 +2121,7 @@ def set_single_feed_mode(enabled: bool, camera_id: Optional[str] = None) -> Dict
     _SINGLE_FEED_CAMERA_ID = camera_id if enabled else None
     if enabled and camera_id:
         _PAUSE_EPOCH += 1
+        reset_camera_anpr()
         for cid in _ALL_KNOWN_CAMERA_IDS:
             if cid != camera_id:
                 _PAUSED_CAMERAS.add(cid)
@@ -1842,12 +2183,7 @@ async def generate_camera_mjpeg(
 # REMOVED: duplicate _YOLO_GPU_LOCK — already defined above.
 _LIVE_PLATE_CACHE: Dict[str, Tuple[str, bool, float]] = {}
 _LIVE_PLATE_TRACK_CACHE: Dict[str, List[Dict[str, Any]]] = {}
-_LAST_OCR_SUBMIT: Dict[str, float] = {}
 _LATEST_CAMERA_TRACKS: Dict[str, List[Dict[str, Any]]] = {}
-_HIGH_RES_OCR_LAST_SUBMIT: Dict[Tuple[str, int], float] = {}
-_HIGH_RES_OCR_SUBMIT_LOCK = threading.Lock()
-_HIGH_RES_OCR_TRACKS: Dict[Tuple[str, int], Dict[str, Any]] = {}
-_HIGH_RES_OCR_CAMERA_WINDOW: Dict[str, Tuple[float, int]] = {}
 
 
 _NON_PLATE_WORDS = {
@@ -2225,9 +2561,8 @@ def _save_vehicle_capture_to_camera_folder(
     vision_metadata: Optional[Dict[str, str]] = None,
 ):
     """
-    Saves captured vehicle appearances into the camera's dedicated folder:
-    - Live Camera Feeds: `c:\\Hackathon\\captured_vehicles\\<cam01..cam30 | cam-live>\\`
-    - Custom Video Feeds: `c:\\Hackathon\\custom_feeds\\cam_custom_feed\\<cam01..cam10 | cam-live>\\`
+    Saves one best appearance per tracked vehicle, including unread plates, into
+    the camera's dedicated live or custom-feed capture folder.
     """
     try:
         if is_camera_paused(camera_id):
@@ -2236,10 +2571,7 @@ def _save_vehicle_capture_to_camera_folder(
         if veh_crop is None or veh_crop.size == 0:
             return
             
-        # STRICT HACKATHON REQUIREMENT: 
-        # Only capture frames that have a readable vehicle number plate!
-        # Do not log or save 'CAPTURED' or 'NOPLATE' vehicles to disk.
-        pass
+        # Preserve unreadable vehicle crops for review; OCR may later upgrade the record.
 
         root_dir, safe_cam, is_custom = _resolve_capture_target_folder(camera_id, is_custom_feed)
         cam_dir = os.path.join(root_dir, safe_cam)
@@ -2752,7 +3084,9 @@ _GEMINI_AVAILABLE_MODELS_TS: float = 0.0
 def _set_gemini_cooldown_from_response(resp: Any) -> None:
     """Honor Gemini's retry delay after quota/rate-limit responses."""
     global _GEMINI_COOLDOWN_UNTIL
-    delay_s = 15.0
+    delay_s = _anpr_float_setting(
+        "ANPR_GEMINI_RATE_LIMIT_COOLDOWN_SECONDS", 15.0, 5.0, 600.0
+    )
     try:
         retry_after = float(resp.headers.get("Retry-After", "0"))
         delay_s = max(delay_s, retry_after)
@@ -2783,7 +3117,7 @@ _OPENAI_COOLDOWN_UNTIL: float = 0.0
 _OPENAI_CALL_LOCK = threading.Lock()
 _GROQ_LAST_CALL_TS: float = 0.0
 _GROQ_CALL_LOCK = threading.Lock()
-_LOCAL_PLATE_AI_LOCK = threading.Lock()
+_LOCAL_PLATE_AI_LOCK = _YOLO_GPU_LOCK
 _FAST_PLATE_OCR_MODEL = None
 _RAPID_OCR_MODEL = None
 
@@ -2880,6 +3214,25 @@ def set_anpr_llm_quality_filter(enabled: bool) -> bool:
     return _ANPR_LLM_QUALITY_FILTER
 
 
+def _anpr_ocr_providers():
+    import onnxruntime as ort
+    if _ANPR_CPU_FALLBACK or "CUDAExecutionProvider" not in ort.get_available_providers():
+        return ["CPUExecutionProvider"]
+    return [("CUDAExecutionProvider", {
+        "gpu_mem_limit": 600 * 1024 * 1024,
+        "arena_extend_strategy": "kSameAsRequested",
+        "cudnn_conv_use_max_workspace": "0",
+    }), "CPUExecutionProvider"]
+
+
+def _anpr_ocr_options():
+    import onnxruntime as ort
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.inter_op_num_threads = 1
+    return options
+
+
 def get_fast_plate_ocr_model():
     global _FAST_PLATE_OCR_MODEL
     if _FAST_PLATE_OCR_MODEL is None:
@@ -2895,12 +3248,18 @@ def get_fast_plate_ocr_model():
                             os.environ["PATH"] = torch_lib + os.pathsep + os.environ.get("PATH", "")
                     
                     from fast_plate_ocr import LicensePlateRecognizer
-                    _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v2-global-model", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+                    _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer(
+                        "cct-xs-v2-global-model", providers=_anpr_ocr_providers(),
+                        sess_options=_anpr_ocr_options(),
+                    )
                     logger.info("⚡ Initialized Local FastPlateOCR Neural Transformer (cct-xs-v2-global-model)")
                 except Exception:
                     try:
                         from fast_plate_ocr import LicensePlateRecognizer
-                        _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer("cct-xs-v1-global-model", providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+                        _FAST_PLATE_OCR_MODEL = LicensePlateRecognizer(
+                            "cct-xs-v1-global-model", providers=_anpr_ocr_providers(),
+                            sess_options=_anpr_ocr_options(),
+                        )
                         logger.info("⚡ Initialized Local FastPlateOCR Neural Transformer fallback (cct-xs-v1-global-model)")
                     except Exception as e:
                         logger.warning(f"FastPlateOCR init warning: {e}")
@@ -3000,123 +3359,78 @@ def _extract_plate_via_local_ai_ensemble(
     track_id: Optional[int] = None,
     allow_high_confidence_single: bool = False,
 ) -> Tuple[str, float, Optional[np.ndarray]]:
-    """
-    High-accuracy 100% Local AI License Plate Reader Ensemble:
-      1. FastPlateOCR (`cct-xs-v1-global-model` dedicated license plate neural transformer, ~6.7ms)
-      2. 10-Char Indian HSRP Recovery (`RapidOCR PP-OCRv4` + Split-Window `FastPlateOCR` when plate >= 8 chars or Indian prefix)
-      3. EasyOCR (4x super-resolved multi-variant fallback)
-    All candidates are validated & corrected via `sanitize_indian_plate` + temporal track voting.
-    """
-    import cv2
-
-    best_plate = ""
-    best_conf = 0.0
-    best_crop = roi_candidates[0][0] if roi_candidates else None
-
-    fast_ocr = get_fast_plate_ocr_model()
-    rapid_ocr = get_rapid_ocr_model()
-
-    # Stage A: Dedicated FastPlateOCR Neural Transformer (cct-xs-v2-global-model) + 10-Char Indian HSRP Recovery
-    for (crop_img, has_pbox) in roi_candidates[:3]:
-        if crop_img is None or crop_img.size == 0:
+    """Read actual crop text without splicing characters or inflating model confidence."""
+    fallback = roi_candidates[0][0] if roi_candidates else None
+    fast, rapid = get_fast_plate_ocr_model(), get_rapid_ocr_model()
+    max_candidates = _anpr_int_setting("ANPR_OCR_MAX_CANDIDATES", 3, 1, 3)
+    variant_count = _anpr_int_setting("ANPR_OCR_VARIANT_COUNT", 0, 0, 3)
+    single_confidence = _anpr_float_setting(
+        "ANPR_OCR_SINGLE_READ_CONFIDENCE", 0.7, 0.5, 1.0
+    )
+    for crop, _ in roi_candidates[:max_candidates]:
+        passed, quality = _anpr_quality(crop)
+        if not passed:
             continue
-        ch_i, cw_i = crop_img.shape[:2]
-        if ch_i < 6 or cw_i < 14:
-            continue
-
-        # 1. FastPlateOCR CCT-XS v2 (trained 100% on cropped license plates)
-        if fast_ocr is not None:
-            try:
-                if ch_i >= 8 and cw_i >= 20:
-                    test_crops = [crop_img]
-                    if cw_i < 160:
-                        test_crops.append(cv2.resize(crop_img, (192, 56), interpolation=cv2.INTER_LANCZOS4))
-                    for tc in test_crops:
-                        res = fast_ocr.run(tc, return_confidence=True)
-                        pred = res[0] if isinstance(res, list) else res
-                        raw_txt = str(getattr(pred, "plate", "")).replace("_", "").strip().upper()
-                        c_probs = getattr(pred, "char_probs", None)
-                        if c_probs is not None and len(c_probs) > 0:
-                            mean_cf = float(np.mean(c_probs))
-                            min_cf = float(np.min(c_probs))
-                        else:
-                            # Conservative fallback for FastPlateOCR builds without char_probs.
-                            # Temporal confirmation still protects ordinary-confidence reads.
-                            mean_cf, min_cf = 0.65, 0.50
-
-                        # Per-character probability gate
-                        if mean_cf < 0.48 or min_cf < 0.10:
-                            continue
-
-                        # Check if this plate is an Indian HSRP candidate or standard plate
-                        is_indian_candidate = (
-                            len(raw_txt) >= 7
-                            or raw_txt[:2] in INDIAN_NON_UK_PREFIXES
-                            or any(raw_txt.startswith(p) for p in ("GJ", "6J", "5J", "3J", "MH", "DL", "KA", "HR", "RJ", "UP"))
-                        )
-                        recovered_10 = ""
-                        if is_indian_candidate:
-                            recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
-
-                        sanitized = recovered_10 or sanitize_indian_plate(raw_txt) or raw_txt
-                        # Strict validation: Length 4-12, MUST contain at least one digit
-                        if sanitized and (4 <= len(sanitized) <= 12) and any(c.isdigit() for c in sanitized):
-                            cf_val = min(0.99, max(0.0, mean_cf))
-                            voted_p, voted_cf = _record_temporal_plate_vote(
-                                camera_id,
-                                norm_cx,
-                                norm_cy,
-                                sanitized,
-                                cf_val,
-                                observation_id,
-                                track_id,
-                                allow_single=allow_high_confidence_single and cf_val >= 0.30,
-                            )
-                            if voted_p:
-                                best_plate, best_conf, best_crop = voted_p, voted_cf, crop_img
-                                logger.info(f"⚡ [Local AI temporal consensus] Verified plate: {best_plate} (mean={mean_cf:.3f})")
-                                return best_plate, best_conf, best_crop
-            except Exception as e:
-                logger.debug(f"FastPlateOCR notice: {e}")
-
-        # 2. RapidOCR (PaddleOCR PP-OCRv4 Direct Recognizer) fallback when FastPlateOCR didn't return
-        if rapid_ocr is not None:
-            try:
-                recovered_10 = _recover_10char_indian_hsrp(crop_img, fast_ocr, rapid_ocr)
-                
-                # If it's not a 10-char Indian HSRP, try reading the raw text!
-                if not recovered_10:
-                    ocr_res, _ = rapid_ocr(crop_img)
-                    if ocr_res and len(ocr_res) > 0:
-                        # Extract the longest string found
-                        try:
-                            # ocr_res is typically [ [box, (text, conf)], ... ]
-                            cand = max(ocr_res, key=lambda x: len(str(x[1][0]).strip()) if isinstance(x[1], (tuple, list)) else len(str(x[1]).strip()))
-                            raw_text = str(cand[1][0]) if isinstance(cand[1], (tuple, list)) else str(cand[1])
-                            raw_text = raw_text.replace(" ", "").upper()
-                            raw_text = "".join(c for c in raw_text if c.isalnum())
-                            if 4 <= len(raw_text) <= 12 and any(c.isdigit() for c in raw_text):
-                                recovered_10 = raw_text
-                        except Exception as e:
-                            logger.debug(f"RapidOCR parsing error: {e}")
-
-                if recovered_10:
-                    voted_p, voted_cf = _record_temporal_plate_vote(
-                        camera_id,
-                        norm_cx,
-                        norm_cy,
-                        recovered_10,
-                        0.65,
-                        observation_id,
-                        track_id,
-                        allow_single=True,
+        variants = [crop]
+        if variant_count:
+            variants.extend(enhance_plate_low_quality_variants(crop)[:variant_count])
+        for ocr_crop in variants:
+            candidates = []
+            if fast is not None:
+                try:
+                    with _YOLO_GPU_LOCK:
+                        predictions = fast.run(ocr_crop, return_confidence=True)
+                    for prediction in predictions:
+                        text = str(prediction.plate).replace("_", "").strip().upper()
+                        probabilities = getattr(prediction, "char_probs", None)
+                        if probabilities is not None and len(probabilities):
+                            candidates.append((text, float(np.mean(probabilities))))
+                except Exception as exc:
+                    if "out of memory" in str(exc).lower():
+                        _activate_anpr_cpu_fallback()
+                    logger.debug("FastPlateOCR read failed: %s", type(exc).__name__)
+            single_threshold = _anpr_float_setting(
+                "ANPR_OCR_SINGLE_READ_CONFIDENCE", 0.7, 0.5, 1.0
+            )
+            if rapid is not None and not any(
+                score >= single_threshold for _, score in candidates
+            ):
+                try:
+                    readings, _ = rapid(
+                        ocr_crop, use_det=False, use_cls=False, use_rec=True
                     )
-                    if voted_p:
-                        return voted_p, voted_cf, crop_img
-            except Exception as e:
-                logger.debug(f"RapidOCR notice: {e}")
+                    for item in readings or []:
+                        if len(item) >= 2:
+                            candidates.append(
+                                (str(item[0]).strip().upper(), float(item[1]))
+                            )
+                except Exception as exc:
+                    logger.debug("RapidOCR read failed: %s", type(exc).__name__)
+            for text, score in sorted(candidates, key=lambda item: item[1], reverse=True):
+                text = re.sub(r"[\s_-]", "", text)
+                if not re.fullmatch(r"[A-Z0-9]{4,12}", text) or not any(
+                    c.isdigit() for c in text
+                ):
+                    continue
+                if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+                    continue
+                voted, confidence = _record_temporal_plate_vote(
+                    camera_id,
+                    norm_cx,
+                    norm_cy,
+                    text,
+                    score,
+                    observation_id,
+                    track_id,
+                    allow_single=(
+                        allow_high_confidence_single and score >= single_confidence
+                    ),
+                )
+                if voted:
+                    return voted, confidence, crop
+    return "", 0.0, fallback
 
-    return best_plate, best_conf, best_crop
+
 
 
 _GROQ_TRACK_CACHE: Dict[str, List[Dict]] = {}
@@ -3205,7 +3519,10 @@ def _extract_plate_via_gemini_vision_serial(
     with _GEMINI_CALL_LOCK:
         # At most one Vision request per second globally; browser crops arrive
         # much faster than Gemini quotas can sustain across multiple cameras.
-        next_slot = max(now, _GEMINI_LAST_CALL_TS + 1.0)
+        minimum_interval = _anpr_float_setting(
+            "ANPR_GEMINI_MIN_INTERVAL_SECONDS", 2.0, 0.5, 60.0
+        )
+        next_slot = max(now, _GEMINI_LAST_CALL_TS + minimum_interval)
         wait_s = max(0.0, next_slot - now)
         _GEMINI_LAST_CALL_TS = next_slot
 
@@ -3497,11 +3814,13 @@ def _extract_plate_via_groq_vision(
 
     wait_s = 0.0
     with _GROQ_CALL_LOCK:
-        # Pace concurrent worker calls by 0.22s to spread the 7,000 token/min budget smoothly
-        next_slot = max(now, _GROQ_LAST_CALL_TS + 0.22)
-        if (next_slot - now) > 1.0:
-            return "", 0.0
+        minimum_interval = _anpr_float_setting(
+            "ANPR_GROQ_MIN_INTERVAL_SECONDS", 8.0, 0.25, 60.0
+        )
+        next_slot = max(now, _GROQ_LAST_CALL_TS + minimum_interval)
         wait_s = max(0.0, next_slot - now)
+        if wait_s > 1.0:
+            return "", 0.0
         _GROQ_LAST_CALL_TS = next_slot
 
     if wait_s > 0.0:
@@ -3588,7 +3907,10 @@ def _extract_plate_via_groq_vision(
             timeout=6.0,
         )
         if resp.status_code == 429:
-            _GROQ_COOLDOWN_UNTIL = time.time() + 7.5
+            cooldown = _anpr_float_setting(
+                "ANPR_GROQ_RATE_LIMIT_COOLDOWN_SECONDS", 30.0, 5.0, 600.0
+            )
+            _GROQ_COOLDOWN_UNTIL = time.time() + cooldown
             return "", 0.0
         if resp.status_code == 200:
             raw_txt = (
@@ -3658,7 +3980,10 @@ def _extract_plate_via_gpt_vision(
 
     with _OPENAI_CALL_LOCK:
         now = time.time()
-        wait_s = max(0.0, (_OPENAI_LAST_CALL_TS + 0.5) - now)
+        minimum_interval = _anpr_float_setting(
+            "ANPR_OPENAI_MIN_INTERVAL_SECONDS", 1.0, 0.25, 60.0
+        )
+        wait_s = max(0.0, (_OPENAI_LAST_CALL_TS + minimum_interval) - now)
         if wait_s > 1.0:
             return "", 0.0
         _OPENAI_LAST_CALL_TS = now + wait_s
@@ -3703,10 +4028,13 @@ def _extract_plate_via_gpt_vision(
         )
         if response.status_code == 429:
             retry_after = response.headers.get("retry-after", "15")
+            minimum_cooldown = _anpr_float_setting(
+                "ANPR_OPENAI_RATE_LIMIT_COOLDOWN_SECONDS", 30.0, 5.0, 600.0
+            )
             try:
-                delay = max(5.0, float(retry_after))
+                delay = max(minimum_cooldown, float(retry_after))
             except ValueError:
-                delay = 15.0
+                delay = minimum_cooldown
             _OPENAI_COOLDOWN_UNTIL = time.time() + delay
             logger.warning("GPT Vision rate limited; pausing requests for %.1f seconds.", delay)
             return "", 0.0
@@ -3779,6 +4107,8 @@ def _lock_plate_to_camera_track(
         if not cam_map:
             return
         target_trk = cam_map.get(track_id) if track_id is not None else None
+        if track_id is not None and target_trk is None:
+            return
         if target_trk is None:
             best_d = 0.15
             for t in cam_map.values():
@@ -3804,7 +4134,7 @@ def _lock_plate_to_camera_track(
                 or is_threat
             ):
                 target_trk["best_plate"] = plate_str
-                target_trk["best_score"] = max(old_sc, float(plate_score), 0.94)
+                target_trk["best_score"] = max(old_sc, float(plate_score))
                 target_trk["is_threat"] = bool(is_threat or target_trk.get("is_threat"))
 
 
@@ -3942,420 +4272,7 @@ def _match_or_create_sort_track(
         return new_trk
 
 
-def _process_gemini_vehicle_crop_bg(
-    camera_id: str,
-    veh_crop: np.ndarray,
-    supplied_plate_crop: Optional[np.ndarray],
-    style_key: str,
-    display_style: str,
-    conf: float,
-    norm_cx: float,
-    norm_cy: float,
-    is_custom_feed: bool,
-    track_id: int,
-    observation_id: str,
-    pause_epoch: int,
-    cam_pause_epoch: int,
-) -> bool:
-    """Run Gemini Vision as the sole OCR engine for queued high-resolution crops."""
-    try:
-        t_gemini_start = time.time()
-        if (
-            is_camera_paused(camera_id)
-            or pause_epoch != _PAUSE_EPOCH
-            or cam_pause_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
-        ):
-            return False
-        ch, cw = veh_crop.shape[:2]
-        if ch < 12 or cw < 22:
-            return False
 
-        # Locate an actual plate box inside every selected full-vehicle frame.
-        # The browser crop covers a useful lower-vehicle search area, but is too
-        # broad to be treated as a plate ROI. Gemini remains the only reader.
-        supplied_search_crop = supplied_plate_crop
-        plate_crop = None
-        plate_source = ""
-        plate_detector_confidence = 0.0
-        if ch >= 28 and cw >= 40:
-            try:
-                with _LOCAL_PLATE_AI_LOCK:
-                    plate_model = get_plate_model()
-                    if plate_model is None:
-                        raise RuntimeError("license-plate detector weights are unavailable")
-                    import torch
-                    device = 0 if torch.cuda.is_available() else "cpu"
-                    plate_result = plate_model.predict(
-                        veh_crop, verbose=False, imgsz=640, device=device, conf=0.12, iou=0.35
-                    )[0]
-                plate_boxes = []
-                for box in plate_result.boxes:
-                    px1, py1, px2, py2 = [int(v) for v in box.xyxy[0]]
-                    score = float(box.conf[0]) if box.conf is not None else 0.0
-                    if px2 > px1 and py2 > py1:
-                        plate_boxes.append((score, px1, py1, px2, py2))
-                if plate_boxes:
-                    plate_detector_confidence, px1, py1, px2, py2 = max(plate_boxes, key=lambda item: item[0])
-                    pad_x = max(5, int((px2 - px1) * 0.24))
-                    pad_y = max(4, int((py2 - py1) * 0.30))
-                    plate_crop = veh_crop[
-                        max(0, py1 - pad_y):min(ch, py2 + pad_y),
-                        max(0, px1 - pad_x):min(cw, px2 + pad_x),
-                    ]
-                    plate_source = "detector"
-            except Exception as detector_exc:
-                logger.debug("Plate localization notice for %s: %s", camera_id, detector_exc)
-
-        # Use the image localizer if the detector has no tight plate box. This is
-        # localisation only; it does not read or infer any plate characters.
-        if plate_crop is None or plate_crop.size == 0:
-            search_zone = veh_crop[int(ch * 0.18):, :]
-            localized = localize_plate_subregion_cv2(search_zone)
-            if localized:
-                plate_crop = localized[0]
-                plate_source = "cv2"
-        # Use the browser's lower-vehicle crop only when neither localizer found
-        # a tight region. It still gives Gemini useful context in difficult frames.
-        if plate_crop is None or plate_crop.size == 0:
-            plate_crop = supplied_search_crop
-            plate_source = "browser"
-        if plate_crop is None or plate_crop.size == 0:
-            plate_crop = veh_crop[int(ch * 0.40):, :]
-            plate_source = "vehicle"
-
-        # The high-resolution browser pipeline must respect the selected ANPR
-        # engine. In Local AI mode, do not make any network vision request:
-        # FastPlateOCR/RapidOCR below are the only readers for this capture.
-        engine_mode = get_anpr_engine_mode()
-        candidate, candidate_conf = "", 0.0
-        reader_name = "Local OCR"
-        vision_metadata: Dict[str, str] = {}
-        cloud_qualified, quality_reason = _is_cloud_ocr_candidate(
-            plate_crop, plate_source, plate_detector_confidence
-        )
-
-        # The plate detector can occasionally choose a vertical logo, headlamp,
-        # or body panel instead of the plate. Do not discard an otherwise sharp
-        # browser crop in that case. It was extracted from the same HD frame and
-        # covers the lower vehicle area where the visible plate sits.
-        if (
-            not cloud_qualified
-            and supplied_search_crop is not None
-            and supplied_search_crop.size > 0
-            and plate_source != "browser"
-        ):
-            rejected_reason = quality_reason
-            browser_qualified, browser_reason = _is_cloud_ocr_candidate(
-                supplied_search_crop, "browser"
-            )
-            if browser_qualified:
-                plate_crop = supplied_search_crop
-                plate_source = "browser"
-                plate_detector_confidence = 0.0
-                cloud_qualified = True
-                quality_reason = "qualified browser fallback"
-                logger.info(
-                    "Cloud OCR browser fallback selected for %s track %s after %s.",
-                    camera_id,
-                    track_id,
-                    rejected_reason,
-                )
-            else:
-                quality_reason = f"{quality_reason}; browser fallback: {browser_reason}"
-
-        # A detector can return a headlamp, logo, or grille as its highest-score
-        # box. When that box fails qualification, make a separate visual search
-        # through the lower vehicle area before rejecting an otherwise readable
-        # vehicle. This localises only; the cloud reader remains the OCR source.
-        if not cloud_qualified and ch >= 28 and cw >= 40:
-            try:
-                search_zone = veh_crop[int(ch * 0.18):, :]
-                for cv2_crop in localize_plate_subregion_cv2(search_zone)[:3]:
-                    cv2_qualified, cv2_reason = _is_cloud_ocr_candidate(cv2_crop, "cv2")
-                    if not cv2_qualified:
-                        continue
-                    rejected_reason = quality_reason
-                    plate_crop = cv2_crop
-                    plate_source = "cv2"
-                    plate_detector_confidence = 0.0
-                    cloud_qualified = True
-                    quality_reason = "qualified visual-localizer fallback"
-                    logger.info(
-                        "Cloud OCR visual-localizer fallback selected for %s track %s after %s.",
-                        camera_id,
-                        track_id,
-                        rejected_reason,
-                    )
-                    break
-            except Exception:
-                pass
-
-        if engine_mode != "local" and (not get_anpr_llm_quality_filter() or cloud_qualified):
-            ph, pw = plate_crop.shape[:2]
-            logger.info(
-                "Cloud OCR admitted for %s track %s: source=%s roi=%dx%d.",
-                camera_id,
-                track_id,
-                plate_source,
-                pw,
-                ph,
-            )
-            # Use the UI-selected cloud provider first. If it cannot read this
-            # crop, try the other configured provider before local OCR.
-            selected_provider = get_anpr_vision_provider()
-            provider_order = (selected_provider,) + tuple(
-                provider for provider in ("groq", "gemini", "gpt")
-                if provider != selected_provider
-            )
-            for provider in provider_order:
-                _clear_latest_vision_metadata()
-                if provider == "groq" and get_groq_api_key():
-                    candidate, candidate_conf = _extract_plate_via_groq_vision(
-                        veh_crop,
-                        plate_crop_bgr=plate_crop,
-                        camera_id=camera_id,
-                        norm_cx=norm_cx,
-                        norm_cy=norm_cy,
-                    )
-                    reader_name = "Groq"
-                elif provider == "gemini" and get_gemini_api_key():
-                    candidate, candidate_conf = _extract_plate_via_gemini_vision(
-                        veh_crop,
-                        plate_crop_bgr=plate_crop,
-                        camera_id=camera_id,
-                        norm_cx=norm_cx,
-                        norm_cy=norm_cy,
-                    )
-                    reader_name = "Gemini"
-                elif provider == "gpt" and get_openai_api_key():
-                    candidate, candidate_conf = _extract_plate_via_gpt_vision(
-                        veh_crop,
-                        plate_crop_bgr=plate_crop,
-                        camera_id=camera_id,
-                        norm_cx=norm_cx,
-                        norm_cy=norm_cy,
-                    )
-                    reader_name = "GPT"
-                if candidate:
-                    vision_metadata = _take_latest_vision_metadata()
-                    break
-        elif engine_mode != "local" and get_anpr_llm_quality_filter():
-            logger.info(
-                "Cloud OCR skipped for %s track %s: %s.",
-                camera_id,
-                track_id,
-                quality_reason,
-            )
-        if (
-            is_camera_paused(camera_id)
-            or pause_epoch != _PAUSE_EPOCH
-            or cam_pause_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
-        ):
-            return False
-
-        best_plate, best_conf = _record_temporal_plate_vote(
-            camera_id,
-            norm_cx,
-            norm_cy,
-            candidate,
-            candidate_conf,
-            observation_id=observation_id,
-            track_id=track_id,
-            allow_single=True,
-        )
-        # In cloud modes, local FastPlateOCR/RapidOCR runs only after both
-        # configured cloud readers return no valid plate. In Local AI mode this
-        # is the first and only reader. A single local read must be >=82%
-        # confident and have valid plate syntax before it can be saved.
-        if not best_plate:
-            local_plate, local_conf, local_crop = _extract_plate_via_local_ai_ensemble(
-                [(plate_crop, True)],
-                camera_id=camera_id,
-                norm_cx=norm_cx,
-                norm_cy=norm_cy,
-                observation_id=observation_id,
-                track_id=track_id,
-                allow_high_confidence_single=True,
-            )
-            if local_plate:
-                best_plate, best_conf = local_plate, local_conf
-                reader_name = "Local OCR"
-                if local_crop is not None and local_crop.size > 0:
-                    plate_crop = local_crop
-        is_threat = False
-        if best_plate:
-            wl_hit = match_watchlist_plate_exact(best_plate)
-            if wl_hit:
-                best_plate = wl_hit
-                is_threat = True
-            else:
-                is_threat = is_plate_threat(best_plate)
-
-            now_ts = time.time()
-            _LIVE_PLATE_CACHE[camera_id] = (best_plate, is_threat, now_ts)
-            _lock_plate_to_camera_track(
-                camera_id, norm_cx, norm_cy, best_plate, best_conf, is_threat, track_id
-            )
-
-            track_list = _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])
-            track_list = [
-                item for item in track_list
-                if (now_ts - item["ts"]) <= 10.0 and item["plate"] != best_plate
-            ]
-            track_list.insert(0, {
-                "plate": best_plate,
-                "is_threat": is_threat,
-                "cx": norm_cx,
-                "cy": norm_cy,
-                "ts": now_ts,
-                "track_id": track_id,
-            })
-            _LIVE_PLATE_TRACK_CACHE[camera_id] = track_list[:16]
-
-            record_live_sighting(
-                camera_id=camera_id,
-                plate_number=best_plate,
-                vehicle_type=style_key,
-                confidence=round(max(0.0, min(1.0, best_conf)), 2),
-                speed_kmh=42 + (hash(best_plate) % 18),
-                is_threat=is_threat,
-                model=f"{display_style} ({int(best_conf * 100)}% YOLO + {reader_name})",
-                vehicle_brand=vision_metadata.get("vehicle_brand", ""),
-                vehicle_model_name=vision_metadata.get("vehicle_model", ""),
-                plate_country=vision_metadata.get("plate_country", ""),
-                vision_vehicle_type=vision_metadata.get("vehicle_type", ""),
-            )
-            
-            logger.info(
-                f"[TESTING] NUMBERPLATE DETECTED (CLOUD) - Camera: {camera_id} | Plate: {best_plate} | "
-                f"Confidence: {best_conf:.2f} | Time: {(time.time() - t_gemini_start)*1000:.1f}ms | "
-                f"Track ID: {track_id} | Reader: {reader_name}"
-            )
-
-        # Keep the best selected frame even when Gemini cannot read the plate.
-        # This makes the Camera Captures view a faithful, sparse record of the
-        # qualified vehicles that were sent for OCR. The capture writer retains
-        # one best frame per track and replaces it if a later Gemini read succeeds.
-        _save_vehicle_capture_to_camera_folder(
-            camera_id=camera_id,
-            veh_crop=veh_crop,
-            plate_crop=plate_crop,
-            style_key=style_key,
-            display_style=display_style,
-            conf=conf,
-            norm_cx=norm_cx,
-            norm_cy=norm_cy,
-            decoded_plate=best_plate,
-            is_threat=is_threat,
-            is_custom_feed=is_custom_feed,
-            track_id=track_id,
-            vision_metadata=vision_metadata,
-        )
-        return bool(best_plate)
-    except Exception as exc:
-        logger.debug(f"Gemini vehicle capture notice for {camera_id}: {exc}")
-        return False
-
-
-def _high_res_crop_quality(crop: np.ndarray, confidence: float, plate_crop: Optional[np.ndarray] = None) -> float:
-    """Rank vehicle frames by readable detail and crop size for one-track selection."""
-    try:
-        ch, cw = crop.shape[:2]
-        sample = crop[int(ch * 0.35):, :]
-        sh, sw = sample.shape[:2]
-        scale = min(1.0, 320.0 / float(max(1, sw)))
-        if scale < 1.0:
-            sample = cv2.resize(sample, (max(1, int(sw * scale)), max(1, int(sh * scale))))
-        sharpness = compute_image_sharpness(sample)
-        area_score = math.log1p(float(cw * ch))
-        plate_sharpness = compute_image_sharpness(plate_crop) if plate_crop is not None and plate_crop.size else 0.0
-        plate_area = float(plate_crop.shape[0] * plate_crop.shape[1]) if plate_crop is not None and plate_crop.size else 0.0
-        return (
-            area_score
-            + (0.25 * math.log1p(sharpness))
-            + (0.65 * math.log1p(plate_sharpness))
-            + (0.15 * math.log1p(plate_area))
-            + (2.0 * max(0.0, min(1.0, confidence)))
-        )
-    except Exception:
-        return float(crop.shape[0] * crop.shape[1]) if crop is not None else 0.0
-
-
-def _finish_high_res_ocr(track_key: Tuple[str, int], future) -> None:
-    try:
-        recognized = bool(future.result())
-    except Exception:
-        recognized = False
-    with _HIGH_RES_OCR_SUBMIT_LOCK:
-        state = _HIGH_RES_OCR_TRACKS.get(track_key)
-        if not state:
-            return
-        state["pending"] = False
-        if recognized:
-            state["completed"] = True
-            state["crop"] = None
-            state["plate_crop"] = None
-            timer = state.get("timer")
-            if timer:
-                timer.cancel()
-        elif state.get("attempts", 0) < 5 and state.get("crop") is not None:
-            # A temporary cloud-provider 429 should not discard the selected
-            # best frame. Keep it and make one permitted retry after cooldown.
-            cooldown_wait = max(
-                0.0,
-                _GEMINI_COOLDOWN_UNTIL - time.time(),
-                _GROQ_COOLDOWN_UNTIL - time.time(),
-                _OPENAI_COOLDOWN_UNTIL - time.time(),
-            )
-            if cooldown_wait > 0.0:
-                jitter = (abs(hash(track_key[1])) % 5) * 0.35
-                state["timer"] = threading.Timer(
-                    cooldown_wait + 1.0 + jitter,
-                    _dispatch_best_high_res_crop,
-                    args=(track_key,),
-                )
-                state["timer"].daemon = True
-                state["timer"].start()
-
-
-def _dispatch_best_high_res_crop(track_key: Tuple[str, int]) -> None:
-    with _HIGH_RES_OCR_SUBMIT_LOCK:
-        state = _HIGH_RES_OCR_TRACKS.get(track_key)
-        if not state or state.get("completed") or state.get("pending") or state.get("attempts", 0) >= 10:
-            return
-        if state.get("crop") is None:
-            return
-        state["pending"] = True
-        state["attempts"] = state.get("attempts", 0) + 1
-        state["last_ocr_at"] = time.monotonic()
-        state["last_ocr_quality"] = state.get("quality", 0.0)
-        state["timer"] = None
-        task_args = (
-            state["camera_id"], state["crop"], state.get("plate_crop"), state["vehicle_type"], state["display_style"],
-            state["confidence"], state["norm_cx"], state["norm_cy"], state["is_custom_source"],
-            track_key[1], state["observation_id"], state["pause_epoch"], state["cam_pause_epoch"],
-        )
-
-    try:
-        queue = getattr(_OCR_EXECUTOR, "_work_queue", None)
-        if queue is not None and queue.qsize() >= 128:
-            with _HIGH_RES_OCR_SUBMIT_LOCK:
-                state = _HIGH_RES_OCR_TRACKS.get(track_key)
-                if state:
-                    state["pending"] = False
-                    state["attempts"] = max(0, state["attempts"] - 1)
-                    state["timer"] = threading.Timer(0.4, _dispatch_best_high_res_crop, args=(track_key,))
-                    state["timer"].daemon = True
-                    state["timer"].start()
-            return
-        future = _OCR_EXECUTOR.submit(_process_gemini_vehicle_crop_bg, *task_args)
-        future.add_done_callback(lambda done: _finish_high_res_ocr(track_key, done))
-    except Exception as exc:
-        logger.debug("High-resolution Gemini dispatch notice for %s: %s", track_key[0], exc)
-        with _HIGH_RES_OCR_SUBMIT_LOCK:
-            state = _HIGH_RES_OCR_TRACKS.get(track_key)
-            if state:
-                state["pending"] = False
 
 
 def queue_high_res_ocr_crop(
@@ -4371,102 +4288,56 @@ def queue_high_res_ocr_crop(
     observation_id: str = "",
     raw_plate_jpeg_bytes: bytes = b"",
 ) -> bool:
-    """Keep one best frame per vehicle and send at most two Gemini reads for it."""
+    """Admit a bounded, track-aligned best crop without scheduling duplicate OCR."""
     if not raw_jpeg_bytes or is_camera_paused(camera_id):
         return False
-
-    try:
-        crop = cv2.imdecode(np.frombuffer(raw_jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if crop is None or crop.shape[0] < 16 or crop.shape[1] < 24:
-            return False
-        plate_crop = (
-            cv2.imdecode(np.frombuffer(raw_plate_jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if raw_plate_jpeg_bytes else None
-        )
-        if plate_crop is not None and (plate_crop.size == 0 or plate_crop.shape[0] < 8 or plate_crop.shape[1] < 12):
-            plate_crop = None
-        track_key = (camera_id, int(track_id))
-        now = time.monotonic()
-        safe_conf = max(0.0, min(1.0, float(confidence)))
-        quality = _high_res_crop_quality(crop, safe_conf, plate_crop)
-        with _HIGH_RES_OCR_SUBMIT_LOCK:
-            for old_key, old_state in list(_HIGH_RES_OCR_TRACKS.items()):
-                if now - old_state.get("last_seen", now) > 60.0:
-                    old_timer = old_state.get("timer")
-                    if old_timer:
-                        old_timer.cancel()
-                    _HIGH_RES_OCR_TRACKS.pop(old_key, None)
-
-            state = _HIGH_RES_OCR_TRACKS.get(track_key)
-            if state and state.get("completed"):
-                state["last_seen"] = now
-                return False
-            if state is None:
-                window_start, accepted = _HIGH_RES_OCR_CAMERA_WINDOW.get(camera_id, (now, 0))
-                if now - window_start >= 1.0:
-                    window_start, accepted = now, 0
-                # Server-side admission control protects Gemini even when an older
-                # browser bundle submits an OCR crop for every detected frame.
-                if accepted >= 10:
-                    _HIGH_RES_OCR_CAMERA_WINDOW[camera_id] = (window_start, accepted)
-                    return False
-                _HIGH_RES_OCR_CAMERA_WINDOW[camera_id] = (window_start, accepted + 1)
-                state = {
-                    "camera_id": camera_id,
-                    "vehicle_type": vehicle_type,
-                    "display_style": display_style,
-                    "confidence": safe_conf,
-                    "norm_cx": norm_cx,
-                    "norm_cy": norm_cy,
-                    "is_custom_source": is_custom_source,
-                    "observation_id": observation_id or f"{camera_id}:{track_id}:{time.monotonic_ns()}",
-                    "pause_epoch": _PAUSE_EPOCH,
-                    "cam_pause_epoch": _CAMERA_PAUSE_EPOCHS.get(camera_id, 0),
-                    "crop": crop,
-                    "plate_crop": plate_crop,
-                    "quality": quality,
-                    "attempts": 0,
-                    "last_ocr_quality": 0.0,
-                    "last_ocr_at": 0.0,
-                    "last_seen": now,
-                    "pending": False,
-                    "completed": False,
-                }
-                _HIGH_RES_OCR_TRACKS[track_key] = state
-                state["timer"] = threading.Timer(0.85, _dispatch_best_high_res_crop, args=(track_key,))
-                state["timer"].daemon = True
-                state["timer"].start()
-            else:
-                state["last_seen"] = now
-                if quality > state.get("quality", 0.0):
-                    state.update({
-                        "crop": crop,
-                        "plate_crop": plate_crop,
-                        "quality": quality,
-                        "confidence": safe_conf,
-                        "norm_cx": norm_cx,
-                        "norm_cy": norm_cy,
-                        "observation_id": observation_id or state["observation_id"],
-                    })
-                if (
-                    state.get("attempts", 0) < 5
-                    and not state.get("pending")
-                    and quality >= state.get("last_ocr_quality", 0.0) * 1.12
-                    and now - state.get("last_ocr_at", 0.0) >= 1.0
-                    and not state.get("timer")
-                ):
-                    state["timer"] = threading.Timer(0.35, _dispatch_best_high_res_crop, args=(track_key,))
-                    state["timer"].daemon = True
-                    state["timer"].start()
-                elif state.get("attempts", 0) < 5 and not state.get("pending"):
-                    timer = state.get("timer")
-                    if timer and not timer.is_alive():
-                        state["timer"] = None
-
-        return True
-    except Exception as exc:
-        logger.debug(f"High-resolution OCR crop queue notice for {camera_id}: {exc}")
+    if not is_custom_source and not _anpr_vehicle_in_center_roi(norm_cx):
         return False
+    crop = cv2.imdecode(np.frombuffer(raw_jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if crop is None or crop.size == 0 or crop.shape[0] * crop.shape[1] > 3840 * 2160:
+        return False
+    plate_crop = None
+    if raw_plate_jpeg_bytes:
+        plate_crop = cv2.imdecode(
+            np.frombuffer(raw_plate_jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR
+        )
+        if plate_crop is not None and plate_crop.nbytes > 8 * 1024 * 1024:
+            return False
+    metadata = {
+        "vehicle_type": vehicle_type,
+        "display_style": display_style,
+        "confidence": max(0.0, min(1.0, confidence)),
+        "cx": norm_cx,
+        "cy": norm_cy,
+        "is_custom_source": is_custom_source,
+        "pause_epoch": _PAUSE_EPOCH,
+        "cam_pause_epoch": _CAMERA_PAUSE_EPOCHS.get(camera_id, 0),
+    }
+    track_id = int(track_id)
+    if not _anpr_request_valid(camera_id, metadata):
+        return False
+    # "all" is an explicit storage-heavy mode; the default saves only crops
+    # that have a localized plate or a successful OCR result.
+    if _anpr_capture_policy(is_custom_source) == "all":
+        _save_anpr_capture(
+            {
+                "camera_id": camera_id,
+                "track_id": track_id,
+                "crop": crop,
+                "metadata": metadata,
+            },
+            plate_crop,
+        )
+    return _get_anpr_coordinator().submit(
+        camera_id,
+        track_id,
+        crop,
+        plate_crop,
+        metadata,
+        observation_id or f"{camera_id}:{track_id}:{time.monotonic_ns()}",
+    )
+
+
 
 
 def detect_vehicles_on_frame_bytes(
@@ -4475,382 +4346,725 @@ def detect_vehicles_on_frame_bytes(
     is_custom_source: bool = False,
     run_ocr: bool = True,
 ) -> list:
-    """
-    Decodes a single live or custom video frame from the browser stream,
-    runs 15ms 384p Ultralytics YOLOv8 vehicle detection on CUDA:0,
-    updates per-camera SORT/Kalman vehicle tracks (`track_id`) with 0ms coordinate lag,
-    and dispatches background OCR at most twice per vehicle track so GIL/GPU are never contended.
-    """
-    import cv2
-    import torch
-    req_epoch = _PAUSE_EPOCH
-    cam_epoch = _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
+    """Keep the browser API while processing one ordered inference per camera."""
     if not raw_jpeg_bytes or is_camera_paused(camera_id):
         return []
-
-    arr = np.frombuffer(raw_jpeg_bytes, dtype=np.uint8)
-    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if frame is None or is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
+    if len(raw_jpeg_bytes) > 8 * 1024 * 1024:
+        return get_latest_camera_tracks(camera_id)
+    frame = cv2.imdecode(
+        np.frombuffer(raw_jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR
+    )
+    if frame is None:
         return []
+    with _ANPR_BROWSER_HEALTH_LOCK:
+        _ANPR_BROWSER_LAST_SEEN[camera_id] = time.monotonic()
+        _ANPR_BROWSER_SOURCE_IS_CUSTOM[camera_id] = bool(is_custom_source)
+    return _detect_anpr_frame(camera_id, frame, is_custom_source, run_ocr)
 
-    h, w = frame.shape[:2]
-    if h < 16 or w < 16:
-        return []
 
-    global _LAST_BROWSER_DETECT_TS
-    _LAST_BROWSER_DETECT_TS = time.time()
 
-    if is_custom_source:
-        is_custom_feed = True
-    else:
-        is_custom_feed = False
 
-    yolo_veh = get_vehicle_model()
-    if yolo_veh is None:
-        return []
 
-    use_cuda = torch.cuda.is_available()
-    # Higher inference resolution retains small/distant vehicles; FP16 offsets much
-    # of the GPU cost. Keep the CPU path smaller to avoid stalling feed requests.
-    # Decrease resolution for huge GPU performance gain (less resources)
-    # but lower confidence to 0.08 to catch EVERY vehicle despite lower res!
-    infer_sz = 512 if use_cuda else 320
 
-    if not _YOLO_GPU_LOCK.acquire(timeout=0.18):
-        return _LATEST_CAMERA_TRACKS.get(camera_id, [])
+def _get_anpr_coordinator():
+    global _ANPR_COORDINATOR
+    with _ANPR_COORDINATOR_LOCK:
+        if _ANPR_COORDINATOR is None:
+            _ANPR_COORDINATOR = ReadCoordinator(
+                _OCR_EXECUTOR,
+                _recognize_anpr_read,
+                _publish_anpr_read,
+                stable_frames=_anpr_int_setting("ANPR_OCR_STABLE_FRAMES", 5, 1, 30),
+                final_confidence=_anpr_float_setting(
+                    "ANPR_OCR_FINAL_CONFIDENCE", 0.8, 0.0, 1.0
+                ),
+                max_attempts=_anpr_int_setting("ANPR_OCR_MAX_ATTEMPTS", 5, 1, 5),
+                retry_gap_seconds=_anpr_float_setting(
+                    "ANPR_OCR_RETRY_GAP_SECONDS", 0.5, 0.1, 10.0
+                ),
+                sharpness_gain=_anpr_float_setting(
+                    "ANPR_OCR_RETRY_SHARPNESS_GAIN", 0.9, 0.5, 1.5
+                ),
+                max_tracks=256,
+                max_crop_bytes=96 * 1024 * 1024,
+            )
+        return _ANPR_COORDINATOR
 
+
+
+
+def _anpr_request_valid(camera_id: str, metadata: dict) -> bool:
+    return (
+        not is_camera_paused(camera_id)
+        and metadata.get("pause_epoch", _PAUSE_EPOCH) == _PAUSE_EPOCH
+        and metadata.get("cam_pause_epoch", _CAMERA_PAUSE_EPOCHS.get(camera_id, 0))
+        == _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
+    )
+
+
+
+
+def _anpr_capture_policy(is_custom_source: bool = False) -> str:
+    setting = "ANPR_CUSTOM_CAPTURE_POLICY" if is_custom_source else "ANPR_CAPTURE_POLICY"
+    default = "all" if is_custom_source else "localized"
+    policy = os.getenv(setting, default).strip().lower()
+    return policy if policy in {"localized", "read", "all"} else default
+
+
+def _anpr_vehicle_in_center_roi(center_x: float) -> bool:
     try:
-        if is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
-            return []
+        center_x = float(center_x)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(center_x):
+        return False
+    center = _anpr_float_setting("ANPR_CENTER_ROI_CENTER", 0.5, 0.0, 1.0)
+    width = _anpr_float_setting("ANPR_CENTER_ROI_WIDTH", 0.20, 0.05, 1.0)
+    return center - width / 2 <= center_x <= center + width / 2
 
-        t_start = time.time()
-        # High-recall low-conf YOLO detection using less resources (512px)
-        results = yolo_veh.predict(
-            frame,
-            verbose=False,
-            imgsz=infer_sz,
-            device=0 if use_cuda else "cpu",
-            quantize=16 if use_cuda else 32,
-            conf=0.08,
-            iou=0.35,
-            agnostic_nms=False,
-            max_det=50,
-            classes=[0, 1, 2, 3, 5, 7],
-        )[0]
-    finally:
-        _YOLO_GPU_LOCK.release()
 
-    if is_camera_paused(camera_id) or req_epoch != _PAUSE_EPOCH or cam_epoch != _CAMERA_PAUSE_EPOCHS.get(camera_id, 0):
-        return []
-
-    now = time.time()
-    person_boxes = []
-    raw_vehicles = []
-    for b in results.boxes:
-        cls_id = int(b.cls[0])
-        conf = float(b.conf[0])
-        x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
-        if cls_id == 0 and conf >= 0.40:
-            person_boxes.append([x1, y1, x2, y2, conf])
-        elif cls_id in (1, 2, 3, 5, 7):
-            if cls_id in (5, 7) and conf < 0.28:
-                continue
-            # FIXED: 0.18 threshold captures fast-moving, blurred, or distant vehicles entering the camera frame
-            if cls_id == 2 and conf < 0.18:
-                continue
-            if cls_id in (1, 3) and conf < 0.18:
-                continue
-            raw_vehicles.append([cls_id if cls_id != 1 else 3, x1, y1, x2, y2, conf])
-
-    # Merge overlapping person riders with motorcycles/two-wheelers
-    used_persons = set()
-    for rv in raw_vehicles:
-        if rv[0] == 3:
-            mcx = (rv[1] + rv[3]) * 0.5
-            mw = max(12.0, rv[3] - rv[1])
-            for pi, pb in enumerate(person_boxes):
-                pcx = (pb[0] + pb[2]) * 0.5
-                if abs(pcx - mcx) <= mw * 0.95 and pb[3] >= rv[2] - 20:
-                    rv[1] = min(rv[1], pb[0])
-                    rv[2] = min(rv[2], pb[1])
-                    rv[3] = max(rv[3], pb[2])
-                    rv[4] = max(rv[4], pb[3])
-                    rv[5] = max(rv[5], pb[4])
-                    used_persons.add(pi)
-
-    for pi, pb in enumerate(person_boxes):
-        if pi in used_persons:
-            continue
-        px1, py1, px2, py2, pconf = pb
-        pw = px2 - px1
-        ph = py2 - py1
-        pcx_norm = ((px1 + px2) * 0.5) / float(w)
-        py2_norm = py2 / float(h)
-        paspect = pw / max(1.0, ph)
-        if 0.24 <= pcx_norm <= 0.84 and py2_norm >= 0.34 and 0.34 <= paspect <= 0.88 and pconf >= 0.52:
-            inside_other = False
-            for rv in raw_vehicles:
-                ix1, iy1 = max(px1, rv[1]), max(py1, rv[2])
-                ix2, iy2 = min(px2, rv[3]), min(py2, rv[4])
-                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-                if inter / max(1.0, pw * ph) >= 0.35:
-                    inside_other = True
-                    break
-            if not inside_other:
-                raw_vehicles.append([3, px1, py1, px2, min(float(h), py2 + ph * 0.18), pconf])
-
-    raw_vehicles.sort(key=lambda rv: rv[5] * math.sqrt(max(1.0, (rv[3] - rv[1]) * (rv[4] - rv[2]))), reverse=True)
-    deduped_vehicles = []
-    for rv in raw_vehicles:
-        rc, rx1, ry1, rx2, ry2, rconf = rv
-        r_area = max(1.0, (rx2 - rx1) * (ry2 - ry1))
-        rcx, rcy = (rx1 + rx2) * 0.5, (ry1 + ry2) * 0.5
-        is_dup = False
-        for kv in deduped_vehicles:
-            kc, kx1, ky1, kx2, ky2, kconf = kv
-            k_area = max(1.0, (kx2 - kx1) * (ky2 - ky1))
-            ix1, iy1 = max(rx1, kx1), max(ry1, ky1)
-            ix2, iy2 = min(rx2, kx2), min(ry2, ky2)
-            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-            if inter > 0:
-                iou = inter / max(1.0, r_area + k_area - inter)
-                containment = inter / min(r_area, k_area)
-                if containment >= 0.35 or iou >= 0.40:   # tighter: eliminates stacked boxes
-                    is_dup = True
-                    break
-            if (kx1 + 4) <= rcx <= (kx2 - 4) and (ky1 + 4) <= rcy <= (ky2 - 4):
-                is_dup = True
-                break
-        if not is_dup:
-            deduped_vehicles.append(rv)
-    raw_vehicles = deduped_vehicles
-    if raw_vehicles:
-        conf_str = ", ".join(f"cls_{v[0]}:{v[5]:.2f}" for v in raw_vehicles)
-        logger.info(f"[TESTING] VEHICLE DETECTED - Camera: {camera_id} | Count: {len(raw_vehicles)} | Confs: [{conf_str}] | Time: {(time.time() - t_start)*1000:.1f}ms")
-
-    recent_plates = [
-        p for p in _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])
-        if (now - p["ts"]) <= 3.5
-    ]
-
-    tracks = []
-    ocr_jobs = []
-    matched_sort_ids = set()
-
-    for (cls_id, x1, y1, x2, y2, conf) in raw_vehicles[:50]:
-        vw = max(1.0, x2 - x1)
-        vh = max(1.0, y2 - y1)
-
-        if vw < (w * 0.025) or vh < (h * 0.025):
-            continue
-
-        style_key, display_style, hex_color = classify_vehicle_perspective(cls_id, vw, vh, y2, w, h)
-        area = int(vw * vh)
-        raw_nx1, raw_ny1 = max(0.0, min(1.0, x1 / float(w))), max(0.0, min(1.0, y1 / float(h)))
-        raw_nx2, raw_ny2 = max(0.0, min(1.0, x2 / float(w))), max(0.0, min(1.0, y2 / float(h)))
-
-        # Match or create persistent SORT Kalman track (`track_id` / `car_id`)
-        sort_trk = _match_or_create_sort_track(
-            camera_id, raw_nx1, raw_ny1, raw_nx2, raw_ny2,
-            style_key, display_style, hex_color, conf, now, matched_sort_ids
-        )
-        tid = sort_trk["track_id"]
-        norm_cx = sort_trk["cx"]
-        norm_cy = sort_trk["cy"]
-
-        # Check if this `track_id` already has a locked high-confidence plate (`visualize.py` Best-Score Plate Lock)
-        locked_plate = sort_trk.get("best_plate", "")
-        locked_score = sort_trk.get("best_score", 0.0)
-        is_complete_locked = bool(
-            locked_plate
-            and locked_score >= 0.92
-            and (4 <= len(locked_plate) <= 12)
-        )
-        sync_decoded_plate = locked_plate if locked_plate else ""
-
-        # If background worker already decoded a plate for this vehicle track, lock it onto `sort_trk` in 0ms!
-        for p_entry in recent_plates:
-            if p_entry.get("track_id") == tid or (
-                (now - p_entry["ts"]) <= 3.0 and math.hypot(norm_cx - p_entry["cx"], norm_cy - p_entry["cy"]) < 0.14
-            ):
-                cached_p = p_entry.get("plate", "")
-                if cached_p and (not sync_decoded_plate or (_plates_are_same_vehicle(cached_p, sync_decoded_plate) and len(cached_p) > len(sync_decoded_plate))):
-                    sync_decoded_plate = cached_p
-                    _lock_plate_to_camera_track(camera_id, norm_cx, norm_cy, cached_p, 0.96, bool(p_entry.get("is_threat")), tid)
-                    break
-
-        already_decoded = is_complete_locked or bool(sync_decoded_plate and len(sync_decoded_plate) == 10) or any(
-            # FIXED: TTL reduced 1.8s→0.9s — slow vehicles previously got "already decoded" suppression for nearly 2s
-            (now - p_entry["ts"]) <= 0.9 and math.hypot(norm_cx - p_entry["cx"], norm_cy - p_entry["cy"]) < 0.12
-            for p_entry in recent_plates
-        )
-
-        ref_vw = int(vw * (1280.0 / w))
-        ref_vh = int(vh * (720.0 / h))
-        
-        # Wait until the vehicle fully appears inside the frame (not clipped by borders)
-        is_fully_visible = (x1 > w * 0.02) and (y1 > h * 0.02) and (x2 < w * 0.98) and (y2 < h * 0.98)
-
-        # Submit HD vehicle crop to background worker (`_extract_genuine_plate_bg`)
-        if (
-            not is_complete_locked
-            and is_fully_visible
-            # FIXED: lowered min size 46×28→32×20 px — distant vehicles at CCTV mounting height are smaller than old threshold
-            and (ref_vw >= 32 and ref_vh >= 20)
-        ):
-            pad_vx = max(8, int(vw * 0.12))
-            pad_vy = max(8, int(vh * 0.12))
-            ix1, iy1 = max(0, int(x1) - pad_vx), max(0, int(y1) - pad_vy)
-            ix2, iy2 = min(w, int(x2) + pad_vx), min(h, int(y2) + pad_vy)
-            if (ix2 - ix1) >= 24 and (iy2 - iy1) >= 16:
-                veh_crop_arr = frame[iy1:iy2, ix1:ix2].copy()
-                unclipped_bonus = 400000 if (0.35 <= (y2 / float(h)) <= 0.96) else 0
-                undecoded_bonus = 2000000 if (sync_decoded_plate and len(sync_decoded_plate) < 10) else (0 if already_decoded else 1500000)
-                priority_score = area + undecoded_bonus + unclipped_bonus
-                ocr_jobs.append((
-                    priority_score,
-                    veh_crop_arr,
-                    style_key,
-                    display_style,
-                    conf,
-                    norm_cx,
-                    norm_cy,
-                    False,
-                    None,
-                    sync_decoded_plate,
-                    tid,
-                ))
-
-        is_sync_threat = bool(sort_trk.get("is_threat") or (sync_decoded_plate and is_plate_threat(sync_decoded_plate)))
-        tracks.append({
-            "track_id": tid,
-            "x1": round(max(0.0, min(1.0, sort_trk["x1"])), 4),
-            "y1": round(max(0.0, min(1.0, sort_trk["y1"])), 4),
-            "x2": round(max(0.0, min(1.0, sort_trk["x2"])), 4),
-            "y2": round(max(0.0, min(1.0, sort_trk["y2"])), 4),
-            "vx": round(sort_trk["vx"], 4),
-            "vy": round(sort_trk["vy"], 4),
-            "motion_speed": round(math.hypot(sort_trk["vx"], sort_trk["vy"]), 4),
-            "motion_stable": bool(sort_trk.get("motion_stable", True)),
-            "cx": norm_cx,
-            "cy": norm_cy,
-            "style": sort_trk["style"],
-            "vehicle_type": sort_trk["vehicle_type"],
-            "conf": int(round(min(0.99, sort_trk["conf"]) * 100)),
-            "color": sort_trk["color"],
-            "plate_text": sync_decoded_plate,
-            "plate_bbox": None,
-            "is_threat": is_sync_threat,
-            "area": area,
-        })
-
-    # C:\Yolov8 `add_missing_data.py` Real-Time Missing-Frame Velocity Coasting:
-    with _SORT_LOCK:
-        cam_map = _CAMERA_SORT_TRACKERS.get(camera_id, {})
-        for tid, sort_trk in list(cam_map.items()):
-            if tid in matched_sort_ids:
-                continue
-            dt = now - sort_trk["last_ts"]
-            if sort_trk.get("hits", 0) >= 2 and sort_trk.get("missed_frames", 0) < 2 and dt <= 0.45:
-                sort_trk["missed_frames"] = sort_trk.get("missed_frames", 0) + 1
-                cx1 = max(0.0, min(0.98, sort_trk["x1"] + sort_trk["vx"]))
-                cy1 = max(0.0, min(0.98, sort_trk["y1"] + sort_trk["vy"]))
-                cx2 = max(cx1 + 0.02, min(1.0, sort_trk["x2"] + sort_trk["vx"]))
-                cy2 = max(cy1 + 0.02, min(1.0, sort_trk["y2"] + sort_trk["vy"]))
-                sort_trk["x1"], sort_trk["y1"], sort_trk["x2"], sort_trk["y2"] = cx1, cy1, cx2, cy2
-                sort_trk["cx"] = (cx1 + cx2) * 0.5
-                sort_trk["cy"] = (cy1 + cy2) * 0.5
-                coasted_plate = sort_trk.get("best_plate", "")
-                tracks.append({
-                    "track_id": tid,
-                    "x1": round(cx1, 4),
-                    "y1": round(cy1, 4),
-                    "x2": round(cx2, 4),
-                    "y2": round(cy2, 4),
-                    "vx": round(sort_trk["vx"], 4),
-                    "vy": round(sort_trk["vy"], 4),
-                    "motion_speed": round(math.hypot(sort_trk["vx"], sort_trk["vy"]), 4),
-                    "motion_stable": bool(sort_trk.get("motion_stable", True)),
-                    "cx": sort_trk["cx"],
-                    "cy": sort_trk["cy"],
-                    "style": sort_trk["style"],
-                    "vehicle_type": sort_trk["vehicle_type"],
-                    "conf": int(round(min(0.99, sort_trk["conf"]) * 100)),
-                    "color": sort_trk["color"],
-                    "plate_text": coasted_plate,
-                    "plate_bbox": None,
-                    "is_threat": bool(sort_trk.get("is_threat") or (coasted_plate and is_plate_threat(coasted_plate))),
-                    "area": int((cx2 - cx1) * w * (cy2 - cy1) * h),
-                })
-
-    tracks.sort(key=lambda t: t["area"], reverse=True)
-    tracks = tracks[:10]
-
-    used_cached_plates = {trk["plate_text"] for trk in tracks if trk.get("plate_text")}
-    for trk in tracks:
-        if trk.get("plate_text"):
-            continue
-        best_p = None
-        best_dist = 0.14
-        for p_entry in recent_plates:
-            if (now - p_entry["ts"]) > 3.2 or p_entry["plate"] in used_cached_plates:
-                continue
-            dist = math.hypot(trk["cx"] - p_entry["cx"], trk["cy"] - p_entry["cy"])
-            if dist < best_dist:
-                best_dist = dist
-                best_p = p_entry
-        if best_p is not None:
-            used_cached_plates.add(best_p["plate"])
-            trk["plate_text"] = best_p["plate"]
-            trk["is_threat"] = bool(best_p["is_threat"] or is_plate_threat(best_p["plate"]))
-            if trk.get("track_id") is not None:
-                _lock_plate_to_camera_track(
-                    camera_id, trk["cx"], trk["cy"], best_p["plate"], 0.95, trk["is_threat"], trk["track_id"]
-                )
-
-    if (
-        run_ocr
-        and ocr_jobs
-        # Sample OCR candidates at up to ~16 FPS per camera so short vehicle passes
-        # have multiple chances to produce a readable crop.
-        and (now - _LAST_OCR_SUBMIT.get(camera_id, 0.0)) >= 0.06
-        and not is_camera_paused(camera_id)
-        and req_epoch == _PAUSE_EPOCH
-        and cam_epoch == _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
+def _anpr_capture_roi_allowed(item: tuple) -> bool:
+    """Accept a real detector/CV2 plate ROI, not generic vehicle context."""
+    _, crop, _quality, source, detector_confidence = item
+    if source == "browser" and os.getenv(
+        "ANPR_CAPTURE_ALLOW_BROWSER_ROI", "false"
+    ).lower() not in {"1", "true", "yes", "on"}:
+        return False
+    if source == "cv2" and os.getenv(
+        "ANPR_CAPTURE_ALLOW_CV2", "true"
+    ).lower() in {"0", "false", "no", "off"}:
+        return False
+    if source == "detector" and detector_confidence < _anpr_float_setting(
+        "ANPR_CAPTURE_MIN_PLATE_CONFIDENCE", 0.14, 0.0, 1.0
     ):
-        q_depth = 0
-        try:
-            q_depth = _OCR_EXECUTOR._work_queue.qsize()
-        except Exception:
-            pass
-        # FIXED: queue guard raised 2→4 matching 8-worker pool — old guard of 2 blocked all new submissions
-        # when just 2 jobs were in-flight, causing entire frames to be skipped
-        if q_depth < 24:
-            _LAST_OCR_SUBMIT[camera_id] = now
-            ocr_jobs.sort(key=lambda j: j[0], reverse=True)
-            # FIXED: submission cap raised 2→4 jobs per frame — in a 6-vehicle scene only 2 got OCR;
-            # the rest were silently dropped every frame until they matched an old cache entry
-            for job in ocr_jobs[:15]:
-                _, crop_arr, s_key, d_style, c_val, n_cx, n_cy, is_dir, dir_p_crop, pre_p, job_tid = job
-                _OCR_EXECUTOR.submit(
-                    _extract_genuine_plate_bg,
-                    camera_id,
-                    crop_arr,
-                    s_key,
-                    d_style,
-                    c_val,
-                    n_cx,
-                    n_cy,
-                    is_dir,
-                    is_custom_feed,
-                    dir_p_crop,
-                    pre_p,
-                    req_epoch,
-                    cam_epoch,
-                    job_tid,
-                )
+        return False
+    if source not in {"detector", "cv2", "browser"}:
+        return False
+    return _is_cloud_ocr_candidate(crop, source, detector_confidence)[0]
 
-    _LATEST_CAMERA_TRACKS[camera_id] = tracks
-    return tracks
+
+def _save_anpr_capture(job: dict, plate_crop: np.ndarray | None, decoded_plate: str = "", confidence: float = 0.0, vision_metadata: dict | None = None) -> None:
+    """Store one candidate frame for a plate-localized or OCR-confirmed track."""
+    metadata = job["metadata"]
+    _save_vehicle_capture_to_camera_folder(
+        camera_id=job["camera_id"],
+        veh_crop=job["crop"],
+        plate_crop=plate_crop,
+        style_key=metadata.get("vehicle_type", "car"),
+        display_style=metadata.get("display_style", "CAR"),
+        conf=float(metadata.get("confidence", 0.0)),
+        norm_cx=float(metadata.get("cx", 0.5)),
+        norm_cy=float(metadata.get("cy", 0.5)),
+        decoded_plate=decoded_plate,
+        is_threat=bool(decoded_plate and is_plate_threat(decoded_plate)),
+        is_custom_feed=metadata.get("is_custom_source", False),
+        track_id=job["track_id"],
+        vision_metadata=vision_metadata,
+    )
+
+
+def _rank_anpr_candidates(
+    qualified: list[tuple], is_custom_source: bool = False
+) -> list[tuple]:
+    """Prefer the configured localized plate source over vehicle-context crops."""
+    allowed = {"detector", "cv2", "browser"}
+    priority_setting = (
+        "ANPR_CUSTOM_PLATE_CROP_PRIORITY"
+        if is_custom_source
+        else "ANPR_PLATE_CROP_PRIORITY"
+    )
+    configured = [
+        source.strip().lower()
+        for source in os.getenv(
+            priority_setting, os.getenv("ANPR_PLATE_CROP_PRIORITY", "detector,cv2,browser")
+        ).split(",")
+        if source.strip().lower() in allowed
+    ]
+    order = list(dict.fromkeys(configured))
+    order.extend(source for source in ("detector", "cv2", "browser") if source not in order)
+    priority = {source: len(order) - index for index, source in enumerate(order)}
+    best_by_source = {}
+    for item in qualified:
+        sharpness, _crop, _quality, source, detector_confidence = item
+        score = (
+            (detector_confidence, sharpness)
+            if source == "detector"
+            else (sharpness, 0.0)
+        )
+        previous = best_by_source.get(source)
+        if previous is None or score > previous[0]:
+            best_by_source[source] = (score, item)
+    return [best_by_source[source][1] for source in order if source in best_by_source]
+
+
+def _recognize_anpr_read(job: dict) -> dict:
+    """Localize and quality-check before preserving the selected cloud/local chain."""
+    camera_id, track_id = job["camera_id"], job["track_id"]
+    metadata, vehicle = job["metadata"], job["crop"]
+    if not _anpr_request_valid(camera_id, metadata):
+        return {}
+    height, width = vehicle.shape[:2]
+    candidates = []
+    plate_model = get_plate_model()
+    if plate_model is not None:
+        plate_imgsz = _anpr_int_setting("ANPR_PLATE_IMGSZ", 640, 320, 960)
+        result = _predict_anpr(
+            plate_model,
+            vehicle,
+            imgsz=plate_imgsz,
+            conf=float(os.getenv("ANPR_PLATE_CONFIDENCE", "0.05")),
+            iou=0.45,
+            max_det=8,
+        )
+        detected_boxes = [(box, 0) for box in result.boxes]
+        if not detected_boxes and height >= 64:
+            zoom_top = height // 3
+            zoomed = vehicle[zoom_top:, :]
+            zoom_result = _predict_anpr(
+                plate_model,
+                zoomed,
+                imgsz=plate_imgsz,
+                conf=float(os.getenv("ANPR_PLATE_CONFIDENCE", "0.05")),
+                iou=0.45,
+                max_det=8,
+            )
+            detected_boxes = [(box, zoom_top) for box in zoom_result.boxes]
+        for box, y_offset in detected_boxes:
+            x1, y1, x2, y2 = [int(value) for value in box.xyxy[0]]
+            y1 += y_offset
+            y2 += y_offset
+            score = float(box.conf[0]) if box.conf is not None else 0.0
+            pad_x = max(
+                3,
+                int(
+                    (x2 - x1)
+                    * _anpr_float_setting("ANPR_PLATE_BOX_PAD_X", 0.10, 0.0, 0.75)
+                ),
+            )
+            pad_y = max(
+                2,
+                int(
+                    (y2 - y1)
+                    * _anpr_float_setting("ANPR_PLATE_BOX_PAD_Y", 0.15, 0.0, 0.75)
+                ),
+            )
+            x1, y1 = max(0, x1 - pad_x), max(0, y1 - pad_y)
+            x2, y2 = min(width, x2 + pad_x), min(height, y2 + pad_y)
+            if x2 > x1 and y2 > y1:
+                candidates.append((vehicle[y1:y2, x1:x2], "detector", score))
+    if not candidates:
+        candidates.extend(
+            (crop, "cv2", 0.0) for crop in localize_plate_subregion_cv2(vehicle)[:3]
+        )
+    supplied = job.get("plate_crop")
+    if supplied is not None and supplied.size:
+        candidates.append((supplied, "browser", 0.0))
+    capture_policy = _anpr_capture_policy(
+        bool(metadata.get("is_custom_source", False))
+    )
+    if capture_policy == "all":
+        _save_anpr_capture(job, candidates[0][0] if candidates else supplied)
+    qualified = []
+    for crop, source, detector_confidence in candidates:
+        passed, quality = _anpr_quality(crop)
+        if passed:
+            qualified.append(
+                (quality["vol"], crop, quality, source, detector_confidence)
+            )
+        else:
+            logger.info(
+                "ANPR quality rejected camera=%s track=%s metrics=%s",
+                camera_id,
+                track_id,
+                quality,
+            )
+    if not any(item[3] == "detector" for item in qualified) and not any(
+        item[3] == "cv2" for item in qualified
+    ):
+        for crop in localize_plate_subregion_cv2(vehicle)[:3]:
+            passed, quality = _anpr_quality(crop)
+            if passed:
+                qualified.append((quality["vol"], crop, quality, "cv2", 0.0))
+            else:
+                logger.info(
+                    "ANPR quality rejected camera=%s track=%s source=cv2 metrics=%s",
+                    camera_id,
+                    track_id,
+                    quality,
+                )
+    if not qualified:
+        return {
+            "text": "",
+            "confidence": 0.0,
+            "sharpness": 0.0,
+            "reason_detail": "quality_rejected",
+        }
+    ordered = _rank_anpr_candidates(
+        qualified, bool(metadata.get("is_custom_source", False))
+    )
+    sharpness, plate_crop, quality, source, detector_confidence = ordered[0]
+    if not _anpr_request_valid(camera_id, metadata):
+        return {}
+    localized_capture = next(
+        (item for item in ordered if _anpr_capture_roi_allowed(item)), None
+    )
+    if capture_policy == "localized" and localized_capture is not None:
+        _save_anpr_capture(job, localized_capture[1])
+
+    mode = get_anpr_engine_mode()
+    candidate, confidence, reader = "", 0.0, "Local OCR"
+    vision_metadata = {}
+    # Prefer actual detector/keypoint ROIs for OCR; use browser/cv2 crops only
+    # when no localized region meets the configured cloud quality criteria.
+    if mode != "local":
+        providers = _cloud_provider_order()
+        cloud_crop = next(
+            (
+                item
+                for item in ordered
+                if _is_cloud_ocr_candidate(item[1], item[3], item[4])[0]
+            ),
+            None,
+        )
+        if cloud_crop is not None:
+            sharpness, plate_crop, quality, source, detector_confidence = cloud_crop
+        elif not get_anpr_llm_quality_filter():
+            sharpness, plate_crop, quality, source, detector_confidence = ordered[0]
+        if cloud_crop is not None or not get_anpr_llm_quality_filter():
+            for provider in providers:
+                if not _anpr_request_valid(camera_id, metadata):
+                    return {}
+                _clear_latest_vision_metadata()
+                if provider == "groq" and get_groq_api_key():
+                    candidate, confidence = _extract_plate_via_groq_vision(
+                        vehicle,
+                        plate_crop_bgr=plate_crop,
+                        camera_id=camera_id,
+                        norm_cx=metadata.get("cx", 0.5),
+                        norm_cy=metadata.get("cy", 0.5),
+                    )
+                elif provider == "gemini" and get_gemini_api_key():
+                    candidate, confidence = _extract_plate_via_gemini_vision(
+                        vehicle,
+                        plate_crop_bgr=plate_crop,
+                        camera_id=camera_id,
+                        norm_cx=metadata.get("cx", 0.5),
+                        norm_cy=metadata.get("cy", 0.5),
+                    )
+                elif provider == "gpt" and get_openai_api_key():
+                    candidate, confidence = _extract_plate_via_gpt_vision(
+                        vehicle,
+                        plate_crop_bgr=plate_crop,
+                        camera_id=camera_id,
+                        norm_cx=metadata.get("cx", 0.5),
+                        norm_cy=metadata.get("cy", 0.5),
+                    )
+                else:
+                    continue
+                if candidate:
+                    reader = provider
+                    vision_metadata = _take_latest_vision_metadata()
+                    candidate, confidence = _record_temporal_plate_vote(
+                        camera_id,
+                        metadata.get("cx", 0.5),
+                        metadata.get("cy", 0.5),
+                        candidate,
+                        confidence,
+                        job["observation_id"],
+                        track_id,
+                        allow_single=confidence
+                        >= _anpr_float_setting(
+                            "ANPR_OCR_SINGLE_READ_CONFIDENCE", 0.7, 0.5, 1.0
+                        ),
+                    )
+                    if candidate:
+                        break
+    if not candidate:
+        candidate, confidence, local_crop = _extract_plate_via_local_ai_ensemble(
+            [(item[1], True) for item in ordered[:3]],
+            camera_id=camera_id,
+            norm_cx=metadata.get("cx", 0.5),
+            norm_cy=metadata.get("cy", 0.5),
+            observation_id=job["observation_id"],
+            track_id=track_id,
+            allow_high_confidence_single=True,
+        )
+        reader = "Local OCR"
+        if local_crop is not None:
+            local_candidate = next(
+                (item for item in ordered if item[1] is local_crop), None
+            )
+            if local_candidate is not None:
+                sharpness, plate_crop, quality, source, detector_confidence = (
+                    local_candidate
+                )
+            else:
+                plate_crop = local_crop
+    if candidate and (
+        capture_policy == "read"
+        or (capture_policy == "localized" and localized_capture is None)
+    ):
+        _save_anpr_capture(
+            job, plate_crop, candidate, confidence, vision_metadata
+        )
+    retry_after = 0.0
+    if not candidate and mode != "local":
+        retry_after = max(
+            0.0,
+            _GEMINI_COOLDOWN_UNTIL - time.time(),
+            _GROQ_COOLDOWN_UNTIL - time.time(),
+            _OPENAI_COOLDOWN_UNTIL - time.time(),
+        )
+    logger.info(
+        "ANPR OCR result camera=%s track=%s source=%s reader=%s status=%s confidence=%.2f",
+        camera_id,
+        track_id,
+        source,
+        reader,
+        "read" if candidate else "no_read",
+        confidence,
+    )
+    return {
+        "text": candidate,
+        "confidence": confidence,
+        "sharpness": sharpness,
+        "plate_crop": plate_crop.copy(),
+        "plate_source": source,
+        "reader": reader,
+        "vision_metadata": vision_metadata,
+        "quality": quality,
+        "retry_after": retry_after,
+    }
+
+
+
+
+def _publish_anpr_read(record: dict) -> None:
+    """Publish one finalized track read to the existing sightings/capture sinks."""
+    camera_id, track_id = record["camera_id"], record["track_id"]
+    metadata = record.get("metadata", {})
+    if not _anpr_request_valid(camera_id, metadata):
+        return
+    plate = record.get("text", "")
+    confidence = float(record.get("confidence", 0.0))
+    is_threat = bool(plate and is_plate_threat(plate))
+    vision = record.get("vision_metadata", {})
+    cx, cy = metadata.get("cx", 0.5), metadata.get("cy", 0.5)
+    if plate:
+        _lock_plate_to_camera_track(
+            camera_id, cx, cy, plate, confidence, is_threat, track_id
+        )
+        now = time.time()
+        _LIVE_PLATE_CACHE[camera_id] = (plate, is_threat, now)
+        entries = [
+            item
+            for item in _LIVE_PLATE_TRACK_CACHE.get(camera_id, [])
+            if now - item["ts"] <= 10 and item.get("track_id") != track_id
+        ]
+        entries.insert(
+            0,
+            {
+                "plate": plate,
+                "is_threat": is_threat,
+                "cx": cx,
+                "cy": cy,
+                "ts": now,
+                "track_id": track_id,
+            },
+        )
+        _LIVE_PLATE_TRACK_CACHE[camera_id] = entries[:_ANPR_MAX_DETECTIONS]
+        record_live_sighting(
+            camera_id=camera_id,
+            plate_number=plate,
+            vehicle_type=metadata.get("vehicle_type", "car"),
+            confidence=confidence,
+            speed_kmh=0,
+            is_threat=is_threat,
+            model=(
+                f"{metadata.get('display_style', 'CAR')} "
+                f"({record.get('reader', 'OCR')})"
+            ),
+            vehicle_brand=vision.get("vehicle_brand", ""),
+            vehicle_model_name=vision.get("vehicle_model", ""),
+            plate_country=vision.get("plate_country", ""),
+            vision_vehicle_type=vision.get("vehicle_type", ""),
+        )
+    crop = record.get("crop")
+    if crop is not None and crop.size:
+        _save_vehicle_capture_to_camera_folder(
+            camera_id=camera_id,
+            veh_crop=crop,
+            plate_crop=record.get("plate_crop"),
+            style_key=metadata.get("vehicle_type", "car"),
+            display_style=metadata.get("display_style", "CAR"),
+            conf=metadata.get("confidence", 0.0),
+            norm_cx=cx,
+            norm_cy=cy,
+            decoded_plate=plate,
+            is_threat=is_threat,
+            is_custom_feed=metadata.get("is_custom_source", False),
+            track_id=track_id,
+            vision_metadata=vision,
+        )
+    logger.info(
+        "ANPR finalized camera=%s track=%s status=%s confidence=%.3f reason=%s",
+        camera_id,
+        track_id,
+        "read" if plate else "no_read",
+        confidence,
+        record.get("reason"),
+    )
+
+
+
+
+def get_latest_camera_tracks(camera_id: str) -> list:
+    """Return current API tracks without sharing mutable dictionaries with callers."""
+    return [dict(track) for track in _LATEST_CAMERA_TRACKS.get(camera_id, [])]
+
+
+
+
+def reset_camera_anpr(camera_id: Optional[str] = None) -> None:
+    """Invalidate pending callbacks and associations across pause/source epochs."""
+    if _ANPR_COORDINATOR is not None:
+        _ANPR_COORDINATOR.reset(camera_id)
+    _ANPR_TRACKERS.reset(camera_id)
+    with _SORT_LOCK:
+        if camera_id is None:
+            _CAMERA_SORT_TRACKERS.clear()
+            _LATEST_CAMERA_TRACKS.clear()
+            _ANPR_LAST_INFERENCE.clear()
+            with _ANPR_BROWSER_HEALTH_LOCK:
+                _ANPR_BROWSER_LAST_SEEN.clear()
+                _ANPR_BROWSER_SOURCE_IS_CUSTOM.clear()
+            _LIVE_PLATE_TRACK_CACHE.clear()
+            _TEMPORAL_PLATE_VOTES.clear()
+        else:
+            _CAMERA_SORT_TRACKERS.pop(camera_id, None)
+            _LATEST_CAMERA_TRACKS.pop(camera_id, None)
+            _ANPR_LAST_INFERENCE.pop(camera_id, None)
+            with _ANPR_BROWSER_HEALTH_LOCK:
+                _ANPR_BROWSER_LAST_SEEN.pop(camera_id, None)
+                _ANPR_BROWSER_SOURCE_IS_CUSTOM.pop(camera_id, None)
+            _LIVE_PLATE_TRACK_CACHE.pop(camera_id, None)
+            _TEMPORAL_PLATE_VOTES.pop(camera_id, None)
+
+
+
+
+def shutdown_anpr() -> None:
+    """Stop coordinator, sensor and executors without submitting more OCR."""
+    if _ANPR_COORDINATOR is not None:
+        _ANPR_COORDINATOR.shutdown(wait=True)
+    _ANPR_THERMAL.stop()
+    _OCR_EXECUTOR.shutdown(wait=True, cancel_futures=True)
+    hub = CameraStreamHub._instance
+    if hub is not None:
+        for worker in list(hub.workers.values()):
+            worker.running = False
+        for worker in list(hub.workers.values()):
+            worker.cap_thread.join(timeout=6)
+            worker.inference_thread.join(timeout=6)
+
+
+
+
+def get_anpr_runtime_status() -> dict:
+    coordinator = _ANPR_COORDINATOR
+    return {
+        "ocr_pending": _OCR_EXECUTOR.pending_count,
+        "ocr_in_flight": _OCR_EXECUTOR.in_flight_count,
+        "tracks": coordinator.state_count if coordinator else 0,
+        "retained_crop_bytes": coordinator.retained_bytes if coordinator else 0,
+        "cpu_fallback": _ANPR_CPU_FALLBACK,
+        "thermal": _ANPR_THERMAL.snapshot(),
+    }
+
+
+
+
+def _detect_anpr_frame(
+    camera_id: str,
+    frame: np.ndarray,
+    is_custom_source: bool,
+    run_ocr: bool,
+    exhaustive_file: bool = False,
+) -> list:
+    """Run ByteTrack, process loss events, and admit bounded vehicle crops."""
+    if is_camera_paused(camera_id):
+        return []
+    h, w = frame.shape[:2]
+    if h < 16 or w < 16 or h * w > 3840 * 2160:
+        return []
+    with _ANPR_DETECT_LOCK:
+        if camera_id in _ANPR_BUSY_CAMERAS:
+            return get_latest_camera_tracks(camera_id)
+        _ANPR_BUSY_CAMERAS.add(camera_id)
+    epoch, cam_epoch = _PAUSE_EPOCH, _CAMERA_PAUSE_EPOCHS.get(camera_id, 0)
+    try:
+        stride = _ANPR_THERMAL.stride
+        now = time.monotonic()
+        if exhaustive_file and stride > 1:
+            time.sleep(0.05 * (stride - 1))
+        elif stride > 1 and now - _ANPR_LAST_INFERENCE.get(camera_id, 0) < 0.05 * stride:
+            return get_latest_camera_tracks(camera_id)
+        model = get_vehicle_model()
+        if model is None:
+            return []
+        custom_imgsz = _anpr_int_setting("ANPR_CUSTOM_IMGSZ", 960, 640, 1280)
+        inference_imgsz = (
+            min(custom_imgsz, max(640, max(h, w))) if is_custom_source else 640
+        )
+        result = _predict_anpr(
+            model,
+            frame,
+            imgsz=inference_imgsz,
+            conf=0.1,
+            iou=0.45,
+            agnostic_nms=True,
+            max_det=_ANPR_MAX_DETECTIONS,
+            classes=[2, 3, 5, 7],
+        )
+        metadata = {"pause_epoch": epoch, "cam_pause_epoch": cam_epoch}
+        if not _anpr_request_valid(camera_id, metadata):
+            return []
+        detections = []
+        for box in result.boxes:
+            cls_id = int(box.cls[0])
+            if cls_id not in (2, 3, 5, 7):
+                continue
+            x1, y1, x2, y2 = [float(value) for value in box.xyxy[0]]
+            detections.append([x1, y1, x2, y2, float(box.conf[0]), cls_id])
+        observed, lost = _ANPR_TRACKERS.update(
+            camera_id, np.asarray(detections, dtype=np.float32).reshape(-1, 6), (h, w)
+        )
+        _ANPR_LAST_INFERENCE[camera_id] = time.monotonic()
+        tracks, records, crops = [], [], []
+        with _SORT_LOCK:
+            cam_map = _CAMERA_SORT_TRACKERS.setdefault(camera_id, {})
+            for track in observed:
+                tid = track["track_id"]
+                x1, y1, x2, y2 = track["bbox"]
+                style_key, style, color = classify_vehicle_perspective(
+                    track["class_id"], x2 - x1, y2 - y1, y2, w, h
+                )
+                cx, cy = (x1 + x2) / (2 * w), (y1 + y2) / (2 * h)
+                prior = cam_map.get(tid, {})
+                vx, vy = cx - prior.get("cx", cx), cy - prior.get("cy", cy)
+                row = {
+                    "track_id": tid,
+                    "x1": x1 / w,
+                    "y1": y1 / h,
+                    "x2": x2 / w,
+                    "y2": y2 / h,
+                    "cx": cx,
+                    "cy": cy,
+                    "vx": vx,
+                    "vy": vy,
+                    "style": style,
+                    "vehicle_type": style_key,
+                    "color": color,
+                    "conf": track["confidence"],
+                    "best_plate": prior.get("best_plate", ""),
+                    "best_score": prior.get("best_score", 0.0),
+                    "is_threat": prior.get("is_threat", False),
+                    "hits": track["consecutive"],
+                    "last_ts": time.time(),
+                }
+                cam_map[tid] = row
+                record = {
+                    **metadata,
+                    "track_id": tid,
+                    "consecutive": track["consecutive"],
+                    "tentative": track["tentative"],
+                    "confidence": track["confidence"],
+                    "vehicle_type": style_key,
+                    "display_style": style,
+                    "cx": cx,
+                    "cy": cy,
+                    "is_custom_source": is_custom_source,
+                }
+                records.append(record)
+                tracks.append(
+                    {
+                        "track_id": tid,
+                        "x1": round(x1 / w, 4),
+                        "y1": round(y1 / h, 4),
+                        "x2": round(x2 / w, 4),
+                        "y2": round(y2 / h, 4),
+                        "cx": cx,
+                        "cy": cy,
+                        "vx": vx,
+                        "vy": vy,
+                        "motion_speed": math.hypot(vx, vy),
+                        "motion_stable": True,
+                        "tentative": track["tentative"],
+                        "style": style,
+                        "vehicle_type": style_key,
+                        "color": color,
+                        "conf": int(round(track["confidence"] * 100)),
+                        "plate_text": row["best_plate"],
+                        "plate_bbox": None,
+                        "is_threat": row["is_threat"],
+                        "area": int((x2 - x1) * (y2 - y1)),
+                    }
+                )
+                if (
+                    run_ocr
+                    and not row["best_plate"]
+                    and _anpr_vehicle_in_center_roi(cx)
+                ):
+                    ix1, iy1, ix2, iy2 = (
+                        max(0, int(x1)),
+                        max(0, int(y1)),
+                        min(w, int(x2)),
+                        min(h, int(y2)),
+                    )
+                    if ix2 > ix1 and iy2 > iy1:
+                        crops.append((tid, frame[iy1:iy2, ix1:ix2], record))
+            for tid in lost:
+                cam_map.pop(tid, None)
+        coordinator = _get_anpr_coordinator()
+        coordinator.observe(camera_id, records, lost)
+        # Rotate admission priority so a busy scene does not always favor the same cars.
+        if crops:
+            offset = int(now * 10) % len(crops)
+            for tid, crop, record in crops[offset:] + crops[:offset]:
+                coordinator.submit(
+                    camera_id,
+                    tid,
+                    crop,
+                    None,
+                    record,
+                    f"{camera_id}:{tid}:{time.monotonic_ns()}",
+                )
+        if not _anpr_request_valid(camera_id, metadata):
+            return []
+        _LATEST_CAMERA_TRACKS[camera_id] = tracks
+        hub = CameraStreamHub._instance
+        worker = hub.workers.get(camera_id) if hub is not None else None
+        if worker is not None:
+            with worker.lock:
+                worker.yolo_tracks = [
+                    {
+                        "bbox": (
+                            int(t["x1"] * 1920),
+                            int(t["y1"] * 1080),
+                            int(t["x2"] * 1920),
+                            int(t["y2"] * 1080),
+                        ),
+                        "cls_name": t["style"],
+                        "conf": t["conf"],
+                        "plate_text": t["plate_text"],
+                        "is_threat": t["is_threat"],
+                        "color_bgr": (0, 220, 0),
+                    }
+                    for t in tracks
+                ]
+        return get_latest_camera_tracks(camera_id)
+    finally:
+        with _ANPR_DETECT_LOCK:
+            _ANPR_BUSY_CAMERAS.discard(camera_id)
 
 

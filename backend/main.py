@@ -35,6 +35,7 @@ from models.schemas import (
 from utils.database import Database
 # REMOVED: KafkaProducer — Kafka only fed /api/ingest which is removed (agent pipeline was dead)
 from utils.redis_cache import RedisCache
+from utils.anpr_runtime import BoundedExecutor
 # REMOVED: agent_supervisor — agents.py deleted; LangGraph 5-agent graph was duplicate of inline _persist_sighting_to_db
 from utils.video_streamer import (
     generate_camera_mjpeg,
@@ -51,6 +52,9 @@ from utils.video_streamer import (
     # REMOVED: get_ocr_reader — EasyOCR not in active OCR path (FastPlateOCR + RapidOCR used instead)
     detect_vehicles_on_frame_bytes,
     queue_high_res_ocr_crop,
+    get_latest_camera_tracks,
+    get_anpr_runtime_status,
+    shutdown_anpr,
     CAPTURED_VEHICLES_ROOT,
     CUSTOM_CAPTURED_VEHICLES_ROOT,
     init_captured_vehicles_folders,
@@ -61,6 +65,7 @@ from utils.video_streamer import (
     set_camera_pause_state,
     is_camera_paused,
     get_feed_control_status,
+    get_camera_stream_health,
     get_gemini_api_key,
     set_gemini_api_key,
     get_gemini_model,
@@ -124,13 +129,17 @@ async def lifespan(app: FastAPI):
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
     except Exception as e:
-        logger.warning(f"⚠️ Primary database ({target_url}) unreachable ({e}). Falling back to local SQLite.")
+        logger.warning(
+            f"⚠️ Primary database ({target_url}) unreachable ({e}). Falling back to local SQLite."
+        )
         target_url = "sqlite+aiosqlite:///./sentinel.db"
         engine = create_async_engine(target_url, echo=False)
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
 
-    SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    SessionLocal = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False
+    )
     db = Database(SessionLocal)
 
     try:
@@ -149,7 +158,9 @@ async def lifespan(app: FastAPI):
         for item in existing_watchlist:
             await redis_cache.add_to_set("watchlist", item.plate_number)
             update_streamer_watchlist(item.plate_number, True)
-        logger.info(f"Loaded {len(existing_watchlist)} plates into hot Redis and streamer watchlist cache.")
+        logger.info(
+            f"Loaded {len(existing_watchlist)} plates into hot Redis and streamer watchlist cache."
+        )
     except Exception as e:
         logger.warning(f"Notice loading initial watchlist to Redis: {e}")
 
@@ -158,33 +169,44 @@ async def lifespan(app: FastAPI):
     # Preload & Warm up Deep Learning AI models on startup to eliminate cold-start latency
     try:
         from utils.video_streamer import warmup_cuda_models
+
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, warmup_cuda_models)
-        logger.info("🧠 Preloaded & warmed up YOLOv8 + License Plate Detector + FastPlateOCR (CCT-XS) + PP-OCRv4 on GPU.")
+        logger.info(
+            "🧠 Preloaded & warmed up YOLOv8 + License Plate Detector + FastPlateOCR (CCT-XS) + PP-OCRv4 on GPU."
+        )
     except Exception as e:
         logger.warning(f"AI model preload notice: {e}")
 
     # Seed official Sentinel Camera Grid into database
     try:
-        from utils.sentinel_client import OFFICIAL_SENTINEL_CATALOG, SentinelCameraGridClient
+        from utils.sentinel_client import (
+            OFFICIAL_SENTINEL_CATALOG,
+            SentinelCameraGridClient,
+        )
+
         grid_client = SentinelCameraGridClient()
         db_cams = await db.get_all_cameras()
         existing_cam_ids = {c.camera_id for c in db_cams}
 
         for c in OFFICIAL_SENTINEL_CATALOG:
             if c["id"] not in existing_cam_ids:
-                await db.create_camera(CameraCreate(
-                    camera_id=c["id"],
-                    name=c["name"],
-                    latitude=c["lat"],
-                    longitude=c["lng"],
-                    rtsp_url=grid_client.build_rtsp_url(c["id"]),
-                    hls_url=grid_client.build_hls_url(c["id"]),
-                    whep_url=grid_client.build_whep_url(c["id"]),
-                    zone_id=c["zone"],
-                    status="active",
-                ))
-        logger.info(f"✅ Verified {len(OFFICIAL_SENTINEL_CATALOG)} official Sentinel cameras in registry.")
+                await db.create_camera(
+                    CameraCreate(
+                        camera_id=c["id"],
+                        name=c["name"],
+                        latitude=c["lat"],
+                        longitude=c["lng"],
+                        rtsp_url=grid_client.build_rtsp_url(c["id"]),
+                        hls_url=grid_client.build_hls_url(c["id"]),
+                        whep_url=grid_client.build_whep_url(c["id"]),
+                        zone_id=c["zone"],
+                        status="active",
+                    )
+                )
+        logger.info(
+            f"✅ Verified {len(OFFICIAL_SENTINEL_CATALOG)} official Sentinel cameras in registry."
+        )
     except Exception as e:
         logger.warning(f"Notice initializing camera catalog: {e}")
 
@@ -198,11 +220,15 @@ async def lifespan(app: FastAPI):
 
     # Teardown
     logger.info("Shutting down Sentinel backend...")
+    _DETECT_EXECUTOR.shutdown(wait=True, cancel_futures=True)
+    _OCR_CROP_EXECUTOR.shutdown(wait=True, cancel_futures=True)
+    await asyncio.to_thread(shutdown_anpr)
     # REMOVED: kafka_producer.close() — Kafka removed from active pipeline
     if redis_cache:
         await redis_cache.close()
     await engine.dispose()
     logger.info("Shutdown complete.")
+
 
 
 # Initialize FastAPI app
@@ -487,9 +513,24 @@ async def camera_webrtc_whep_proxy(camera_id: str, request: Request):
         raise HTTPException(status_code=502, detail=f"WHEP connection failed: {e}")
 
 
-import concurrent.futures
-# Scale to 6 workers to process multiple camera streams simultaneously without queue latency
-_DETECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=32, thread_name_prefix="FastDetect")
+_DETECT_EXECUTOR = BoundedExecutor(
+    max_workers=8, max_queue=32, thread_name_prefix="FastDetect"
+)
+_OCR_CROP_EXECUTOR = BoundedExecutor(
+    max_workers=8, max_queue=32, thread_name_prefix="OCRCropAdmission"
+)
+
+
+@app.get("/api/anpr/runtime", tags=["Cameras"])
+async def anpr_runtime_status():
+    return {
+        **get_anpr_runtime_status(),
+        "detect_pending": _DETECT_EXECUTOR.pending_count,
+        "detect_in_flight": _DETECT_EXECUTOR.in_flight_count,
+        "capture_pending": _OCR_CROP_EXECUTOR.pending_count,
+        "capture_in_flight": _OCR_CROP_EXECUTOR.in_flight_count,
+    }
+
 
 
 @app.post("/api/cameras/{camera_id}/detect", tags=["Cameras"])
@@ -510,22 +551,25 @@ async def camera_realtime_yolo_detect(
     if not raw_bytes or is_camera_paused(camera_id):
         return {"camera_id": camera_id, "tracks": [], "paused": True}
 
+    if len(raw_bytes) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Detection frame exceeds 8 MB")
     is_custom = str(source or "").lower() == "custom"
-    loop = asyncio.get_running_loop()
-    if not ocr:
-        # The browser can submit sharp, track-aligned vehicle crops separately.
-        # This keeps low-resolution vehicle detection responsive in the video wall.
-        tracks = await loop.run_in_executor(
-            _DETECT_EXECUTOR,
-            detect_vehicles_on_frame_bytes,
-            camera_id,
-            raw_bytes,
-            is_custom,
-            False,
-        )
-    else:
-        tracks = await loop.run_in_executor(_DETECT_EXECUTOR, detect_vehicles_on_frame_bytes, camera_id, raw_bytes, is_custom)
+    future = _DETECT_EXECUTOR.try_submit(
+        detect_vehicles_on_frame_bytes,
+        camera_id,
+        raw_bytes,
+        is_custom,
+        ocr,
+    )
+    if future is None:
+        return {
+            "camera_id": camera_id,
+            "tracks": get_latest_camera_tracks(camera_id),
+            "busy": True,
+        }
+    tracks = await asyncio.wrap_future(future)
     return {"camera_id": camera_id, "tracks": tracks}
+
 
 
 @app.post("/api/cameras/{camera_id}/ocr-crop", tags=["Cameras"])
@@ -546,26 +590,38 @@ async def camera_high_resolution_ocr_crop(
         return {"queued": False, "paused": True}
     raw_body = await request.body()
     if len(raw_body) > 11 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Vehicle and plate crops exceed the 11 MB request limit")
+        raise HTTPException(
+            status_code=413,
+            detail="Vehicle and plate crops exceed the 11 MB request limit",
+        )
     content_type = request.headers.get("content-type", "").lower()
     if "application/json" in content_type:
         try:
             crop_payload = json.loads(raw_body)
             if not isinstance(crop_payload, dict):
                 raise ValueError("crop payload must be an object")
-            raw_bytes = base64.b64decode(crop_payload.get("vehicle_crop", ""), validate=True)
-            plate_bytes = base64.b64decode(crop_payload.get("plate_crop", ""), validate=True)
+            raw_bytes = base64.b64decode(
+                crop_payload.get("vehicle_crop", ""), validate=True
+            )
+            plate_bytes = base64.b64decode(
+                crop_payload.get("plate_crop", ""), validate=True
+            )
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            raise HTTPException(status_code=400, detail="Invalid encoded vehicle/plate crop") from exc
+            raise HTTPException(
+                status_code=400, detail="Invalid encoded vehicle/plate crop"
+            ) from exc
         if len(raw_bytes) > 4 * 1024 * 1024 or len(plate_bytes) > 4 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="Vehicle or plate crop exceeds 4 MB")
+            raise HTTPException(
+                status_code=413, detail="Vehicle or plate crop exceeds 4 MB"
+            )
     else:
         # Keep compatibility with older clients that submit a single vehicle JPEG.
         raw_bytes = raw_body
         plate_bytes = b""
         if len(raw_bytes) > 4 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="OCR crop exceeds 4 MB")
-    queued = queue_high_res_ocr_crop(
+    future = _OCR_CROP_EXECUTOR.try_submit(
+        queue_high_res_ocr_crop,
         camera_id=camera_id,
         raw_jpeg_bytes=raw_bytes,
         raw_plate_jpeg_bytes=plate_bytes,
@@ -578,7 +634,10 @@ async def camera_high_resolution_ocr_crop(
         is_custom_source=str(source).lower() == "custom",
         observation_id=f"{camera_id}:{track_id}:{frame_id}",
     )
-    return {"queued": queued}
+    if future is None:
+        return {"queued": False, "busy": True}
+    return {"queued": await asyncio.wrap_future(future)}
+
 
 
 @app.api_route("/api/cameras/{camera_id}/video", methods=["GET", "HEAD"], tags=["Cameras"])
@@ -729,6 +788,15 @@ async def get_captured_vehicle_image(camera_id: str, filename: str, source: str 
 async def api_get_feeds_status():
     """Returns current pause/stop status across all camera feeds."""
     return get_feed_control_status()
+
+
+@app.get("/api/cameras/health", tags=["Cameras"])
+async def api_get_camera_stream_health():
+    """Returns frame-based health for streams already opened by the application."""
+    return {
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "cameras": get_camera_stream_health(),
+    }
 
 
 @app.post("/api/feeds/stop-all", tags=["Feed Controls"])
