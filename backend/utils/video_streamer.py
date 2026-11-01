@@ -103,7 +103,7 @@ _ANPR_QUALITY_ENABLED = (
     os.getenv("ANPR_QUALITY_ENABLED", "true").lower() not in {"0", "false", "off"}
 )
 _ANPR_TRACKERS = CameraTrackers(
-    track_threshold=float(os.getenv("ANPR_TRACK_THRESHOLD", "0.0")),
+    track_threshold=float(os.getenv("ANPR_TRACK_THRESHOLD", "0.28")),
     max_detections=_ANPR_MAX_DETECTIONS,
 )
 _ANPR_THERMAL = ThermalThrottle(
@@ -722,9 +722,23 @@ def sanitize_indian_plate(raw_text: str) -> str:
     elif cleaned.startswith(("GB", "UK")) and len(cleaned) > 7:
         cleaned = cleaned[2:]
 
-    # For universal plate detection, any clean alphanumeric string between 4 and 12 chars is accepted.
-    if 4 <= len(cleaned) <= 12:
-        return cleaned
+    # Apply format-aware corrections before accepting a generic international
+    # plate. This repairs common OCR swaps (for example, 6J2SAA43AS ->
+    # GJ25AA4345) without inventing text for unsupported formats.
+    indian_plate = _sanitize_single_indian_candidate(cleaned)
+    if indian_plate:
+        return indian_plate
+    uk_eu_plate = _sanitize_uk_eu_plate(cleaned)
+    if uk_eu_plate:
+        return uk_eu_plate
+
+    # Keep support for non-Indian/non-UK international plates when no known positional
+    # format applies, while rejecting 4-5 char grille/headlight noise (e.g. LI11, L7111).
+    if 6 <= len(cleaned) <= 11:
+        alpha_cnt = sum(1 for c in cleaned if c.isalpha())
+        digit_cnt = sum(1 for c in cleaned if c.isdigit())
+        if alpha_cnt >= 2 and digit_cnt >= 2:
+            return cleaned
 
     return ""
 
@@ -1050,14 +1064,23 @@ def _record_temporal_plate_vote(
     """
     if not candidate_plate:
         return "", 0.0
-    candidate_plate = normalize_plate_key(candidate_plate)
+    candidate_plate = sanitize_indian_plate(candidate_plate)
+    if not candidate_plate:
+        return "", 0.0
     if not (
         INDIAN_PLATE_REGEX.fullmatch(candidate_plate)
         or BHARAT_SERIES_REGEX.fullmatch(candidate_plate)
         or UK_EU_PLATE_REGEX.fullmatch(candidate_plate)
     ):
-        # Allow generic international plates if length is reasonable (4-12)
-        if not (2 <= len(candidate_plate) <= 14 and candidate_plate.isalnum()):
+        # Allow generic international plates only when 6-11 chars with >=2 letters and >=2 digits
+        alpha_cnt = sum(1 for c in candidate_plate if c.isalpha())
+        digit_cnt = sum(1 for c in candidate_plate if c.isdigit())
+        if not (
+            6 <= len(candidate_plate) <= 11
+            and candidate_plate.isalnum()
+            and alpha_cnt >= 2
+            and digit_cnt >= 2
+        ):
             return "", 0.0
     now_ts = time.time()
     obs_id = observation_id or f"{now_ts:.9f}"
@@ -1387,7 +1410,21 @@ def _build_sentinel_hls_url(camera_id: str) -> str:
 # ==============================================================================
 
 # Cloud calls may overlap; local CUDA calls share one lock and bounded admission.
-_OCR_EXECUTOR = BoundedExecutor(max_workers=2, max_queue=4, thread_name_prefix="PlateOCR")
+_OCR_EXECUTOR = BoundedExecutor(
+    max_workers=_anpr_int_setting("ANPR_OCR_WORKERS", 4, 1, 16),
+    max_queue=_anpr_int_setting("ANPR_OCR_QUEUE_SIZE", 32, 4, 128),
+    thread_name_prefix="PlateOCR",
+)
+# Disk writes must not hold up detection or frame delivery. The bounded queue admits
+# initial captures from all cameras without retaining unbounded crops.
+_CAPTURE_EXECUTOR = BoundedExecutor(
+    max_workers=_anpr_int_setting("ANPR_CAPTURE_WORKERS", 4, 1, 16),
+    max_queue=_anpr_int_setting("ANPR_CAPTURE_QUEUE_SIZE", 128, 30, 256),
+    thread_name_prefix="VehicleCapture",
+)
+_CAPTURE_ARCHIVE_LOCK = threading.Lock()
+_CAPTURE_ARCHIVE_PENDING: set[Tuple[str, int]] = set()
+_CAPTURE_ARCHIVE_LAST_SAVED: Dict[Tuple[str, int], float] = {}
 
 
 
@@ -1469,6 +1506,11 @@ class CameraCaptureWorker:
         self.pts_ms: int = 0
         self.source_label: str = "LIVE FEED"
         self.active_consumers: int = 0
+        self.raw_consumers: int = 0
+        self.output_width = _anpr_int_setting("STREAM_OUTPUT_WIDTH", 1280, 640, 1920)
+        self.output_height = _anpr_int_setting("STREAM_OUTPUT_HEIGHT", 720, 360, 1080)
+        self.output_jpeg_quality = _anpr_int_setting("STREAM_OUTPUT_JPEG_QUALITY", 88, 50, 100)
+        self.output_fps = _anpr_float_setting("STREAM_OUTPUT_FPS", 30.0, 5.0, 60.0)
         self.last_consumer_time: float = time.time()
         self.started_at: float = time.time()
         self.last_frame_at: Optional[float] = None
@@ -1487,14 +1529,18 @@ class CameraCaptureWorker:
         self.cap_thread = threading.Thread(target=self._capture_loop, daemon=True, name=f"Cap-{camera_id}")
         self.cap_thread.start()
 
-    def add_consumer(self):
+    def add_consumer(self, overlay: bool = True):
         with self.lock:
             self.active_consumers += 1
+            if not overlay:
+                self.raw_consumers += 1
             self.last_consumer_time = time.time()
 
-    def remove_consumer(self):
+    def remove_consumer(self, overlay: bool = True):
         with self.lock:
             self.active_consumers = max(0, self.active_consumers - 1)
+            if not overlay:
+                self.raw_consumers = max(0, self.raw_consumers - 1)
             self.last_consumer_time = time.time()
 
     def get_jpeg(self, overlay: bool = True) -> Optional[bytes]:
@@ -1515,19 +1561,23 @@ class CameraCaptureWorker:
         if frame.shape[0] * frame.shape[1] > 3840 * 2160:
             return
         packet = (frame.copy(), is_live, self.source_generation)
-        lossless = not is_live and os.getenv(
-            "ANPR_FILE_BACKPRESSURE", "true"
-        ).lower() not in {"0", "false", "off", "no"}
-        while self.running and not is_camera_paused(self.camera_id):
-            try:
-                self.inference_frames.put(packet, timeout=0.1 if lossless else 0)
-                return
-            except queue.Full:
-                if not lossless:
-                    try:
-                        self.inference_frames.get_nowait()
-                    except queue.Empty:
-                        pass
+        try:
+            self.inference_frames.put_nowait(packet)
+            return
+        except queue.Full:
+            pass
+
+        # Inference may be slower than an uploaded video or 30 concurrent
+        # cameras. Replace stale work rather than blocking the capture thread;
+        # blocking here freezes the MJPEG stream on old still frames.
+        try:
+            self.inference_frames.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self.inference_frames.put_nowait(packet)
+        except queue.Full:
+            pass
 
     def _inference_loop(self):
         generation = None
@@ -1668,12 +1718,14 @@ class CameraCaptureWorker:
         try:
             import cv2
             self.last_external_frame_ts = time.time()
-            target_w, target_h = 1920, 1080
+            target_w, target_h = self.output_width, self.output_height
             if frame.shape[1] != target_w or frame.shape[0] != target_h:
                 resized = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
             else:
                 resized = frame
-            _, raw_jpg = cv2.imencode(".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            _, raw_jpg = cv2.imencode(
+                ".jpg", resized, [int(cv2.IMWRITE_JPEG_QUALITY), self.output_jpeg_quality]
+            )
             with self.lock:
                 self.latest_raw_frame = resized
                 self.latest_raw_jpeg = raw_jpg.tobytes() if raw_jpg is not None else self.latest_raw_jpeg
@@ -1692,7 +1744,7 @@ class CameraCaptureWorker:
         import cv2
         cap = None
         is_live = False
-        target_w, target_h = 1920, 1080
+        target_w, target_h = self.output_width, self.output_height
         frame_idx = 0
 
         # Fast C++ background subtractor for instant 0-delay moving vehicle bounding boxes
@@ -1777,6 +1829,7 @@ class CameraCaptureWorker:
                 # Use strictly real YOLOv8 tracks (zero synthetic/MOG2 contour boxes)
                 with self.lock:
                     current_tracks = list(self.yolo_tracks)
+                    raw_requested = self.raw_consumers > 0
 
                 # Render Tactical HUD onto frame copy (0.3ms)
                 overlay_render = frame.copy()
@@ -1847,31 +1900,46 @@ class CameraCaptureWorker:
 
                 cv2.rectangle(overlay_render, (0, target_h - 20), (target_w, target_h), (10, 14, 22), -1)
                 cv2.line(overlay_render, (0, target_h - 20), (target_w, target_h - 20), (40, 50, 70), 1)
-                status_line = f"LIVE 60 FPS • REAL-TIME AI TRACKING • {len(current_tracks)} VEHICLES"
+                status_line = (
+                    f"LIVE {int(round(self.output_fps))} FPS • REAL-TIME AI TRACKING • "
+                    f"{len(current_tracks)} VEHICLES"
+                )
                 cv2.putText(overlay_render, status_line, (8, target_h - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 255, 120), 1)
 
-                # High-clarity JPEG encode (1920x1080 @ quality 95 for crisp plate legibility)
-                _, overlay_jpg = cv2.imencode(".jpg", overlay_render, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-                _, raw_jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                # Encode the overlay once per frame. The raw JPEG is generated
+                # only while a raw-stream client is connected, avoiding a second
+                # full-resolution encode on the normal live-feed path.
+                _, overlay_jpg = cv2.imencode(
+                    ".jpg",
+                    overlay_render,
+                    [int(cv2.IMWRITE_JPEG_QUALITY), self.output_jpeg_quality],
+                )
+                raw_jpg = None
+                if raw_requested:
+                    _, raw_jpg = cv2.imencode(
+                        ".jpg",
+                        frame,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), self.output_jpeg_quality],
+                    )
 
                 with self.lock:
                     self.latest_raw_frame = frame
                     self.pts_ms = pts
                     self.current_tracks = current_tracks
                     self.latest_overlay_jpeg = overlay_jpg.tobytes() if overlay_jpg is not None else None
-                    self.latest_raw_jpeg = raw_jpg.tobytes() if raw_jpg is not None else None
+                    if raw_jpg is not None:
+                        self.latest_raw_jpeg = raw_jpg.tobytes()
                     self.last_frame_at = time.time()
                     self.last_frame_is_live = bool(is_live)
                     self.frame_seq += 1
 
-                # For live streams, process as fast as possible to drain the buffer (30-60 FPS)
-                # For offline video files, play at the exact native framerate so the frontend doesn't miss frames!
+                # Keep live MJPEG output at a bounded cadence; attempting to
+                # JPEG-encode 1080p frames at 60 FPS causes queueing and latency.
                 elapsed = time.perf_counter() - t_frame_start
-                if not is_live:
-                    target_delay = 1.0 / getattr(self, "video_fps", 30.0)
-                    sleep_s = max(0.001, target_delay - elapsed)
-                else:
-                    sleep_s = max(0.001, 0.016 - elapsed)
+                target_delay = 1.0 / (
+                    getattr(self, "video_fps", 30.0) if not is_live else self.output_fps
+                )
+                sleep_s = max(0.001, target_delay - elapsed)
                 time.sleep(sleep_s)
 
             except Exception as e:
@@ -2022,6 +2090,7 @@ class CameraStreamHub:
                     continue
                 with w.lock:
                     w.active_consumers = 0
+                    w.raw_consumers = 0
                     w.yolo_tracks = []
                     w.current_tracks = []
 
@@ -2048,6 +2117,7 @@ def set_camera_pause_state(camera_id: Optional[str] = None, paused: bool = True)
         if w is not None:
             with w.lock:
                 w.active_consumers = 0
+                w.raw_consumers = 0
                 w.yolo_tracks = []
                 w.current_tracks = []
         logger.info(f"⏸ Camera [{clean_cam}] paused — frame capture & OCR halted immediately.")
@@ -2155,7 +2225,7 @@ async def generate_camera_mjpeg(
 
     hub = get_camera_stream_hub()
     worker = hub.get_worker(camera_id, camera_name, stream_url)
-    worker.add_consumer()
+    worker.add_consumer(overlay=not no_overlay)
 
     last_seq = -1
     try:
@@ -2173,7 +2243,7 @@ async def generate_camera_mjpeg(
     except asyncio.CancelledError:
         pass
     finally:
-        worker.remove_consumer()
+        worker.remove_consumer(overlay=not no_overlay)
 
 
 # REMOVED: run_grid_inference_loop() — no-op stub sleeping 3600s; does zero work.
@@ -2581,10 +2651,14 @@ def _save_vehicle_capture_to_camera_folder(
         sharpness = compute_image_sharpness(veh_crop)
         now_ts = time.time()
         conf_pct = int(round(conf * 100))
+        vh_px, vw_px = veh_crop.shape[:2]
+        crop_area_bonus = min(550.0, (vw_px * vh_px) / 140.0)
 
-        def _calc_shot_quality(c_pct: int, p_str: str, shrp: float) -> float:
+        def _calc_shot_quality(
+            c_pct: int, p_str: str, shrp: float, area_bonus: float = 0.0
+        ) -> float:
             std_bonus = 300.0 if (p_str and (INDIAN_PLATE_REGEX.match(p_str) or UK_EU_PLATE_REGEX.match(p_str))) else 0.0
-            return (c_pct * 22.0) + (len(p_str or "") * 160.0) + std_bonus + min(float(shrp), 2500.0) * 0.12
+            return (c_pct * 22.0) + (len(p_str or "") * 160.0) + std_bonus + min(float(shrp), 2500.0) * 0.12 + area_bonus
 
         clean_cls = re.sub(r"[^A-Z0-9]", "", display_style.upper())[:12] or "VEHICLE"
         threat_tag = "_THREAT" if is_threat else ""
@@ -2661,11 +2735,23 @@ def _save_vehicle_capture_to_camera_folder(
             if existing_trk is not None:
                 prev_plate = existing_trk.get("plate") or disk_best_plate
                 prev_conf = existing_trk.get("conf_pct", disk_best_conf)
-                # CRITICAL: If this vehicle ALREADY has a verified complete plate capture on disk, DO NOT delete or overwrite it!
+                # CRITICAL: If this vehicle ALREADY has a verified complete plate capture on disk,
+                # only upgrade it if the new frame also has a valid complete plate AND significantly
+                # larger/better full-vehicle crop quality!
                 if prev_plate and _is_valid_complete_plate(prev_plate):
-                    if existing_trk.get("filepath") and os.path.exists(existing_trk["filepath"]):
-                        return
-                    decoded_plate = prev_plate
+                    if existing_trk.get("filepath"):
+                        prev_q = existing_trk.get("quality_score", 0.0)
+                        cand_q = _calc_shot_quality(
+                            conf_pct, decoded_plate or prev_plate, sharpness, crop_area_bonus
+                        )
+                        if not (
+                            decoded_plate
+                            and _is_valid_complete_plate(decoded_plate)
+                            and cand_q > prev_q + 60.0
+                        ):
+                            return
+                    if not (decoded_plate and _is_valid_complete_plate(decoded_plate)):
+                        decoded_plate = prev_plate
             else:
                 prev_plate = disk_best_plate
                 prev_conf = disk_best_conf
@@ -2676,15 +2762,19 @@ def _save_vehicle_capture_to_camera_folder(
 
             if prev_plate and not decoded_plate:
                 decoded_plate = prev_plate
-            elif prev_plate and decoded_plate:
-                if _is_valid_complete_plate(prev_plate) and not is_threat:
+            elif prev_plate and decoded_plate and prev_plate != decoded_plate:
+                if _is_valid_complete_plate(decoded_plate) and existing_trk is not None and crop_area_bonus > existing_trk.get("area_bonus", 0.0) + 40.0:
+                    pass
+                elif _is_valid_complete_plate(prev_plate) and not is_threat:
                     decoded_plate = prev_plate
                 elif len(prev_plate) in (9, 10) and INDIAN_PLATE_REGEX.match(prev_plate) and len(decoded_plate) < len(prev_plate):
                     decoded_plate = prev_plate
                 elif len(prev_plate) >= len(decoded_plate):
                     decoded_plate = prev_plate
 
-            new_quality = _calc_shot_quality(conf_pct, decoded_plate, sharpness)
+            new_quality = _calc_shot_quality(
+                conf_pct, decoded_plate, sharpness, crop_area_bonus
+            )
 
             # If on-disk file for this vehicle is already better or equal quality, DO NOT save another file!
             if disk_best_quality >= 0 and new_quality <= disk_best_quality + 6.0:
@@ -2714,6 +2804,7 @@ def _save_vehicle_capture_to_camera_folder(
                 existing_trk["sharpness"] = max(sharpness, existing_trk.get("sharpness", 0))
                 existing_trk["conf_pct"] = max(conf_pct, existing_trk.get("conf_pct", 0))
                 existing_trk["quality_score"] = new_quality
+                existing_trk["area_bonus"] = max(crop_area_bonus, existing_trk.get("area_bonus", 0.0))
                 existing_trk["filepath"] = full_out
                 existing_trk["plate_crop_filepath"] = full_p_crop_out
                 if track_id is not None:
@@ -2728,6 +2819,7 @@ def _save_vehicle_capture_to_camera_folder(
                     "sharpness": sharpness,
                     "conf_pct": conf_pct,
                     "quality_score": new_quality,
+                    "area_bonus": crop_area_bonus,
                     "plate": decoded_plate,
                     "track_id": track_id,
                     "filepath": full_out,
@@ -2849,49 +2941,54 @@ def _save_vehicle_capture_to_camera_folder(
         if is_camera_paused(camera_id):
             return
 
-        cv2.imwrite(full_out, canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 96])
+        with _CAPTURE_LOCK:
+            if existing_trk is not None and existing_trk.get("filepath") != full_out:
+                return
+            cv2.imwrite(full_out, canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 96])
 
-        # Keep cloud-derived details beside the forensic image so the 30-camera
-        # capture browser can display them after a server restart.
-        try:
-            sidecar = {
-                "vehicle_brand": vehicle_brand,
-                "vehicle_model": vehicle_model_name,
-                "plate_country": plate_country,
-                "vehicle_type": _clean_vision_label(metadata.get("vehicle_type")) or display_style,
-                "plate_number": decoded_plate,
-                "reader": "cloud" if metadata else "local",
-            }
-            with open(f"{full_out}.json", "w", encoding="utf-8") as metadata_file:
-                json.dump(sidecar, metadata_file, ensure_ascii=False)
-        except Exception:
-            pass
-
-        # Also save standalone 4x true-color Lanczos4 license plate crop inside <camera_folder>/plate_crops/ when decoded
-        if full_p_crop_out and color_plate_4x is not None and color_plate_4x.size > 0:
+            # Keep cloud-derived details beside the forensic image so the 30-camera
+            # capture browser can display them after a server restart.
             try:
-                os.makedirs(os.path.dirname(full_p_crop_out), exist_ok=True)
-                cv2.imwrite(
-                    full_p_crop_out,
-                    color_plate_4x,
-                    [int(cv2.IMWRITE_JPEG_QUALITY), 96],
-                )
+                sidecar = {
+                    "vehicle_brand": vehicle_brand,
+                    "vehicle_model": vehicle_model_name,
+                    "plate_country": plate_country,
+                    "vehicle_type": _clean_vision_label(metadata.get("vehicle_type")) or display_style,
+                    "plate_number": decoded_plate,
+                    "reader": "cloud" if metadata else "local",
+                }
+                with open(f"{full_out}.json", "w", encoding="utf-8") as metadata_file:
+                    json.dump(sidecar, metadata_file, ensure_ascii=False)
             except Exception:
                 pass
 
-        # Remove all older/lower-quality duplicate files for this same vehicle on disk
-        for old_f in set(stale_disk_files):
-            if old_f and old_f != full_out and os.path.exists(old_f):
+            # Also save standalone 4x true-color Lanczos4 license plate crop inside <camera_folder>/plate_crops/ when decoded
+            if full_p_crop_out and color_plate_4x is not None and color_plate_4x.size > 0:
                 try:
-                    os.remove(old_f)
+                    os.makedirs(os.path.dirname(full_p_crop_out), exist_ok=True)
+                    cv2.imwrite(
+                        full_p_crop_out,
+                        color_plate_4x,
+                        [int(cv2.IMWRITE_JPEG_QUALITY), 96],
+                    )
                 except Exception:
                     pass
-        for old_c in set(stale_crop_files):
-            if old_c and old_c != full_p_crop_out and os.path.exists(old_c):
-                try:
-                    os.remove(old_c)
-                except Exception:
-                    pass
+
+            # Remove all older/lower-quality duplicate files for this same vehicle on disk
+            for old_f in set(stale_disk_files):
+                if old_f and old_f != full_out:
+                    for path_to_rm in (old_f, f"{old_f}.json"):
+                        if os.path.exists(path_to_rm):
+                            try:
+                                os.remove(path_to_rm)
+                            except Exception:
+                                pass
+            for old_c in set(stale_crop_files):
+                if old_c and old_c != full_p_crop_out and os.path.exists(old_c):
+                    try:
+                        os.remove(old_c)
+                    except Exception:
+                        pass
 
         # Keep at most 150 recent captures per camera folder (throttled to once every 25 saves to avoid Docker 9P stat overhead)
         _SAVE_COUNTER[tracker_key] = _SAVE_COUNTER.get(tracker_key, 0) + 1
@@ -3419,16 +3516,34 @@ def _extract_plate_via_local_ai_ensemble(
                     continue
                 if not math.isfinite(score) or not 0.0 <= score <= 1.0:
                     continue
+                # If FastPlateOCR hit its 9-slot limit on an Indian state plate,
+                # recover the full 10-character HSRP string before sanitizing.
+                if len(text) == 9 and text[:2] in INDIAN_NON_UK_PREFIXES:
+                    recovered_10 = _recover_10char_indian_hsrp(ocr_crop, fast, rapid)
+                    if recovered_10:
+                        text = recovered_10
+                sanitized_text = sanitize_indian_plate(text)
+                if not sanitized_text:
+                    continue
+                is_std_format = bool(
+                    INDIAN_PLATE_REGEX.fullmatch(sanitized_text)
+                    or BHARAT_SERIES_REGEX.fullmatch(sanitized_text)
+                    or UK_EU_PLATE_REGEX.fullmatch(sanitized_text)
+                )
                 voted, confidence = _record_temporal_plate_vote(
                     camera_id,
                     norm_cx,
                     norm_cy,
-                    text,
+                    sanitized_text,
                     score,
                     observation_id,
                     track_id,
                     allow_single=(
-                        allow_high_confidence_single and score >= single_confidence
+                        allow_high_confidence_single
+                        and (
+                            score >= single_confidence
+                            or (is_std_format and score >= max(0.55, single_confidence - 0.12))
+                        )
                     ),
                 )
                 if voted:
@@ -4292,6 +4407,10 @@ def queue_high_res_ocr_crop(
     is_custom_source: bool = False,
     observation_id: str = "",
     raw_plate_jpeg_bytes: bytes = b"",
+    norm_x1: float | None = None,
+    norm_y1: float | None = None,
+    norm_x2: float | None = None,
+    norm_y2: float | None = None,
 ) -> bool:
     """Admit a bounded, track-aligned best crop without scheduling duplicate OCR."""
     if not raw_jpeg_bytes or is_camera_paused(camera_id):
@@ -4308,6 +4427,7 @@ def queue_high_res_ocr_crop(
         )
         if plate_crop is not None and plate_crop.nbytes > 8 * 1024 * 1024:
             return False
+    track_id = int(track_id)
     metadata = {
         "vehicle_type": vehicle_type,
         "display_style": display_style,
@@ -4318,7 +4438,24 @@ def queue_high_res_ocr_crop(
         "pause_epoch": _PAUSE_EPOCH,
         "cam_pause_epoch": _CAMERA_PAUSE_EPOCHS.get(camera_id, 0),
     }
-    track_id = int(track_id)
+    if (
+        norm_x1 is not None
+        and norm_y1 is not None
+        and norm_x2 is not None
+        and norm_y2 is not None
+    ):
+        metadata["x1"] = float(norm_x1)
+        metadata["y1"] = float(norm_y1)
+        metadata["x2"] = float(norm_x2)
+        metadata["y2"] = float(norm_y2)
+    else:
+        with _SORT_LOCK:
+            trk_row = _CAMERA_SORT_TRACKERS.get(camera_id, {}).get(track_id)
+            if trk_row and "x1" in trk_row:
+                metadata["x1"] = float(trk_row["x1"])
+                metadata["y1"] = float(trk_row["y1"])
+                metadata["x2"] = float(trk_row["x2"])
+                metadata["y2"] = float(trk_row["y2"])
     if not _anpr_request_valid(camera_id, metadata):
         return False
     # "all" is an explicit storage-heavy mode; the default saves only crops
@@ -4383,7 +4520,7 @@ def _get_anpr_coordinator():
                 final_confidence=_anpr_float_setting(
                     "ANPR_OCR_FINAL_CONFIDENCE", 0.8, 0.0, 1.0
                 ),
-                max_attempts=_anpr_int_setting("ANPR_OCR_MAX_ATTEMPTS", 5, 1, 5),
+                max_attempts=_anpr_int_setting("ANPR_OCR_MAX_ATTEMPTS", 8, 1, 10),
                 retry_gap_seconds=_anpr_float_setting(
                     "ANPR_OCR_RETRY_GAP_SECONDS", 0.5, 0.1, 10.0
                 ),
@@ -4411,7 +4548,9 @@ def _anpr_request_valid(camera_id: str, metadata: dict) -> bool:
 
 def _anpr_capture_policy(is_custom_source: bool = False) -> str:
     setting = "ANPR_CUSTOM_CAPTURE_POLICY" if is_custom_source else "ANPR_CAPTURE_POLICY"
-    default = "all" if is_custom_source else "localized"
+    # Live cameras need a forensic vehicle frame even when plate localization
+    # or OCR fails, otherwise visible traffic produces an empty Captures view.
+    default = "all"
     policy = os.getenv(setting, default).strip().lower()
     return policy if policy in {"localized", "read", "all"} else default
 
@@ -4424,7 +4563,9 @@ def _anpr_vehicle_in_center_roi(center_x: float) -> bool:
     if not math.isfinite(center_x):
         return False
     center = _anpr_float_setting("ANPR_CENTER_ROI_CENTER", 0.5, 0.0, 1.0)
-    width = _anpr_float_setting("ANPR_CENTER_ROI_WIDTH", 0.20, 0.05, 1.0)
+    # Process every lane by default. Operators may still narrow this to a
+    # trigger lane through ANPR_CENTER_ROI_WIDTH when throughput is constrained.
+    width = _anpr_float_setting("ANPR_CENTER_ROI_WIDTH", 1.0, 0.05, 1.0)
     return center - width / 2 <= center_x <= center + width / 2
 
 
@@ -4466,6 +4607,54 @@ def _save_anpr_capture(job: dict, plate_crop: np.ndarray | None, decoded_plate: 
         track_id=job["track_id"],
         vision_metadata=vision_metadata,
     )
+
+
+def _archive_detected_vehicle(
+    camera_id: str,
+    track_id: int,
+    crop: np.ndarray,
+    metadata: dict,
+) -> None:
+    """Queue the first evidence frame for a track without delaying inference."""
+    if _anpr_capture_policy(metadata.get("is_custom_source", False)) != "all":
+        return
+
+    key = (camera_id, int(track_id))
+    now = time.monotonic()
+    with _CAPTURE_ARCHIVE_LOCK:
+        last_saved = _CAPTURE_ARCHIVE_LAST_SAVED.get(key, 0.0)
+        if key in _CAPTURE_ARCHIVE_PENDING or now - last_saved < CAPTURE_DEDUP_SEC:
+            return
+        _CAPTURE_ARCHIVE_PENDING.add(key)
+        if len(_CAPTURE_ARCHIVE_LAST_SAVED) > 2048:
+            cutoff = now - CAPTURE_DEDUP_SEC
+            stale_keys = [
+                saved_key
+                for saved_key, saved_at in _CAPTURE_ARCHIVE_LAST_SAVED.items()
+                if saved_at < cutoff
+            ]
+            for stale_key in stale_keys:
+                _CAPTURE_ARCHIVE_LAST_SAVED.pop(stale_key, None)
+
+    job = {
+        "camera_id": camera_id,
+        "track_id": int(track_id),
+        "crop": crop.copy(),
+        "metadata": dict(metadata),
+    }
+
+    def archive() -> None:
+        try:
+            if _anpr_request_valid(camera_id, job["metadata"]):
+                _save_anpr_capture(job, None)
+        finally:
+            with _CAPTURE_ARCHIVE_LOCK:
+                _CAPTURE_ARCHIVE_PENDING.discard(key)
+                _CAPTURE_ARCHIVE_LAST_SAVED[key] = time.monotonic()
+
+    if _CAPTURE_EXECUTOR.try_submit(archive) is None:
+        with _CAPTURE_ARCHIVE_LOCK:
+            _CAPTURE_ARCHIVE_PENDING.discard(key)
 
 
 def _rank_anpr_candidates(
@@ -4705,8 +4894,22 @@ def _recognize_anpr_read(job: dict) -> dict:
                 )
             else:
                 plate_crop = local_crop
+    # Do not wait for five stable tracker observations before upgrading the
+    # forensic card with a successfully read plate. In `all` mode the initial
+    # vehicle-only image has already been saved above; this writes its plate
+    # upgrade immediately, including for short flybys.
+    if candidate:
+        _lock_plate_to_camera_track(
+            camera_id,
+            metadata.get("cx", 0.5),
+            metadata.get("cy", 0.5),
+            candidate,
+            confidence,
+            bool(is_plate_threat(candidate)),
+            track_id,
+        )
     if candidate and (
-        capture_policy == "read"
+        capture_policy in {"all", "read"}
         or (capture_policy == "localized" and localized_capture is None)
     ):
         _save_anpr_capture(
@@ -4864,6 +5067,7 @@ def shutdown_anpr() -> None:
         _ANPR_COORDINATOR.shutdown(wait=True)
     _ANPR_THERMAL.stop()
     _OCR_EXECUTOR.shutdown(wait=True, cancel_futures=True)
+    _CAPTURE_EXECUTOR.shutdown(wait=True, cancel_futures=True)
     hub = CameraStreamHub._instance
     if hub is not None:
         for worker in list(hub.workers.values()):
@@ -4954,15 +5158,51 @@ def _detect_anpr_frame(
                 style_key, style, color = classify_vehicle_perspective(
                     track["class_id"], x2 - x1, y2 - y1, y2, w, h
                 )
-                cx, cy = (x1 + x2) / (2 * w), (y1 + y2) / (2 * h)
+                raw_x1, raw_y1, raw_x2, raw_y2 = x1 / w, y1 / h, x2 / w, y2 / h
+                raw_cx, raw_cy = (raw_x1 + raw_x2) * 0.5, (raw_y1 + raw_y2) * 0.5
+                raw_bw, raw_bh = max(1e-4, raw_x2 - raw_x1), max(1e-4, raw_y2 - raw_y1)
                 prior = cam_map.get(tid, {})
+                now_ts_trk = time.time()
+                if prior and "x1" in prior and (now_ts_trk - prior.get("last_ts", 0.0)) < 1.0:
+                    prev_cx, prev_cy = prior.get("cx", raw_cx), prior.get("cy", raw_cy)
+                    prev_bw = max(1e-4, prior["x2"] - prior["x1"])
+                    prev_bh = max(1e-4, prior["y2"] - prior["y1"])
+                    disp = math.hypot(raw_cx - prev_cx, raw_cy - prev_cy)
+                    # Velocity-adaptive center smoothing: eliminates micro-jitter on slow/idling
+                    # vehicles while keeping zero lag on fast-moving vehicles.
+                    if disp < 0.0035:
+                        alpha_pos = 0.45
+                    elif disp < 0.012:
+                        alpha_pos = 0.65 + 0.35 * ((disp - 0.0035) / 0.0085)
+                    else:
+                        alpha_pos = 1.0
+                    cx = prev_cx + alpha_pos * (raw_cx - prev_cx)
+                    cy = prev_cy + alpha_pos * (raw_cy - prev_cy)
+                    # Dimension smoothing to suppress 2-4px YOLO width/height shimmer
+                    rel_scale_change = max(
+                        abs(raw_bw - prev_bw) / prev_bw,
+                        abs(raw_bh - prev_bh) / prev_bh,
+                    )
+                    if rel_scale_change > 0.22:
+                        sbw, sbh = raw_bw, raw_bh
+                    else:
+                        alpha_size = 0.42 if disp < 0.008 else 0.72
+                        sbw = prev_bw + alpha_size * (raw_bw - prev_bw)
+                        sbh = prev_bh + alpha_size * (raw_bh - prev_bh)
+                    sx1 = max(0.0, cx - sbw * 0.5)
+                    sy1 = max(0.0, cy - sbh * 0.5)
+                    sx2 = min(1.0, cx + sbw * 0.5)
+                    sy2 = min(1.0, cy + sbh * 0.5)
+                else:
+                    cx, cy = raw_cx, raw_cy
+                    sx1, sy1, sx2, sy2 = raw_x1, raw_y1, raw_x2, raw_y2
                 vx, vy = cx - prior.get("cx", cx), cy - prior.get("cy", cy)
                 row = {
                     "track_id": tid,
-                    "x1": x1 / w,
-                    "y1": y1 / h,
-                    "x2": x2 / w,
-                    "y2": y2 / h,
+                    "x1": sx1,
+                    "y1": sy1,
+                    "x2": sx2,
+                    "y2": sy2,
                     "cx": cx,
                     "cy": cy,
                     "vx": vx,
@@ -4975,7 +5215,7 @@ def _detect_anpr_frame(
                     "best_score": prior.get("best_score", 0.0),
                     "is_threat": prior.get("is_threat", False),
                     "hits": track["consecutive"],
-                    "last_ts": time.time(),
+                    "last_ts": now_ts_trk,
                 }
                 cam_map[tid] = row
                 record = {
@@ -4988,16 +5228,20 @@ def _detect_anpr_frame(
                     "display_style": style,
                     "cx": cx,
                     "cy": cy,
+                    "x1": raw_x1,
+                    "y1": raw_y1,
+                    "x2": raw_x2,
+                    "y2": raw_y2,
                     "is_custom_source": is_custom_source,
                 }
                 records.append(record)
                 tracks.append(
                     {
                         "track_id": tid,
-                        "x1": round(x1 / w, 4),
-                        "y1": round(y1 / h, 4),
-                        "x2": round(x2 / w, 4),
-                        "y2": round(y2 / h, 4),
+                        "x1": round(sx1, 4),
+                        "y1": round(sy1, 4),
+                        "x2": round(sx2, 4),
+                        "y2": round(sy2, 4),
                         "cx": cx,
                         "cy": cy,
                         "vx": vx,
@@ -5030,12 +5274,73 @@ def _detect_anpr_frame(
                         crops.append((tid, frame[iy1:iy2, ix1:ix2], record))
             for tid in lost:
                 cam_map.pop(tid, None)
+
+            # ByteTrack keeps recently missed identities in its loss buffer, but
+            # returns only detector-observed boxes. Render the last confirmed box
+            # briefly so a one-frame detection miss does not flicker the vehicle
+            # out of the live feed. Buffered rows never enter OCR admission.
+            active_ids = set()
+            active_ids_for_camera = getattr(_ANPR_TRACKERS, "active_ids", None)
+            if active_ids_for_camera is not None:
+                active_ids = active_ids_for_camera(camera_id)
+            display_grace = _anpr_float_setting(
+                "ANPR_TRACK_DISPLAY_GRACE_SECONDS", 0.45, 0.05, 2.0
+            )
+            visible_ids = {track["track_id"] for track in tracks}
+            display_now = time.time()
+            for tid, row in cam_map.items():
+                if (
+                    tid in visible_ids
+                    or tid not in active_ids
+                    or display_now - row.get("last_ts", 0.0) > display_grace
+                    or row.get("hits", 2) < 2
+                    or row["y2"] >= 0.93
+                    or row["x1"] <= 0.015
+                    or row["x2"] >= 0.985
+                    or row["y1"] <= 0.015
+                ):
+                    continue
+                tracks.append(
+                    {
+                        "track_id": tid,
+                        "x1": round(row["x1"], 4),
+                        "y1": round(row["y1"], 4),
+                        "x2": round(row["x2"], 4),
+                        "y2": round(row["y2"], 4),
+                        "cx": row["cx"],
+                        "cy": row["cy"],
+                        "vx": row.get("vx", 0.0),
+                        "vy": row.get("vy", 0.0),
+                        "motion_speed": math.hypot(
+                            row.get("vx", 0.0), row.get("vy", 0.0)
+                        ),
+                        "motion_stable": False,
+                        "tentative": False,
+                        "style": row["style"],
+                        "vehicle_type": row["vehicle_type"],
+                        "color": row["color"],
+                        "conf": int(round(row["conf"] * 100)),
+                        "plate_text": row.get("best_plate", ""),
+                        "plate_bbox": None,
+                        "is_threat": row.get("is_threat", False),
+                        "area": int(
+                            (row["x2"] - row["x1"])
+                            * (row["y2"] - row["y1"])
+                            * w
+                            * h
+                        ),
+                    }
+                )
         coordinator = _get_anpr_coordinator()
         coordinator.observe(camera_id, records, lost)
         # Rotate admission priority so a busy scene does not always favor the same cars.
         if crops:
             offset = int(now * 10) % len(crops)
             for tid, crop, record in crops[offset:] + crops[:offset]:
+                # Preserve a vehicle evidence frame even if OCR admission is
+                # saturated or recognition fails. Archiving is asynchronous so
+                # this never holds up the live stream or subsequent cameras.
+                _archive_detected_vehicle(camera_id, tid, crop, record)
                 coordinator.submit(
                     camera_id,
                     tid,
@@ -5051,13 +5356,15 @@ def _detect_anpr_frame(
         worker = hub.workers.get(camera_id) if hub is not None else None
         if worker is not None:
             with worker.lock:
+                display_width = getattr(worker, "output_width", 1920)
+                display_height = getattr(worker, "output_height", 1080)
                 worker.yolo_tracks = [
                     {
                         "bbox": (
-                            int(t["x1"] * 1920),
-                            int(t["y1"] * 1080),
-                            int(t["x2"] * 1920),
-                            int(t["y2"] * 1080),
+                            int(t["x1"] * display_width),
+                            int(t["y1"] * display_height),
+                            int(t["x2"] * display_width),
+                            int(t["y2"] * display_height),
                         ),
                         "cls_name": t["style"],
                         "conf": t["conf"],

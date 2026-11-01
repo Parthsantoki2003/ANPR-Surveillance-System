@@ -54,8 +54,8 @@ def _arrays(value, found):
             _arrays(item, found)
 
 
-def _quality(crop):
-    """Native-resolution Laplacian variance; cap area credit to discourage upscaling."""
+def _quality(crop, metadata: dict | None = None):
+    """Native-resolution Laplacian variance combined with full-vehicle framing and scale readiness."""
     gray = crop.astype(np.float32)
     if gray.ndim == 3:
         gray = gray.mean(axis=2)
@@ -69,7 +69,46 @@ def _quality(crop):
         - 4 * gray[1:-1, 1:-1]
     )
     sharpness = float(lap.var())
-    return sharpness * min(1.0, gray.size / 6400), sharpness
+    area_factor = min(1.0, gray.size / 6400)
+    if not metadata or not any(
+        k in metadata for k in ("x1", "y1", "x2", "y2", "has_localized_plate", "plate_conf")
+    ):
+        return sharpness * area_factor, sharpness
+
+    # Full-vehicle framing & sweet-spot scale readiness:
+    # 1. Penalize vehicles clipped by the frame edge so half-cut vehicles never beat full captures.
+    x1 = float(metadata.get("x1", 0.1))
+    y1 = float(metadata.get("y1", 0.1))
+    x2 = float(metadata.get("x2", 0.9))
+    y2 = float(metadata.get("y2", 0.8))
+    edge_penalty = 1.0
+    if x1 <= 0.008 or y1 <= 0.008 or x2 >= 0.992 or y2 >= 0.988:
+        edge_penalty = 0.35
+    elif y2 >= 0.968:
+        edge_penalty = 0.65
+
+    # 2. Reward larger vehicle/plate resolution in the sweet-spot zone (y2 in 0.52..0.96)
+    box_area_ratio = max(0.008, (x2 - x1) * (y2 - y1))
+    scale_bonus = min(4.2, max(0.45, (box_area_ratio / 0.022) ** 0.72))
+    sweet_spot_bonus = 1.40 if 0.50 <= y2 <= 0.96 else 0.80
+
+    # 3. Strongly reward candidates that have a real detector-localized plate box
+    plate_conf = float(metadata.get("plate_conf", 0.0) or 0.0)
+    has_plate = bool(metadata.get("has_localized_plate")) or plate_conf > 0.0
+    plate_bonus = (2.6 + plate_conf * 1.8) if has_plate else 1.0
+
+    # Cap raw sharpness contribution so distant high-frequency asphalt/grille noise
+    # cannot lock out a larger, well-framed close-up vehicle capture.
+    effective_sharpness = min(sharpness, 380.0) + max(0.0, sharpness - 380.0) * 0.12
+    readiness_quality = (
+        effective_sharpness
+        * area_factor
+        * edge_penalty
+        * scale_bonus
+        * sweet_spot_bonus
+        * plate_bonus
+    )
+    return readiness_quality, effective_sharpness * scale_bonus * edge_penalty
 
 
 class ReadCoordinator:
@@ -207,18 +246,37 @@ class ReadCoordinator:
             )
             if self._bytes(replaced=track) + required > self.max_crop_bytes:
                 return False
-            score_crop = plate_crop if plate_crop is not None else crop
-            quality, sharpness = _quality(score_crop)
+            merged_meta = {**track.metadata, **metadata}
+            use_vehicle_crop_score = (
+                "x1" in merged_meta and not merged_meta.get("has_localized_plate")
+            )
+            score_crop = (
+                crop
+                if (use_vehicle_crop_score or plate_crop is None)
+                else plate_crop
+            )
+            quality, sharpness = _quality(score_crop, merged_meta)
             track.seen.add(observation_id)
             has_roi = bool(
                 track.candidate is not None
                 and track.candidate.get("plate_crop") is not None
             )
             roi_upgrade = plate_crop is not None and not has_roi
+            # Allow progressive framing upgrades as an unread vehicle approaches
+            # the camera, even if an earlier distant frame had high background texture.
+            unread_retry_due = (
+                track.attempts > 0
+                and track.best is None
+                and (self.clock() - track.last_attempt) >= self.retry_gap_seconds
+                and quality > 0
+            )
             retry_candidate = (
                 track.attempts > 0
                 and quality > 0
-                and quality >= track.quality * self.sharpness_gain
+                and (
+                    quality >= track.quality * self.sharpness_gain
+                    or unread_retry_due
+                )
             )
             if not roi_upgrade and quality <= track.quality and not retry_candidate:
                 return False
@@ -227,14 +285,14 @@ class ReadCoordinator:
                 track_id=track_id,
                 crop=crop.copy(),
                 plate_crop=None if plate_crop is None else plate_crop.copy(),
-                metadata={**track.metadata, **metadata},
+                metadata=merged_meta,
                 observation_id=observation_id,
             )
             if track.candidate is None:
                 track.ready_at = self.clock() + self.settle_seconds
             track.candidate = job
             track.quality = (
-                quality if roi_upgrade else max(track.quality, quality)
+                quality if (roi_upgrade or unread_retry_due) else max(track.quality, quality)
             )
             track.sharpness = sharpness
         self.tick()
@@ -252,9 +310,9 @@ class ReadCoordinator:
             return None
         if not track.attempts:
             return job if track.reason or now >= track.ready_at else None
-        if (
-            now - track.last_attempt + 1e-9 >= self.retry_gap_seconds
-            and track.sharpness >= track.last_sharpness * self.sharpness_gain
+        if now - track.last_attempt + 1e-9 >= self.retry_gap_seconds and (
+            track.sharpness >= track.last_sharpness * self.sharpness_gain
+            or track.best is None
         ):
             return job
         return None

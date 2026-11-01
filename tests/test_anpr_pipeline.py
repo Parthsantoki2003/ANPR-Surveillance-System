@@ -630,3 +630,200 @@ def test_cuda_oom_retries_detector_on_cpu(monkeypatch) -> None:
     assert [call["device"] for call in calls] == [0, "cpu"]
     assert [call["quantize"] for call in calls] == [16, 32]
     assert streamer._ANPR_CPU_FALLBACK
+
+
+def test_plate_sanitizer_repairs_common_indian_and_uk_ocr_swaps() -> None:
+    from backend.utils.video_streamer import sanitize_indian_plate
+
+    assert sanitize_indian_plate("6J2SAA43AS") == "GJ25AA4345"
+    assert sanitize_indian_plate("4P0SJEQ") == "AP05JEO"
+    assert sanitize_indian_plate("ABC1234") == "ABC1234"
+
+
+def test_detector_gap_keeps_active_track_visible_briefly(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.utils import video_streamer as streamer
+
+    camera_id = "detector-gap-test"
+
+    class Tracker:
+        def update(self, *_args):
+            return [], set()
+
+        def active_ids(self, _camera_id):
+            return {91}
+
+    class Coordinator:
+        def observe(self, *_args):
+            pass
+
+    monkeypatch.setenv("ANPR_TRACK_DISPLAY_GRACE_SECONDS", "0.5")
+    monkeypatch.setattr(streamer, "is_camera_paused", lambda *_: False)
+    monkeypatch.setattr(streamer, "_ANPR_TRACKERS", Tracker())
+    monkeypatch.setattr(streamer, "_ANPR_THERMAL", ThermalThrottle(enabled=False))
+    monkeypatch.setattr(streamer, "get_vehicle_model", lambda: object())
+    monkeypatch.setattr(
+        streamer, "_predict_anpr", lambda *_args, **_kwargs: SimpleNamespace(boxes=[])
+    )
+    monkeypatch.setattr(streamer, "_anpr_request_valid", lambda *_: True)
+    monkeypatch.setattr(streamer, "_get_anpr_coordinator", lambda: Coordinator())
+    monkeypatch.setitem(
+        streamer._CAMERA_SORT_TRACKERS,
+        camera_id,
+        {
+            91: {
+                "track_id": 91,
+                "x1": 0.2,
+                "y1": 0.3,
+                "x2": 0.6,
+                "y2": 0.8,
+                "cx": 0.4,
+                "cy": 0.55,
+                "vx": 0.01,
+                "vy": 0.0,
+                "style": "CAR",
+                "vehicle_type": "sedan",
+                "color": "#00FF00",
+                "conf": 0.9,
+                "best_plate": "GJ25AA4345",
+                "best_score": 0.9,
+                "is_threat": False,
+                "last_ts": time.time(),
+            }
+        },
+    )
+    monkeypatch.setitem(streamer._LATEST_CAMERA_TRACKS, camera_id, [])
+
+    tracks = streamer._detect_anpr_frame(
+        camera_id, np.zeros((100, 200, 3), dtype=np.uint8), False, False
+    )
+
+    assert len(tracks) == 1
+    assert tracks[0]["track_id"] == 91
+    assert tracks[0]["plate_text"] == "GJ25AA4345"
+    assert not tracks[0]["motion_stable"]
+
+
+def test_live_capture_policy_archives_every_admitted_vehicle_by_default(monkeypatch) -> None:
+    monkeypatch.delenv("ANPR_CAPTURE_POLICY", raising=False)
+    assert streamer._anpr_capture_policy(is_custom_source=False) == "all"
+
+
+def test_raw_stream_tracking_avoids_unrequested_second_jpeg_encode() -> None:
+    import threading
+
+    worker = streamer.CameraCaptureWorker.__new__(streamer.CameraCaptureWorker)
+    worker.lock = threading.Lock()
+    worker.active_consumers = 0
+    worker.raw_consumers = 0
+    worker.last_consumer_time = 0.0
+
+    worker.add_consumer()
+    assert (worker.active_consumers, worker.raw_consumers) == (1, 0)
+    worker.add_consumer(overlay=False)
+    assert (worker.active_consumers, worker.raw_consumers) == (2, 1)
+    worker.remove_consumer(overlay=False)
+    worker.remove_consumer()
+    assert (worker.active_consumers, worker.raw_consumers) == (0, 0)
+
+
+def test_full_inference_queue_replaces_stale_frame_without_blocking() -> None:
+    import queue
+
+    worker = streamer.CameraCaptureWorker.__new__(streamer.CameraCaptureWorker)
+    worker.camera_id = "queue-test"
+    worker.source_generation = 3
+    worker.inference_frames = queue.Queue(maxsize=1)
+    worker.inference_frames.put((np.zeros((2, 2, 3), dtype=np.uint8), False, 2))
+
+    frame = np.full((2, 2, 3), 17, dtype=np.uint8)
+    worker._queue_inference_frame(frame, is_live=False)
+
+    queued_frame, is_live, generation = worker.inference_frames.get_nowait()
+    assert np.array_equal(queued_frame, frame)
+    assert not is_live
+    assert generation == 3
+
+
+def test_detected_vehicle_is_archived_without_waiting_for_ocr(monkeypatch) -> None:
+    class ImmediateCaptureExecutor:
+        def try_submit(self, fn):
+            fn()
+            return object()
+
+    saved = []
+    metadata = {
+        "vehicle_type": "car",
+        "display_style": "CAR",
+        "confidence": 0.9,
+        "cx": 0.5,
+        "cy": 0.5,
+        "is_custom_source": False,
+        "pause_epoch": streamer._PAUSE_EPOCH,
+        "cam_pause_epoch": 0,
+    }
+    monkeypatch.setenv("ANPR_CAPTURE_POLICY", "all")
+    monkeypatch.setattr(streamer, "_CAPTURE_EXECUTOR", ImmediateCaptureExecutor())
+    monkeypatch.setattr(streamer, "_anpr_request_valid", lambda *_: True)
+    monkeypatch.setattr(
+        streamer,
+        "_save_anpr_capture",
+        lambda job, plate_crop: saved.append((job, plate_crop)),
+    )
+    streamer._CAPTURE_ARCHIVE_PENDING.clear()
+    streamer._CAPTURE_ARCHIVE_LAST_SAVED.clear()
+
+    streamer._archive_detected_vehicle(
+        "archive-test", 42, np.ones((20, 40, 3), dtype=np.uint8), metadata
+    )
+
+    assert len(saved) == 1
+    assert saved[0][0]["track_id"] == 42
+    assert saved[0][1] is None
+
+
+def test_all_capture_policy_saves_read_plate_before_tracker_finalization(monkeypatch) -> None:
+    vehicle = np.full((80, 180, 3), 200, dtype=np.uint8)
+    plate_crop = vehicle[42:62, 30:150]
+    saved = []
+    job = {
+        "camera_id": "plate-upgrade-test",
+        "track_id": 7,
+        "crop": vehicle,
+        "plate_crop": None,
+        "metadata": {
+            "is_custom_source": False,
+            "pause_epoch": streamer._PAUSE_EPOCH,
+            "cam_pause_epoch": 0,
+            "cx": 0.5,
+            "cy": 0.5,
+        },
+        "observation_id": "plate-upgrade-test:7:1",
+    }
+
+    monkeypatch.setenv("ANPR_CAPTURE_POLICY", "all")
+    monkeypatch.setattr(streamer, "_anpr_request_valid", lambda *_: True)
+    monkeypatch.setattr(streamer, "get_plate_model", lambda: None)
+    monkeypatch.setattr(streamer, "localize_plate_subregion_cv2", lambda *_: [plate_crop])
+    monkeypatch.setattr(
+        streamer,
+        "_anpr_quality",
+        lambda *_: (True, {"vol": 180.0, "hf_ratio": 0.5}),
+    )
+    monkeypatch.setattr(streamer, "get_anpr_engine_mode", lambda: "local")
+    monkeypatch.setattr(
+        streamer,
+        "_extract_plate_via_local_ai_ensemble",
+        lambda *_args, **_kwargs: ("GJ25AA4345", 0.95, plate_crop),
+    )
+    monkeypatch.setattr(
+        streamer,
+        "_save_anpr_capture",
+        lambda *args: saved.append(args),
+    )
+
+    result = streamer._recognize_anpr_read(job)
+
+    assert result["text"] == "GJ25AA4345"
+    assert [call[2] for call in saved if len(call) > 2] == ["GJ25AA4345"]

@@ -63,7 +63,7 @@ const GRID_OCR_CAPTURE_BUDGET = boundedInt(
   import.meta.env.VITE_ANPR_GRID_OCR_CAPTURE_BUDGET, 10, 1, 30
 )
 const GRID_OCR_MAX_SUBMITS_PER_TRACK = boundedInt(
-  import.meta.env.VITE_ANPR_GRID_OCR_MAX_SUBMITS_PER_TRACK, 3, 1, 5
+  import.meta.env.VITE_ANPR_GRID_OCR_MAX_SUBMITS_PER_TRACK, 8, 1, 15
 )
 const GRID_OCR_SOURCE_WIDTH = boundedInt(
   import.meta.env.VITE_ANPR_GRID_OCR_SOURCE_WIDTH, 960, 480, 1920
@@ -84,7 +84,7 @@ const CUSTOM_OCR_CAPTURE_BUDGET = boundedInt(
   import.meta.env.VITE_ANPR_CUSTOM_OCR_CAPTURE_BUDGET, 8, 1, 30
 )
 const CUSTOM_OCR_MAX_SUBMITS_PER_TRACK = boundedInt(
-  import.meta.env.VITE_ANPR_CUSTOM_OCR_MAX_SUBMITS_PER_TRACK, 3, 1, 5
+  import.meta.env.VITE_ANPR_CUSTOM_OCR_MAX_SUBMITS_PER_TRACK, 8, 1, 15
 )
 const CUSTOM_OCR_FAST_SINGLE_HIT_CONFIDENCE = boundedInt(
   import.meta.env.VITE_ANPR_CUSTOM_OCR_FAST_SINGLE_HIT_CONFIDENCE, 75, 15, 100
@@ -714,29 +714,14 @@ export function RealTimeAICanvasPlayer({
                         }
                       }
                     }
-                    const leadLimitX = Math.min(120, Math.max(32, boxWidth * 0.65))
-                    const leadLimitY = Math.min(96, Math.max(24, detectedBoxHeight * 0.55))
-                    const leadX = stableMotion
-                      ? Math.max(-leadLimitX, Math.min(leadLimitX, velocityX * responseDelayMs / 1000))
-                      : 0
-                    const leadY = stableMotion
-                      ? Math.max(-leadLimitY, Math.min(leadLimitY, velocityY * responseDelayMs / 1000))
-                      : 0
-                    const tx1 = Math.max(0, Math.min(cw - boxWidth, t.x1 * cw + leadX))
-                    const ty1 = Math.max(0, Math.min(ch - detectedBoxHeight, t.y1 * ch + leadY))
-                    // Vehicle classifiers can end a front-facing box at the
-                    // bumper. Keep the full vehicle and its plate inside the
-                    // green HUD frame without changing the OCR source crop.
+                    const tx1 = Math.max(0, Math.min(cw - boxWidth, t.x1 * cw))
+                    const ty1 = Math.max(0, Math.min(ch - detectedBoxHeight, t.y1 * ch))
                     const detectedPlateBottom = Array.isArray(t.plate_bbox) && t.plate_bbox.length === 4
-                      ? Number(t.plate_bbox[3]) * ch + leadY
+                      ? Number(t.plate_bbox[3]) * ch
                       : 0
-                    const vehicleBottomMargin = Math.max(
-                      5,
-                      Math.min(24, detectedBoxHeight * (t.vehicle_type === 'motorcycle' ? 0.10 : 0.16))
-                    )
                     const ty2 = Math.min(
                       ch,
-                      Math.max(ty1 + detectedBoxHeight + vehicleBottomMargin, detectedPlateBottom + 5)
+                      Math.max(ty1 + detectedBoxHeight, detectedPlateBottom + 4)
                     )
 
                     return {
@@ -854,17 +839,30 @@ export function RealTimeAICanvasPlayer({
                         || vehicleH < minimumVehicleHeight
                       ) continue
                       // Bound expensive OCR uploads separately from frame detection;
-                      // custom videos get more throughput without repeatedly sending one car.
+                      // space out submissions across the vehicle's approach trajectory so
+                      // close-up sweet-spot frames are always captured.
                       const maxTrackSubmits = isCustomFeed
-                        ? CUSTOM_OCR_MAX_SUBMITS_PER_TRACK
-                        : isGridProfile ? GRID_OCR_MAX_SUBMITS_PER_TRACK : 2
+                        ? Math.max(CUSTOM_OCR_MAX_SUBMITS_PER_TRACK, 10)
+                        : isGridProfile ? GRID_OCR_MAX_SUBMITS_PER_TRACK : 4
                       const captureBudgetLimit = isCustomFeed
                         ? CUSTOM_OCR_CAPTURE_BUDGET
                         : isGridProfile ? GRID_OCR_CAPTURE_BUDGET : 6
+                      const currentVehicleArea = vehicleW * vehicleH
+                      const priorBestArea = trackState.bestArea || 0
+                      const priorSubmits = trackState.submitCount || 0
+                      const normW = det.norm_x2 - det.norm_x1
+                      const isDistantHorizon = normW < 0.058 && det.norm_y2 < 0.48
+                      const isSweetSpot = det.norm_y2 >= 0.54 && det.norm_y2 <= 0.965 && normW >= 0.075
+                      const isBottomClipped = det.norm_y2 >= 0.985 && priorSubmits >= 1
+                      const hasGrownSignificantly = currentVehicleArea >= priorBestArea * 1.45
+                      const sweetSpotRetryReady = isSweetSpot && (nowForOcr - (trackState.lastSent || 0) >= 500)
                       if (
                         trackState.pending
-                        || (trackState.submitCount || 0) >= maxTrackSubmits
+                        || isDistantHorizon
+                        || priorSubmits >= maxTrackSubmits
                         || captureBudget.used >= captureBudgetLimit
+                        || isBottomClipped
+                        || (priorSubmits >= 1 && !hasGrownSignificantly && !sweetSpotRetryReady)
                       ) continue
                       const baseX = Math.max(0, Math.floor(det.norm_x1 * cropSourceWidth))
                       const baseY = Math.max(0, Math.floor(det.norm_y1 * cropSourceHeight))
@@ -934,6 +932,7 @@ export function RealTimeAICanvasPlayer({
                         if (accepted) {
                           trackState.submitCount = (trackState.submitCount || 0) + 1
                           trackState.lastSent = Date.now()
+                          trackState.bestArea = Math.max(trackState.bestArea || 0, currentVehicleArea)
                         }
                         ocrTrackLastSubmitRef.current.set(trackKey, trackState)
                       }
@@ -955,6 +954,10 @@ export function RealTimeAICanvasPlayer({
                             confidence: String((det.conf || 0) / 100),
                             cx: String((det.norm_x1 + det.norm_x2) * 0.5),
                             cy: String((det.norm_y1 + det.norm_y2) * 0.5),
+                            x1: String(det.norm_x1),
+                            y1: String(det.norm_y1),
+                            x2: String(det.norm_x2),
+                            y2: String(det.norm_y2),
                             source: srcMode,
                           })
                           const toDataUrl = (blob) => new Promise((resolve, reject) => {
@@ -1049,10 +1052,13 @@ export function RealTimeAICanvasPlayer({
                             psw = Math.max(16, Math.min(srcW - psx, Math.ceil((pbx2 - pbx1) * srcW) + 8))
                             psh = Math.max(10, Math.min(srcH - psy, Math.ceil((pby2 - pby1) * srcH) + 6))
                           } else {
-                            psx = Math.max(0, Math.floor(sx + sw * 0.14))
-                            psy = Math.max(0, Math.floor(sy + sh * 0.52))
-                            psw = Math.max(16, Math.min(srcW - psx, Math.ceil(sw * 0.72)))
-                            psh = Math.max(10, Math.min(srcH - psy, Math.ceil(sh * 0.42)))
+                            // Keep the fallback ROI tight around the lower plate band.
+                            // Sending the bumper and lower vehicle body to OCR reduces
+                            // character confidence when the plate detector has no box.
+                            psx = Math.max(0, Math.floor(sx + sw * 0.08))
+                            psy = Math.max(0, Math.floor(sy + sh * 0.50))
+                            psw = Math.max(16, Math.min(srcW - psx, Math.ceil(sw * 0.84)))
+                            psh = Math.max(10, Math.min(srcH - psy, Math.ceil(sh * 0.32)))
                           }
                           pCtx.fillStyle = '#090b10'
                           pCtx.fillRect(0, 0, pCanvas.width, pCanvas.height)
@@ -1322,50 +1328,33 @@ export function RealTimeAICanvasPlayer({
       const activeTracks = tracksRef.current
       const wlSet = watchlistSetRef.current
       activeTracks.forEach((trk) => {
-        const targetAge = Math.max(0, Math.min(0.45, (now - (trk.targetAt || now)) / 1000))
-        const targetWidth = Math.max(1, trk.tx2 - trk.tx1)
-        const targetHeight = Math.max(1, trk.ty2 - trk.ty1)
-        const projectedX = Math.max(0, Math.min(
-          cw - targetWidth, trk.tx1 + Math.max(-120, Math.min(120, (trk.velocityX || 0) * targetAge))
-        ))
-        const projectedY = Math.max(0, Math.min(
-          ch - targetHeight, trk.ty1 + Math.max(-96, Math.min(96, (trk.velocityY || 0) * targetAge))
-        ))
-        const projectedX2 = projectedX + (trk.tx2 - trk.tx1)
-        const projectedY2 = projectedY + (trk.ty2 - trk.ty1)
-        // --- Smooth, motion-predicted box tracking ---
-        if (!Number.isFinite(trk.x1) || Math.abs(projectedX - trk.x1) > cw * 0.55) {
+        const projectedX = trk.tx1
+        const projectedY = trk.ty1
+        const projectedX2 = trk.tx2
+        const projectedY2 = trk.ty2
+        // --- Smooth, critically-damped box tracking (zero overshoot/oscillation) ---
+        if (!Number.isFinite(trk.x1) || Math.abs(projectedX - trk.x1) > cw * 0.45) {
           trk.x1 = projectedX; trk.y1 = projectedY
           trk.x2 = projectedX2; trk.y2 = projectedY2
           trk._vx = 0; trk._vy = 0
         } else {
-          // 2. Compute per-frame smooth factor: faster when far, gentler when close
-          //    Uses a critically-damped spring (exponential decay) keyed to dt
-          //    so smoothness is FPS-independent (works identically at 30 or 120 fps)
           const dx = projectedX - trk.x1
           const dy = projectedY - trk.y1
           const dist = Math.hypot(dx, dy)
-
-          // Spring constant: 40-45 provides near-instant snapping while hiding 30Hz jitter
           const speed = trk.motion_speed || 0
-          const springK = speed > 0.025 ? 45 : (dist > 20 ? 35 : 28)
-          const factor = 1.0 - Math.exp(-springK * dt)
+          const posRate = speed > 0.015 ? 32 : (dist > 18 ? 26 : 18)
+          const posFactor = 1.0 - Math.exp(-posRate * dt)
 
-          // 3. Advance box position using spring + carry stored render velocity
-          trk._vx = (trk._vx || 0) * 0.5 + dx * factor * 0.5
-          trk._vy = (trk._vy || 0) * 0.5 + dy * factor * 0.5
+          trk.x1 = Math.abs(dx) < 0.35 ? projectedX : trk.x1 + dx * posFactor
+          trk.y1 = Math.abs(dy) < 0.35 ? projectedY : trk.y1 + dy * posFactor
 
-          trk.x1 = Math.abs(dx) < 0.4 ? projectedX : trk.x1 + (dx * factor + trk._vx * dt * 0.5)
-          trk.y1 = Math.abs(dy) < 0.4 ? projectedY : trk.y1 + (dy * factor + trk._vy * dt * 0.5)
-
-          // Width & height: lerp independently so box doesn't reshape weirdly
           const dwR = projectedX2 - projectedX
           const dhR = projectedY2 - projectedY
           const curW = trk.x2 - trk.x1
           const curH = trk.y2 - trk.y1
-          const sizeF = 1.0 - Math.exp(-25 * dt)
-          trk.x2 = trk.x1 + curW + (dwR - curW) * sizeF
-          trk.y2 = trk.y1 + curH + (dhR - curH) * sizeF
+          const sizeFactor = 1.0 - Math.exp(-16 * dt)
+          trk.x2 = trk.x1 + curW + (dwR - curW) * sizeFactor
+          trk.y2 = trk.y1 + curH + (dhR - curH) * sizeFactor
         }
 
         const { x1, y1, x2, y2, style, conf } = trk
@@ -2129,6 +2118,42 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
     })
   }, [inspectedCamId, inspectedBackendEvents, inspectedSessionItems, sideFilterMode, filterSearch, watchlistSet])
 
+  const modalCaptureItems = React.useMemo(() => {
+    const persistedItems = Array.isArray(capturedItems) ? capturedItems : []
+    const persistedPlateKeys = new Set(
+      persistedItems
+        .filter(item => item?.plate_number)
+        .map(item => `${item.camera_id}:${String(item.plate_number).replace(/[^A-Z0-9]/gi, '').toUpperCase()}`)
+    )
+    const liveVerifiedItems = Object.values(capturedSessionLog || {})
+      .flatMap(items => Array.isArray(items) ? items : [])
+      .filter(item => item?.plate_number && item?.cropUrl)
+      .filter(item => {
+        const key = `${item.camera_id}:${String(item.plate_number).replace(/[^A-Z0-9]/gi, '').toUpperCase()}`
+        return !persistedPlateKeys.has(key)
+      })
+      .map(item => ({
+        id: `session-${item.log_id}`,
+        source: captureSourceMode,
+        camera_id: item.camera_id,
+        filename: `live-verified-${item.camera_id}-${item.log_id}.jpg`,
+        plate_number: item.plate_number,
+        vehicle_class: item.style || item.vehicle_type || 'VEHICLE',
+        confidence: item.conf || 0,
+        is_threat: Boolean(item.is_threat),
+        vehicle_brand: item.vehicle_brand || '',
+        vehicle_model: item.vehicle_model_name || '',
+        plate_country: item.plate_country || inferCaptureCountry(item.plate_number),
+        vision_vehicle_type: item.vision_vehicle_type || '',
+        captured_at: item.detected_at,
+        mtime: Date.parse(item.detected_at || '') || 0,
+        image_url: item.cropUrl,
+        is_live_verified: true,
+      }))
+
+    return [...liveVerifiedItems, ...persistedItems]
+  }, [capturedItems, capturedSessionLog, captureSourceMode])
+
   const stepInspectedCamera = (dir) => {
     if (!inspectedCamId || filteredCameras.length === 0) return
     const idx = filteredCameras.findIndex(c => c.camera_id === inspectedCamId)
@@ -2823,7 +2848,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                   paddingRight: '4px',
                 }}
               >
-                {capturedItems
+                {modalCaptureItems
                   .filter(item => (selectedCaptureCam === 'all' || item.camera_id === selectedCaptureCam) && (!capturesOnlyPlates || Boolean(item.plate_number)))
                   .map(item => (
                     <div
@@ -2850,7 +2875,10 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                       </a>
                       <div className="capture-card-details">
                         <div className="capture-card-heading">
-                          <span className="capture-camera-chip">{item.camera_id.toUpperCase()}</span>
+                          <span className="capture-camera-chip">
+                            {item.camera_id.toUpperCase()}
+                            {item.is_live_verified && <span style={{ marginLeft: '4px', color: '#6ee7b7' }}>LIVE VERIFIED</span>}
+                          </span>
                           <span className="capture-class-confidence">
                             {item.vehicle_class} <span>{item.confidence}%</span>
                           </span>
@@ -2923,7 +2951,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     </div>
                   ))}
 
-                {capturedItems.filter(item => (selectedCaptureCam === 'all' || item.camera_id === selectedCaptureCam) && (!capturesOnlyPlates || Boolean(item.plate_number))).length === 0 && (
+                {modalCaptureItems.filter(item => (selectedCaptureCam === 'all' || item.camera_id === selectedCaptureCam) && (!capturesOnlyPlates || Boolean(item.plate_number))).length === 0 && (
                   <div className="side-empty-box" style={{ gridColumn: '1 / -1', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px', padding: '24px' }}>
                     <div>
                       No captures yet in <code>{selectedCaptureCam === 'all' ? 'captured_vehicles/*' : `captured_vehicles/${selectedCaptureCam}`}</code>.
@@ -3725,4 +3753,3 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
 }
 
 export default VideoWall
-

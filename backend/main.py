@@ -584,6 +584,10 @@ async def camera_high_resolution_ocr_crop(
     cx: float = 0.5,
     cy: float = 0.5,
     source: str = "live",
+    x1: float | None = None,
+    y1: float | None = None,
+    x2: float | None = None,
+    y2: float | None = None,
 ):
     """Queue a matched full-vehicle frame and plate ROI from one source frame."""
     if is_camera_paused(camera_id):
@@ -633,6 +637,10 @@ async def camera_high_resolution_ocr_crop(
         norm_cy=cy,
         is_custom_source=str(source).lower() == "custom",
         observation_id=f"{camera_id}:{track_id}:{frame_id}",
+        norm_x1=x1,
+        norm_y1=y1,
+        norm_x2=x2,
+        norm_y2=y2,
     )
     if future is None:
         return {"queued": False, "busy": True}

@@ -504,8 +504,10 @@ main owns tracking and detector sessions; the OCR worker owns dedup and output.
 A single GPU mutex serializes all model calls, reducing simultaneous workspace
 peaks. CPU image preprocessing can overlap GPU inference. Work queue depth is 4,
 with at most 16 MiB copied crop data per packet; capture queue depth is 2, with
-input capped at 3840×2160. Files apply bounded backpressure; live capture never
-waits on inference. Skipped inference frames do not falsely age the tracker.
+input capped at 3840×2160. Both file and live capture replace stale inference work
+rather than wait on AI, so MJPEG delivery stays smooth. An asynchronous, bounded
+archive queue stores the first detected vehicle per track before OCR admission.
+Skipped inference frames do not falsely age the tracker.
 
 ### File: src/__init__.py
 
@@ -2435,8 +2437,9 @@ OCR controls in `backend/.env` and the root `.env` are read at backend startup:
 | `ANPR_OCR_MAX_ATTEMPTS` | 5 | Additional retries improve opportunities but consume OCR/provider quota. Frontend custom-feed crop submission is capped at 5 per track. |
 | `ANPR_OCR_RETRY_GAP_SECONDS` | 0.5 | Shorter retries improve flyby chances but add load and repeated API calls. |
 | `ANPR_OCR_RETRY_SHARPNESS_GAIN` | 0.90 | Lower allows similar/slightly softer distinct frames to corroborate; higher retries only when the crop is sharper. |
-| `ANPR_CAPTURE_POLICY` / `ANPR_CUSTOM_CAPTURE_POLICY` | `localized` / `all` | `localized` archives quality-approved plate ROIs; `read` archives OCR successes; `all` archives each admitted vehicle before OCR and upgrades it if a plate is later read. |
-| `ANPR_CENTER_ROI_CENTER` / `ANPR_CENTER_ROI_WIDTH` | 0.50 / 0.20 | Live/browser-independent submissions use this horizontal band; custom-feed browser crops bypass it so all displayed vehicles can be read. |
+| `ANPR_CAPTURE_POLICY` / `ANPR_CUSTOM_CAPTURE_POLICY` | `read` / `read` | `read` writes only successful OCR results, preventing vehicle-only or unreadable-plate cards from entering Captures. Use `all` only when forensic review requires every detected vehicle. |
+| `ANPR_CENTER_ROI_CENTER` / `ANPR_CENTER_ROI_WIDTH` | 0.50 / 1.00 | Live/browser-independent submissions use this horizontal band. Narrow it only when a constrained deployment needs a trigger lane. |
+| `STREAM_OUTPUT_WIDTH` / `_HEIGHT` / `_JPEG_QUALITY` / `_FPS` | 1280 / 720 / 88 / 30 | Live MJPEG output bounds CPU and bandwidth use. Increase only when the host can encode the higher resolution without lag. |
 | `VITE_ANPR_CUSTOM_OCR_REQUIRED_HITS`, `_MIN_CONFIDENCE`, `_MIN_VEHICLE_WIDTH`, `_MIN_VEHICLE_HEIGHT` | 1 / 0 / 16 / 12 | Browser custom feed submits crops immediately for the same first eight vehicles shown in the inspector. OCR quality checks decide whether a small crop is readable. |
 | `VITE_ANPR_CUSTOM_OCR_CAPTURE_BUDGET` / `_MAX_SUBMITS_PER_TRACK` | 8 / 5 | Bound custom-feed OCR uploads per second and crop updates per track; subsequent sharper frames may improve the selected candidate. Vehicle and plate crops use the native video frame without upscaling. |
 | `ANPR_CAPTURE_MIN_PLATE_CONFIDENCE` | 0.14 | Minimum plate-detector confidence for an early localized capture. Lower captures more candidate regions. |

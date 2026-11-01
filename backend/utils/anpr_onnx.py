@@ -128,16 +128,15 @@ class OnnxYolo:
             valid &= np.isin(labels, allowed)
         rows, labels, scores = rows[valid], labels[valid], scores[valid]
         selected = []
-        for label in np.unique(labels):
-            indices = np.flatnonzero(labels == label)
-            boxes = rows[indices, :4].copy()
+        if options.get("agnostic_nms") and len(rows):
+            boxes = rows[:, :4].copy()
             boxes[:, :2] -= boxes[:, 2:] / 2
             keep = cv2.dnn.NMSBoxes(
-                boxes.tolist(), scores[indices].tolist(), threshold, overlap
+                boxes.tolist(), scores.tolist(), threshold, overlap
             )
             for index in np.asarray(keep).reshape(-1):
-                source = indices[int(index)]
-                x, y, bw, bh = boxes[int(index)]
+                source = int(index)
+                x, y, bw, bh = boxes[source]
                 x1, y1 = max(0, (x - left) / scale), max(0, (y - top) / scale)
                 x2, y2 = (
                     min(width, (x + bw - left) / scale),
@@ -148,9 +147,33 @@ class OnnxYolo:
                         SimpleNamespace(
                             xyxy=np.asarray([[x1, y1, x2, y2]], np.float32),
                             conf=np.asarray([scores[source]], np.float32),
-                            cls=np.asarray([label], dtype=int),
+                            cls=np.asarray([labels[source]], dtype=int),
                         )
                     )
+        else:
+            for label in np.unique(labels):
+                indices = np.flatnonzero(labels == label)
+                boxes = rows[indices, :4].copy()
+                boxes[:, :2] -= boxes[:, 2:] / 2
+                keep = cv2.dnn.NMSBoxes(
+                    boxes.tolist(), scores[indices].tolist(), threshold, overlap
+                )
+                for index in np.asarray(keep).reshape(-1):
+                    source = indices[int(index)]
+                    x, y, bw, bh = boxes[int(index)]
+                    x1, y1 = max(0, (x - left) / scale), max(0, (y - top) / scale)
+                    x2, y2 = (
+                        min(width, (x + bw - left) / scale),
+                        min(height, (y + bh - top) / scale),
+                    )
+                    if x2 > x1 and y2 > y1:
+                        selected.append(
+                            SimpleNamespace(
+                                xyxy=np.asarray([[x1, y1, x2, y2]], np.float32),
+                                conf=np.asarray([scores[source]], np.float32),
+                                cls=np.asarray([label], dtype=int),
+                            )
+                        )
         selected.sort(key=lambda box: float(box.conf[0]), reverse=True)
         return selected[: options.get("max_det", 100)]
 
