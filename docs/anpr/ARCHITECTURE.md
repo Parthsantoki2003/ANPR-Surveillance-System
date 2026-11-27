@@ -3,7 +3,7 @@
 ## 1. Executive summary
 
 This architecture describes the intended ANPR behavior for an RTX 3050/4050 Mobile with 4–6 GB VRAM, 16 GB RAM, and an 8-core laptop CPU.
-The runnable reference scaffold is provided in `PIPELINE_SETUP.md`; equivalent bounded detection, tracking, quality filtering and read lifecycle components are now integrated into the existing Hackathon service. The service keeps its existing camera APIs, persistence schema, and local/cloud OCR selection.
+The runnable reference scaffold is provided in `PIPELINE_SETUP.md`; equivalent bounded detection, tracking, quality filtering and read lifecycle components are now integrated into the Sentinel backend service. The service keeps its existing camera APIs, persistence schema, and local/cloud OCR selection.
 A bounded capture queue, CPU ByteTrack, plate quality filtering, serialized GPU inference, and per-track finalization constrain resource use and redundant OCR.
 Live sources favor freshness, while file sources default to lossless queue backpressure and exhaustive processing of successfully decoded frames.
 All latency and memory figures are engineering estimates or acceptance targets, not measurements or guarantees of recognizing every vehicle.
@@ -54,7 +54,7 @@ flowchart TD
     C --> D[Multi-Object Tracking]
     D --> E[Plate Localization]
     E --> F[Plate Crop]
-    F --> G[Quality Gate &#40;Blur/Resolution Filter&#41;]
+    F --> G["Quality Gate (Blur/Resolution Filter)"]
     G -->|PASS| H[OCR Inference]
     G -->|FAIL| R[Rejection Log]
     H --> I[Deduplication & Best-Read Selection]
