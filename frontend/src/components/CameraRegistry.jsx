@@ -35,58 +35,44 @@ export default function CameraRegistry() {
   }
 
   return (
-    <div className="registry-container" style={{ padding: '20px', color: '#e2e8f0', height: '100%', overflowY: 'auto' }}>
-      <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><Database size={24} className="text-blue" /> Camera Registry & Onboarding (Model 1)</h2>
-      <p style={{ color: '#94a3b8', marginBottom: '24px' }}>
-        Foundational portal for bulk importing geographically dispersed CCTV cameras into the unified network.
-      </p>
+    <div className="registry-container">
+      <div className="registry-header">
+        <h2><Database size={22} className="text-blue" /> Camera Registry &amp; Onboarding (Model 1)</h2>
+        <p className="subtitle">
+          Foundational portal for bulk importing geographically dispersed CCTV cameras into the unified network.
+        </p>
+      </div>
 
-      <div style={{ background: '#1e293b', padding: '24px', borderRadius: '8px', border: '1px solid #334155' }}>
+      <div className="registry-card">
         <h3>Bulk CSV Upload</h3>
-        <p style={{ fontSize: '14px', color: '#cbd5e1', marginBottom: '16px' }}>
+        <p className="registry-desc">
           Upload a CSV containing: <code>camera_id, name, latitude, longitude, rtsp_url, department_owner, storage_type</code>
         </p>
-        
-        <form onSubmit={handleUpload} style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
-          <input 
-            type="file" 
+
+        <form onSubmit={handleUpload} className="registry-form">
+          <input
+            type="file"
             accept=".csv"
             onChange={(e) => setFile(e.target.files[0])}
-            style={{ padding: '8px', background: '#0f172a', color: '#fff', borderRadius: '4px', border: '1px solid #475569' }}
+            className="registry-file-input"
           />
-          <button 
-            type="submit" 
+          <button
+            type="submit"
             disabled={!file || loading}
-            style={{
-              padding: '8px 16px',
-              background: '#2563eb',
-              color: '#fff',
-              border: 'none',
-              borderRadius: '4px',
-              cursor: loading || !file ? 'not-allowed' : 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px'
-            }}
+            className="registry-submit-btn"
           >
             <Upload size={16} /> {loading ? 'Uploading...' : 'Onboard Cameras'}
           </button>
         </form>
 
         {result && (
-          <div style={{
-            marginTop: '20px',
-            padding: '16px',
-            borderRadius: '6px',
-            background: result.type === 'success' ? 'rgba(16, 185, 129, 0.1)' : 'rgba(239, 68, 68, 0.1)',
-            border: `1px solid ${result.type === 'success' ? '#10b981' : '#ef4444'}`
-          }}>
-            <h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', color: result.type === 'success' ? '#34d399' : '#f87171' }}>
-              {result.type === 'success' ? <CheckCircle size={18}/> : <AlertTriangle size={18}/>}
+          <div className={`registry-result ${result.type === 'success' ? 'is-success' : 'is-error'}`}>
+            <h4>
+              {result.type === 'success' ? <CheckCircle size={18} /> : <AlertTriangle size={18} />}
               {result.msg}
             </h4>
             {result.errors && result.errors.length > 0 && (
-              <ul style={{ marginTop: '10px', fontSize: '13px', color: '#fca5a5' }}>
+              <ul className="registry-error-list">
                 {result.errors.map((err, i) => <li key={i}>{err}</li>)}
               </ul>
             )}

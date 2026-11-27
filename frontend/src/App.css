@@ -4824,3 +4824,1147 @@ code,
   from { transform: translate(-50%, -20px); opacity: 0; }
   to { transform: translate(-50%, 0); opacity: 1; }
 }
+
+/* ==============================================================================
+   UNIFIED DESIGN SYSTEM & SHELL POLISH (STEP 1)
+   ============================================================================== */
+:root {
+  --surface-canvas: #080a0f;
+  --surface-chrome: rgba(13, 17, 23, 0.88);
+  --surface-card: #11161f;
+  --surface-elevated: #171e2b;
+  --surface-hover: rgba(255, 255, 255, 0.045);
+
+  --hairline-subtle: rgba(255, 255, 255, 0.07);
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+
+  --accent-indigo: #6366f1;
+  --accent-sky: #38bdf8;
+  --accent-emerald: #10b981;
+  --accent-amber: #f59e0b;
+  --accent-crimson: #ef4444;
+
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--surface-canvas);
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+.enterprise-sidebar {
+  width: 256px;
+  background: var(--surface-chrome);
+  border-right: 1px solid var(--hairline-subtle);
+  box-shadow: none;
+}
+
+.sidebar-brand {
+  padding: 20px 18px;
+  border-bottom: 1px solid var(--hairline-subtle);
+}
+
+.brand-logo-wrap {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.22), rgba(56, 189, 248, 0.14));
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  box-shadow: 0 2px 10px rgba(99, 102, 241, 0.15);
+}
+
+.sidebar-brand .brand-title {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-shadow: none;
+}
+
+.sidebar-brand .brand-subtitle {
+  font-size: 10px;
+  color: #94a3b8;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+}
+
+.sidebar-nav {
+  padding: 18px 12px;
+}
+
+.sidebar-section-title {
+  font-size: 10px;
+  font-weight: 700;
+  color: #64748b;
+  letter-spacing: 0.09em;
+  padding-left: 10px;
+  margin-bottom: 8px;
+}
+
+.sidebar-section-spaced {
+  margin-top: 22px;
+}
+
+.sidebar-btn {
+  padding: 9px 12px;
+  gap: 11px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #94a3b8;
+  margin-bottom: 3px;
+}
+
+.sidebar-btn:hover {
+  background: var(--surface-hover);
+  color: #f1f5f9;
+}
+
+.sidebar-btn.active {
+  background: rgba(99, 102, 241, 0.12);
+  color: #ffffff;
+  border: 1px solid rgba(99, 102, 241, 0.28);
+  box-shadow: inset 3px 0 0 0 var(--accent-indigo);
+}
+
+.sidebar-plate-pill {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+}
+
+.sidebar-footer {
+  padding: 14px 16px;
+  border-top: 1px solid var(--hairline-subtle);
+  background: rgba(16, 185, 129, 0.04);
+}
+
+.enterprise-main {
+  background: var(--surface-canvas);
+}
+
+.enterprise-topbar {
+  height: 58px;
+  background: var(--surface-chrome);
+  border-bottom: 1px solid var(--hairline-subtle);
+  padding: 0 24px;
+}
+
+.page-title {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: #f8fafc;
+}
+
+.telemetry-bar {
+  background: rgba(17, 22, 31, 0.9);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 10px;
+  padding: 5px 14px;
+  gap: 14px;
+}
+
+.telemetry-stat {
+  gap: 7px;
+}
+
+.stat-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: #64748b;
+  letter-spacing: 0.06em;
+}
+
+.stat-val {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.telemetry-clock {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: #cbd5e1;
+}
+
+/* Live Threat Toast */
+.threat-toast {
+  position: absolute;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 20px;
+  min-width: 380px;
+  max-width: 540px;
+  border-radius: 12px;
+  background: rgba(24, 12, 16, 0.92);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(239, 68, 68, 0.12);
+  animation: slideDown 0.32s cubic-bezier(0.16, 1, 0.3, 1);
+  cursor: pointer;
+}
+
+.threat-toast-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #f87171;
+  flex-shrink: 0;
+}
+
+.threat-toast-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #f87171;
+  text-transform: uppercase;
+}
+
+.threat-toast-desc {
+  margin: 3px 0 0;
+  font-size: 13.5px;
+  color: #f1f5f9;
+}
+
+.threat-toast-plate {
+  font-family: var(--font-mono);
+  color: #fca5a5;
+  font-weight: 700;
+}
+
+.threat-toast-msg {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.threat-toast-close {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  cursor: pointer;
+  margin-left: auto;
+  padding: 4px;
+  border-radius: 6px;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.threat-toast-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #ffffff;
+}
+
+/* ==============================================================================
+   STEP 2: LIVE VIDEO WALL POLISH
+   ============================================================================== */
+.videowall-container {
+  padding: 14px 18px;
+  gap: 12px;
+  background: var(--surface-canvas);
+}
+
+.videowall-header {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 12px;
+  padding: 10px 14px;
+  gap: 10px;
+}
+
+.vw-title-badge {
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  color: #e0f2fe;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.vw-subtitle-hint {
+  color: #64748b;
+  font-size: 12px;
+}
+
+/* Unified Command Controls */
+.cmd-btn,
+.cmd-select,
+.vw-page-select,
+.btn-icon-ghost {
+  height: 32px;
+  border-radius: 8px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.cmd-btn--secondary {
+  background: var(--surface-elevated);
+  border: 1px solid var(--hairline-subtle);
+  color: #cbd5e1;
+}
+
+.cmd-btn--secondary:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--hairline-strong);
+  color: #ffffff;
+}
+
+.cmd-btn--active {
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(99, 102, 241, 0.45);
+  color: #e0e7ff;
+}
+
+.feed-mode-toggle {
+  background: var(--surface-canvas);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 9px;
+  padding: 2px;
+}
+
+.btn-mode-segment {
+  height: 26px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #94a3b8;
+}
+
+.btn-mode-segment.active {
+  background: var(--surface-elevated);
+  color: #f8fafc;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+.vw-header-zone-row {
+  border-top: 1px solid var(--hairline-subtle);
+  padding-top: 9px;
+}
+
+.zone-filter-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #64748b;
+}
+
+.btn-zone {
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: transparent;
+  border: 1px solid var(--hairline-subtle);
+  color: #94a3b8;
+}
+
+.btn-zone:hover {
+  background: var(--surface-hover);
+  color: #e2e8f0;
+}
+
+.btn-zone.active {
+  background: rgba(99, 102, 241, 0.16);
+  border-color: rgba(99, 102, 241, 0.45);
+  color: #e0e7ff;
+}
+
+/* Camera Grid Cards */
+.video-grid {
+  gap: 12px;
+}
+
+.camera-card {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 12px;
+  overflow: hidden;
+  transition: border-color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.camera-card:hover {
+  border-color: var(--hairline-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.camera-card.streaming-live {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+/* Inspector Split View */
+.inspector-split-workspace {
+  gap: 14px;
+}
+
+.inspector-main-stage,
+.inspector-side-panel {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 12px;
+}
+
+.inspector-stage-topbar,
+.inspector-stage-footer {
+  background: rgba(13, 17, 23, 0.75);
+  border-color: var(--hairline-subtle);
+}
+
+/* Modals */
+.modal-overlay {
+  background: rgba(4, 6, 10, 0.78);
+  backdrop-filter: blur(10px);
+}
+
+.modal-card {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 14px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+.modal-header {
+  border-bottom: 1px solid var(--hairline-subtle);
+}
+
+/* ==============================================================================
+   STEP 3: GIS TRACKING MAP POLISH
+   ============================================================================== */
+.gis-map-wrapper {
+  background: var(--surface-canvas);
+}
+
+.map-toolbar-overlay {
+  background: rgba(13, 17, 23, 0.88);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 12px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
+.btn-map-tab,
+.btn-carto-key {
+  border-radius: 8px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--hairline-subtle);
+  background: var(--surface-elevated);
+  color: #cbd5e1;
+  transition: all 0.15s ease;
+}
+
+.btn-map-tab.active {
+  background: rgba(99, 102, 241, 0.18);
+  border-color: rgba(99, 102, 241, 0.45);
+  color: #e0e7ff;
+}
+
+.route-banner {
+  background: rgba(13, 17, 23, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 12px;
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.tactical-popup .leaflet-popup-content-wrapper {
+  background: var(--surface-card);
+  color: #f1f5f9;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 12px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+
+.tactical-popup .leaflet-popup-tip {
+  background: var(--surface-card);
+}
+
+.popup-vehicle-item .plate-num {
+  font-family: var(--font-mono);
+}
+
+.form-input {
+  background: var(--surface-canvas);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 8px;
+  color: #f8fafc;
+  padding: 9px 12px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+}
+
+/* ==============================================================================
+   STEP 4: ACTIVE THREATS (ALERT PANEL) POLISH
+   ============================================================================== */
+.alert-panel-container {
+  padding: 24px 28px;
+  background: var(--surface-canvas);
+  max-width: 1280px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.alert-panel-header {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 12px;
+  padding: 18px 22px;
+  margin-bottom: 20px;
+}
+
+.alert-panel-header h2 {
+  font-size: 18px;
+  font-weight: 600;
+  color: #f8fafc;
+  letter-spacing: -0.02em;
+}
+
+.alert-panel-header .subtitle {
+  color: #64748b;
+  font-size: 12.5px;
+}
+
+.btn-filter {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--hairline-subtle);
+  color: #94a3b8;
+  font-size: 11.5px;
+  font-weight: 600;
+  transition: all 0.15s ease;
+}
+
+.btn-filter:hover {
+  color: #f8fafc;
+  border-color: var(--hairline-strong);
+}
+
+.btn-filter.active {
+  background: rgba(99, 102, 241, 0.18);
+  border-color: rgba(99, 102, 241, 0.45);
+  color: #e0e7ff;
+}
+
+.alert-card {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 12px;
+  padding: 16px 20px;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.alert-card:hover {
+  border-color: var(--hairline-strong);
+}
+
+.alert-card.critical {
+  border-left: 3px solid var(--accent-crimson);
+}
+
+.alert-card.high {
+  border-left: 3px solid var(--accent-amber);
+}
+
+.alert-card .plate-tag {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  border-radius: 6px;
+}
+
+.btn-track-route {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #7dd3fc;
+}
+
+.btn-track-route:hover {
+  background: rgba(56, 189, 248, 0.2);
+  color: #ffffff;
+}
+
+.empty-alerts {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 12px;
+  padding: 56px 24px;
+}
+
+/* ==============================================================================
+   STEP 5: WATCHLIST MANAGER POLISH
+   ============================================================================== */
+.watchlist-container {
+  padding: 24px 28px;
+  background: var(--surface-canvas);
+  max-width: 1360px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.watchlist-grid-layout {
+  gap: 20px;
+}
+
+.watchlist-card {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 12px;
+  padding: 22px;
+}
+
+.watchlist-card .card-header h3 {
+  font-size: 16px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.watchlist-card .subtitle {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.watchlist-form .input-field {
+  background: var(--surface-canvas);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 8px;
+  color: #f1f5f9;
+  padding: 10px 12px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  transition: border-color 0.15s ease;
+}
+
+.watchlist-form .input-field:focus {
+  outline: none;
+  border-color: var(--accent-indigo);
+}
+
+.watchlist-form .btn-submit {
+  height: 38px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #4f46e5, #6366f1);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-weight: 600;
+  font-size: 13px;
+  color: #ffffff;
+}
+
+.watchlist-form .btn-submit:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.watchlist-table th {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #64748b;
+  border-bottom: 1px solid var(--hairline-subtle);
+  padding: 10px 12px;
+}
+
+.watchlist-table td {
+  padding: 12px;
+  border-bottom: 1px solid var(--hairline-subtle);
+  font-size: 13px;
+}
+
+.plate-pill {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  border-radius: 6px;
+}
+
+.btn-delete {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  color: #f87171;
+}
+
+.btn-delete:hover {
+  background: rgba(239, 68, 68, 0.22);
+  color: #ffffff;
+}
+
+/* ==============================================================================
+   STEP 6: VEHICLE SEARCH POLISH
+   ============================================================================== */
+.search-container {
+  padding: 24px 28px;
+  background: var(--surface-canvas);
+  max-width: 1240px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.search-box-card,
+.search-result-card {
+  background: var(--surface-card);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 12px;
+  padding: 22px 24px;
+}
+
+.search-box-card h2 {
+  font-size: 18px;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.search-box-card .subtitle {
+  color: #64748b;
+  font-size: 12.5px;
+}
+
+.search-input {
+  background: var(--surface-canvas);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 8px;
+  color: #f8fafc;
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  padding: 10px 14px;
+}
+
+.search-input:focus {
+  outline: none;
+  border-color: var(--accent-sky);
+}
+
+.btn-search {
+  height: 40px;
+  padding: 0 20px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #2563eb, #4f46e5);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.btn-quick-tag {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  border-radius: 7px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--hairline-subtle);
+  color: #cbd5e1;
+}
+
+.btn-quick-tag:hover {
+  border-color: var(--accent-sky);
+  color: #ffffff;
+}
+
+.stat-box {
+  background: var(--surface-elevated);
+  border: 1px solid var(--hairline-subtle);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.timeline-table th {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #64748b;
+  border-bottom: 1px solid var(--hairline-subtle);
+}
+
+.timeline-table td {
+  border-bottom: 1px solid var(--hairline-subtle);
+  font-size: 13px;
+}
+
+.timeline-table code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #93c5fd;
+}
+
+/* ==============================================================================
+   STEP 7: CAMERA REGISTRY POLISH
+   ============================================================================== */
+.registry-container {
+  padding: 24px 28px;
+  color: #e2e8f0;
+  height: 100%;
+  overflow-y: auto;
+  max-width: 1100px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.registry-header h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 18px;
+  font-weight: 600;
+  color: #f8fafc;
+  margin-bottom: 6px;
+}
+
+.registry-header .subtitle {
+  color: #64748b;
+  font-size: 13px;
+  margin-bottom: 20px;
+}
+
+.registry-card {
+  background: var(--surface-card);
+  padding: 24px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline-subtle);
+}
+
+.registry-card h3 {
+  font-size: 15px;
+  font-weight: 600;
+  color: #f1f5f9;
+  margin-bottom: 8px;
+}
+
+.registry-desc {
+  font-size: 13px;
+  color: #94a3b8;
+  margin-bottom: 18px;
+}
+
+.registry-desc code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: var(--surface-canvas);
+  padding: 3px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--hairline-subtle);
+  color: #7dd3fc;
+}
+
+.registry-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+}
+
+.registry-file-input {
+  padding: 8px 12px;
+  background: var(--surface-canvas);
+  color: #e2e8f0;
+  border-radius: 8px;
+  border: 1px solid var(--hairline-subtle);
+  font-size: 12.5px;
+}
+
+.registry-submit-btn {
+  height: 38px;
+  padding: 0 18px;
+  background: linear-gradient(135deg, #2563eb, #4f46e5);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+
+.registry-submit-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.registry-submit-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.registry-result {
+  margin-top: 20px;
+  padding: 16px;
+  border-radius: 10px;
+}
+
+.registry-result.is-success {
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+}
+
+.registry-result.is-error {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+.registry-result h4 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  margin: 0;
+}
+
+.registry-result.is-success h4 {
+  color: #34d399;
+}
+
+.registry-result.is-error h4 {
+  color: #f87171;
+}
+
+.registry-error-list {
+  margin-top: 10px;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: #fca5a5;
+}
+
+/* ==============================================================================
+   STEP 8: SYSTEM HEALTH POLISH
+   ============================================================================== */
+.health-container {
+  padding: 24px 28px;
+  color: #e2e8f0;
+  height: 100%;
+  overflow-y: auto;
+  max-width: 1360px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.health-header h2 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 18px;
+  font-weight: 600;
+  color: #f8fafc;
+  margin-bottom: 6px;
+}
+
+.health-header .subtitle {
+  color: #94a3b8;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.health-meta-note {
+  color: #64748b;
+  font-size: 12px;
+  margin: 0 0 22px;
+}
+
+.health-error-banner {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 12.5px;
+  margin: 0 0 18px;
+}
+
+.health-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.health-kpi-card {
+  background: var(--surface-card);
+  padding: 18px 20px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline-subtle);
+}
+
+.health-kpi-card.is-online {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.health-kpi-card.is-offline {
+  border-color: rgba(239, 68, 68, 0.4);
+}
+
+.health-kpi-card h4 {
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+}
+
+.health-kpi-card h4.is-online {
+  color: #34d399;
+}
+
+.health-kpi-card h4.is-offline {
+  color: #f87171;
+}
+
+.health-kpi-val {
+  margin-top: 10px;
+  font-family: var(--font-mono);
+  font-size: 32px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+}
+
+.health-kpi-val.is-sky {
+  color: var(--accent-sky);
+}
+
+.health-kpi-val.is-online {
+  color: var(--accent-emerald);
+}
+
+.health-kpi-val.is-offline {
+  color: var(--accent-crimson);
+}
+
+.health-reports-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.health-report-card {
+  background: var(--surface-card);
+  padding: 20px 22px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline-subtle);
+}
+
+.health-report-card h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #f1f5f9;
+  margin-bottom: 8px;
+}
+
+.health-report-card p {
+  font-size: 13px;
+  color: #94a3b8;
+  margin-bottom: 16px;
+}
+
+.health-btn {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+
+.health-btn:hover {
+  filter: brightness(1.08);
+}
+
+.health-btn--orange {
+  background: linear-gradient(135deg, #ea580c, #d97706);
+}
+
+.health-btn--blue {
+  background: linear-gradient(135deg, #2563eb, #4f46e5);
+}
+
+.health-table-card {
+  background: var(--surface-card);
+  padding: 20px 22px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline-subtle);
+}
+
+.health-table-card h3 {
+  font-size: 15px;
+  font-weight: 600;
+  color: #f1f5f9;
+  margin-bottom: 14px;
+}
+
+.health-table {
+  width: 100%;
+  text-align: left;
+  border-collapse: collapse;
+}
+
+.health-table th {
+  padding: 10px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #64748b;
+  border-bottom: 1px solid var(--hairline-subtle);
+}
+
+.health-table td {
+  padding: 11px 12px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--hairline-subtle);
+}
+
+.health-table code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: #7dd3fc;
+}
+
+.health-last-frame {
+  color: #94a3b8;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}

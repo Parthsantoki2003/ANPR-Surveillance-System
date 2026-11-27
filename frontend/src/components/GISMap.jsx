@@ -162,7 +162,7 @@ function CameraMarkerItem({ cam, onSelectVehicle }) {
     >
       <Popup className="tactical-popup" minWidth={280} maxWidth={310}>
         <div className="popup-content">
-          <h4>📷 {cam.name}</h4>
+          <h4>📷 {cam.camera_id.toUpperCase()}</h4>
 
           <div className="popup-cctv-preview" style={{ width: '276px', height: '156px' }}>
             {popupOpen ? (
@@ -274,7 +274,7 @@ function GISMap({ cameras = [], events = [], selectedVehicle, onSelectVehicle, o
     const m = {}
     cameras.forEach(c => {
       if (c.camera_id && Number.isFinite(Number(c.latitude)) && Number.isFinite(Number(c.longitude))) {
-        m[c.camera_id] = [Number(c.latitude), Number(c.longitude), c.name]
+        m[c.camera_id] = [Number(c.latitude), Number(c.longitude), c.camera_id.toUpperCase()]
       }
     })
     return m

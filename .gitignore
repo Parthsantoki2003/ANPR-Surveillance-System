@@ -76,3 +76,32 @@ scratch_plate.jpg
 test_stream_frame.jpg
 App_utf8.css
 
+# Tooling Caches & Vite Timestamps
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+frontend/vite.config.js.timestamp-*
+
+# Runtime Captures, Custom Feeds & Large Media (GitHub 100MB limit)
+captured_vehicles/
+backend/captured_vehicles/
+custom_feeds/
+*.mp4
+*.avi
+*.mkv
+*.mov
+
+# AI / ML Model Weights (downloaded or generated locally)
+*.pt
+*.onnx
+*.engine
+*.weights
+
+# Additional Environment / Secrets
+.env.*
+!.env.example
+*.pem
+*.key
+

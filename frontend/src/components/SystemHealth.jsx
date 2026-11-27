@@ -57,118 +57,100 @@ export default function SystemHealth() {
   const unverifiedCount = cameras.length - onlineCount - offlineCount
 
   return (
-    <div style={{ padding: '20px', color: '#e2e8f0', height: '100%', overflowY: 'auto' }}>
-      <h2 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><Activity size={24} className="text-green" /> System Health & Gap Analysis</h2>
-      <p style={{ color: '#94a3b8', marginBottom: '8px' }}>
-        Stream status is based on frames observed by active camera workers, not registry maintenance labels.
-      </p>
-      <p style={{ color: '#64748b', fontSize: '12px', margin: '0 0 24px' }}>
-        Online means a frame arrived within 8 seconds. Cameras without an active feed are shown as idle or not monitored, not assumed online.
-        {checkedAt && ` Auto-refreshes every 5 seconds · Checked ${new Date(checkedAt).toLocaleTimeString()}.`}
-      </p>
-      {healthError && <p role="status" style={{ color: '#fca5a5', margin: '0 0 16px' }}>{healthError}</p>}
+    <div className="health-container">
+      <div className="health-header">
+        <h2><Activity size={22} className="text-green" /> System Health &amp; Gap Analysis</h2>
+        <p className="subtitle">
+          Stream status is based on frames observed by active camera workers, not registry maintenance labels.
+        </p>
+        <p className="health-meta-note">
+          Online means a frame arrived within 8 seconds. Cameras without an active feed are shown as idle or not monitored, not assumed online.
+          {checkedAt && ` Auto-refreshes every 5 seconds · Checked ${new Date(checkedAt).toLocaleTimeString()}.`}
+        </p>
+        {healthError && <p role="status" className="health-error-banner">{healthError}</p>}
+      </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '20px', marginBottom: '30px' }}>
-        <div style={{ background: '#1e293b', padding: '20px', borderRadius: '8px', border: '1px solid #334155' }}>
-          <h4 style={{ color: '#94a3b8', display: 'flex', alignItems: 'center', gap: '6px' }}><Server size={16}/> Total Registered Cameras</h4>
-          <h1 style={{ margin: '10px 0 0 0', fontSize: '36px', color: '#38bdf8' }}>{loading ? '-' : cameras.length}</h1>
+      <div className="health-kpi-grid">
+        <div className="health-kpi-card">
+          <h4><Server size={15} /> Total Registered Cameras</h4>
+          <div className="health-kpi-val is-sky">{loading ? '-' : cameras.length}</div>
         </div>
-        <div style={{ background: '#1e293b', padding: '20px', borderRadius: '8px', border: '1px solid #10b981' }}>
-          <h4 style={{ color: '#10b981', display: 'flex', alignItems: 'center', gap: '6px' }}><Activity size={16}/> Live Frames Confirmed</h4>
-          <h1 style={{ margin: '10px 0 0 0', fontSize: '36px', color: '#10b981' }}>{loading ? '-' : onlineCount}</h1>
+        <div className="health-kpi-card is-online">
+          <h4 className="is-online"><Activity size={15} /> Live Frames Confirmed</h4>
+          <div className="health-kpi-val is-online">{loading ? '-' : onlineCount}</div>
         </div>
-        <div style={{ background: '#1e293b', padding: '20px', borderRadius: '8px', border: offlineCount > 0 ? '1px solid #ef4444' : '1px solid #334155' }}>
-          <h4 style={{ color: offlineCount > 0 ? '#ef4444' : '#94a3b8', display: 'flex', alignItems: 'center', gap: '6px' }}><AlertCircle size={16}/> Offline / No Signal</h4>
-          <h1 style={{ margin: '10px 0 0 0', fontSize: '36px', color: offlineCount > 0 ? '#ef4444' : '#94a3b8' }}>{loading ? '-' : offlineCount}</h1>
+        <div className={`health-kpi-card ${offlineCount > 0 ? 'is-offline' : ''}`}>
+          <h4 className={offlineCount > 0 ? 'is-offline' : ''}><AlertCircle size={15} /> Offline / No Signal</h4>
+          <div className={`health-kpi-val ${offlineCount > 0 ? 'is-offline' : ''}`}>{loading ? '-' : offlineCount}</div>
         </div>
-        <div style={{ background: '#1e293b', padding: '20px', borderRadius: '8px', border: '1px solid #334155' }}>
-          <h4 style={{ color: '#94a3b8', display: 'flex', alignItems: 'center', gap: '6px' }}><AlertCircle size={16}/> Idle / Not Live-Verified</h4>
-          <h1 style={{ margin: '10px 0 0 0', fontSize: '36px', color: '#94a3b8' }}>{loading ? '-' : unverifiedCount}</h1>
+        <div className="health-kpi-card">
+          <h4><AlertCircle size={15} /> Idle / Not Live-Verified</h4>
+          <div className="health-kpi-val">{loading ? '-' : unverifiedCount}</div>
         </div>
       </div>
 
-      <div style={{ display: 'flex', gap: '20px', marginBottom: '20px' }}>
-        <div style={{ flex: 1, background: '#1e293b', padding: '24px', borderRadius: '8px', border: '1px solid #334155' }}>
-          <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><Map size={20} className="text-orange" /> Gap Analysis Report</h3>
-          <p style={{ fontSize: '14px', color: '#cbd5e1', marginBottom: '16px' }}>
+      <div className="health-reports-grid">
+        <div className="health-report-card">
+          <h3><Map size={18} className="text-orange" /> Gap Analysis Report</h3>
+          <p>
             Calculates geographic coverage radius of all active cameras and identifies overlapping coverage and blind spots within high-priority city boundaries.
           </p>
-          <button 
-            style={{
-              padding: '8px 16px',
-              background: '#ea580c',
-              color: '#fff',
-              border: 'none',
-              borderRadius: '4px',
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px'
-            }}
+          <button
+            className="health-btn health-btn--orange"
             onClick={() => window.open('/api/reports/gap-analysis', '_blank')}
           >
-            <Download size={16} /> Export Gap Analysis CSV
+            <Download size={15} /> Export Gap Analysis CSV
           </button>
         </div>
 
-        <div style={{ flex: 1, background: '#1e293b', padding: '24px', borderRadius: '8px', border: '1px solid #334155' }}>
-          <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><FileText size={20} className="text-blue" /> Output Detections Report</h3>
-          <p style={{ fontSize: '14px', color: '#cbd5e1', marginBottom: '16px' }}>
+        <div className="health-report-card">
+          <h3><FileText size={18} className="text-blue" /> Output Detections Report</h3>
+          <p>
             Extracts the raw historical logs of all ANPR bounding box detections, timestamps, and confidence intervals across the entire state grid.
           </p>
-          <button 
-            style={{
-              padding: '8px 16px',
-              background: '#2563eb',
-              color: '#fff',
-              border: 'none',
-              borderRadius: '4px',
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '8px'
-            }}
+          <button
+            className="health-btn health-btn--blue"
             onClick={() => window.open('/api/reports/detections', '_blank')}
           >
-            <Download size={16} /> Export Output Report CSV
+            <Download size={15} /> Export Output Report CSV
           </button>
         </div>
       </div>
 
-      <div style={{ background: '#1e293b', padding: '24px', borderRadius: '8px', border: '1px solid #334155' }}>
+      <div className="health-table-card">
         <h3>Camera Stream Status</h3>
-        <table style={{ width: '100%', textAlign: 'left', borderCollapse: 'collapse', marginTop: '16px' }}>
-          <thead>
-            <tr style={{ borderBottom: '1px solid #475569', color: '#94a3b8' }}>
-              <th style={{ padding: '8px' }}>Camera ID</th>
-              <th style={{ padding: '8px' }}>Name</th>
-              <th style={{ padding: '8px' }}>Department</th>
-              <th style={{ padding: '8px' }}>Live Status</th>
-              <th style={{ padding: '8px' }}>Last Frame</th>
-            </tr>
-          </thead>
-          <tbody>
-            {cameras.map(cam => {
-              const health = streamHealth[cam.camera_id] || {}
-              const status = getCameraStatus(cam)
-              const statusColor = getStatusColor(status)
-              return (
-                <tr key={cam.camera_id} style={{ borderBottom: '1px solid #334155' }}>
-                  <td style={{ padding: '8px' }}><code>{cam.camera_id}</code></td>
-                  <td style={{ padding: '8px' }}>{cam.name}</td>
-                  <td style={{ padding: '8px' }}>{cam.department_owner || 'Police'}</td>
-                  <td style={{ padding: '8px', color: statusColor, fontWeight: 700 }}>{status}</td>
-                  <td
-                    style={{ padding: '8px', color: '#94a3b8' }}
-                    title={health.last_frame_at ? new Date(health.last_frame_at).toLocaleString() : 'No frame has been observed'}
-                  >
-                    {health.last_frame_at ? `${health.frame_age_seconds ?? '—'}s ago` : 'No frame observed'}
-                  </td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
+        <div className="table-responsive">
+          <table className="health-table">
+            <thead>
+              <tr>
+                <th>Camera ID</th>
+                <th>Department</th>
+                <th>Live Status</th>
+                <th>Last Frame</th>
+              </tr>
+            </thead>
+            <tbody>
+              {cameras.map(cam => {
+                const health = streamHealth[cam.camera_id] || {}
+                const status = getCameraStatus(cam)
+                const statusColor = getStatusColor(status)
+                return (
+                  <tr key={cam.camera_id}>
+                    <td><code>{cam.camera_id}</code></td>
+                    <td>{cam.department_owner || 'Police'}</td>
+                    <td style={{ color: statusColor, fontWeight: 700 }}>{status}</td>
+                    <td
+                      className="health-last-frame"
+                      title={health.last_frame_at ? new Date(health.last_frame_at).toLocaleString() : 'No frame has been observed'}
+                    >
+                      {health.last_frame_at ? `${health.frame_age_seconds ?? '—'}s ago` : 'No frame observed'}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   )

@@ -202,10 +202,10 @@ function App() {
           </button>
           <button className={`sidebar-btn ${activeTab === 'map' ? 'active' : ''}`} onClick={() => setActiveTab('map')}>
             <MapPin size={18} /><span>GIS Tracking</span>
-            {selectedVehicle && <span className="tab-pill" style={{marginLeft:'auto', fontSize:'10px'}}>{selectedVehicle.plate}</span>}
+            {selectedVehicle && <span className="sidebar-plate-pill">{selectedVehicle.plate}</span>}
           </button>
           
-          <p className="sidebar-section-title" style={{marginTop: '24px'}}>THREAT INTELLIGENCE</p>
+          <p className="sidebar-section-title sidebar-section-spaced">THREAT INTELLIGENCE</p>
           <button className={`sidebar-btn ${activeTab === 'alerts' ? 'active' : ''}`} onClick={() => setActiveTab('alerts')}>
             <ShieldAlert size={18} /><span>Active Threats</span>
             {alerts.length > 0 && <span className="sidebar-badge danger">{alerts.length}</span>}
@@ -218,7 +218,7 @@ function App() {
             <Search size={18} /><span>Vehicle Search</span>
           </button>
 
-          <p className="sidebar-section-title" style={{marginTop: '24px'}}>ADMINISTRATION</p>
+          <p className="sidebar-section-title sidebar-section-spaced">ADMINISTRATION</p>
           <button className={`sidebar-btn ${activeTab === 'registry' ? 'active' : ''}`} onClick={() => setActiveTab('registry')}>
             <FileSpreadsheet size={18} /><span>Camera Registry</span>
           </button>
@@ -260,48 +260,34 @@ function App() {
              <div className="telemetry-divider" />
              <div className="telemetry-stat">
                <span className="stat-label">TIME</span>
-               <span className="stat-val" style={{fontFamily: 'monospace'}}>{clock}</span>
+               <span className="stat-val telemetry-clock">{clock}</span>
              </div>
            </div>
         </header>
         
         {/* Live Toast Overlay */}
         {liveToastAlert && (
-          <div style={{
-            position: 'absolute',
-            top: '80px',
-            left: '50%',
-            transform: 'translateX(-50%)',
-            background: 'rgba(255, 69, 58, 0.15)',
-            border: '1px solid rgba(255, 69, 58, 0.4)',
-            backdropFilter: 'blur(16px)',
-            color: '#ff453a',
-            padding: '16px 32px',
-            borderRadius: '12px',
-            zIndex: 9999,
-            display: 'flex',
-            alignItems: 'center',
-            gap: '16px',
-            boxShadow: '0 8px 32px rgba(255, 69, 58, 0.25)',
-            animation: 'slideDown 0.4s cubic-bezier(0.16, 1, 0.3, 1)',
-            cursor: 'pointer'
-          }} onClick={() => setLiveToastAlert(null)}>
-            <AlertTriangle size={32} color="#ff453a" />
-            <div>
-              <h3 style={{ margin: 0, fontSize: '18px', fontWeight: '700', letterSpacing: '1px' }}>
+          <div className="threat-toast" onClick={() => setLiveToastAlert(null)}>
+            <div className="threat-toast-icon">
+              <AlertTriangle size={20} />
+            </div>
+            <div className="threat-toast-body">
+              <h3 className="threat-toast-title">
                 WATCHLIST THREAT INTERCEPTED
               </h3>
-              <p style={{ margin: '4px 0 0 0', fontSize: '15px', color: '#fff' }}>
-                <strong style={{ color: '#ff453a' }}>{liveToastAlert.plate_number}</strong> detected at <strong>{liveToastAlert.camera_id}</strong>
+              <p className="threat-toast-desc">
+                <strong className="threat-toast-plate">{liveToastAlert.plate_number}</strong> detected at <strong>{liveToastAlert.camera_id}</strong>
               </p>
-              <p style={{ margin: '2px 0 0 0', fontSize: '12px', opacity: 0.8, color: '#fff' }}>
+              <p className="threat-toast-msg">
                 {liveToastAlert.message || 'Immediate action required.'}
               </p>
             </div>
-            <button style={{
-              background: 'none', border: 'none', color: '#fff', opacity: 0.6, cursor: 'pointer', marginLeft: '16px'
-            }} onClick={(e) => { e.stopPropagation(); setLiveToastAlert(null); }}>
-              <X size={20} />
+            <button
+              className="threat-toast-close"
+              onClick={(e) => { e.stopPropagation(); setLiveToastAlert(null); }}
+              aria-label="Dismiss alert"
+            >
+              <X size={18} />
             </button>
           </div>
         )}

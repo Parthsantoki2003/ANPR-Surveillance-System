@@ -168,7 +168,7 @@ function VehicleSearch({ onSearch }) {
                   {(vehicleData.camera_sequence || []).map((hop, i) => (
                     <tr key={i}>
                       <td><span className="hop-badge">{i + 1}</span></td>
-                      <td><strong>{hop.name || hop.camera_id}</strong></td>
+                      <td><strong>{(hop.camera_id || 'CAM').toUpperCase()}</strong></td>
                       <td><code>{hop.latitude?.toFixed(4)}, {hop.longitude?.toFixed(4)}</code></td>
                       <td><code>{hop.pts_ms || 0} ms</code></td>
                       <td>{hop.detected_at ? new Date(hop.detected_at).toLocaleTimeString() : 'N/A'}</td>

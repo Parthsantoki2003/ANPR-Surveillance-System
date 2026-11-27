@@ -2180,7 +2180,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
             )}
             <span className="vw-subtitle-hint">
               {inspectedCam
-                ? `Focused Node: ${inspectedCam.name} (${CAMERA_CITY[inspectedCam.camera_id] || inspectedCam.zone_id || 'Gujarat'})`
+                ? `Focused Node: ${inspectedCam.camera_id.toUpperCase()}`
                 : 'Click any camera window to open Full-Screen Live Inspector & Real-Time ANPR Stream'}
             </span>
           </div>
@@ -2254,7 +2254,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     const hasCustom = Boolean(getCustomVideoUrlForCamera(c.camera_id))
                     return (
                       <option key={c.camera_id} value={c.camera_id}>
-                        {c.camera_id.toUpperCase()} {hasCustom ? '[CUSTOM VIDEO]' : '[LIVE]'} — {c.name}
+                        {c.camera_id.toUpperCase()} {hasCustom ? '[CUSTOM VIDEO]' : '[LIVE]'}
                       </option>
                     )
                   })}
@@ -2342,23 +2342,6 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
             </div>
           </div>
         </div>
-
-        {!inspectedCam && (
-          <div className="vw-header-zone-row">
-            <span className="zone-filter-label">SECTOR FILTER</span>
-            <div className="zone-filter-row">
-              {zones.map(z => (
-                <button
-                  key={z}
-                  className={`btn-zone ${selectedZone === z ? 'active' : ''}`}
-                  onClick={() => handleZoneSelect(z)}
-                >
-                  {z}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
       </div>
 
       {/* Custom Project Video Feeds Modal */}
@@ -3093,7 +3076,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                     <p style={{ fontSize: '11px', color: '#888', marginBottom: '8px' }}>Assign a unique local .mp4 video feed to a specific camera ID.</p>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                       <select id="camOverrideSelect" className="form-input" style={{ width: '100%' }}>
-                        {cameras.map(c => <option key={c.camera_id} value={c.camera_id}>{c.camera_id.toUpperCase()} - {c.name}</option>)}
+                        {cameras.map(c => <option key={c.camera_id} value={c.camera_id}>{c.camera_id.toUpperCase()}</option>)}
                       </select>
                       <input type="file" id="camOverrideFile" className="form-input" accept="video/mp4,video/x-m4v,video/*" />
                       <button className="btn-action" style={{ background: '#3291ff', color: 'white', padding: '0 16px', borderRadius: '4px', border: 'none', cursor: 'pointer', fontWeight: 600 }} onClick={async () => {
@@ -3133,10 +3116,6 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
               <div className="stage-cam-identity">
                 <span className="status-dot dot-online" />
                 <span className="stage-cam-id">{inspectedCam.camera_id.toUpperCase()}</span>
-                <span className="stage-cam-title">{inspectedCam.name}</span>
-                <span className="stage-cam-city">
-                  {CAMERA_CITY[inspectedCam.camera_id] || inspectedCam.zone_id || 'Gujarat'}
-                </span>
               </div>
 
               {/* Quick Camera Switcher inside Big Window */}
@@ -3151,7 +3130,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                 >
                   {filteredCameras.map(c => (
                     <option key={c.camera_id} value={c.camera_id}>
-                      {c.camera_id.toUpperCase()} — {c.name} ({CAMERA_CITY[c.camera_id] || c.zone_id})
+                      {c.camera_id.toUpperCase()}
                     </option>
                   ))}
                 </select>
@@ -3588,8 +3567,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                   <div className="cam-card-header" onClick={() => openCameraInspector(cam.camera_id)}>
                     <div className="cam-name-row">
                       <span className={`status-dot ${isStreaming ? 'dot-online' : 'dot-offline'}`} />
-                      <span className="cam-name" title={cam.name}>{cam.name}</span>
-                      {city && <span className="cam-city">{city}</span>}
+                      <span className="cam-id-badge">{cam.camera_id.toUpperCase()}</span>
                     </div>
                     <div className="cam-header-right">
                       {customSrc && (
@@ -3597,7 +3575,6 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
                           PROJECT VIDEO
                         </span>
                       )}
-                      <span className="cam-id-badge">{cam.camera_id.toUpperCase()}</span>
                       <button
                         className="btn-expand-cam"
                         onClick={(e) => {
