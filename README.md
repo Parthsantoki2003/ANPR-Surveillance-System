@@ -18,6 +18,7 @@
 - [Command Center UI](#command-center-ui)
 - [API Reference](#api-reference)
 - [Documentation](#documentation)
+- [License](#license)
 - [Contact & Acknowledgements](#contact--acknowledgements)
 
 ---
@@ -174,6 +175,12 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs`. 
 - [ANPR Pipeline Architecture](docs/anpr/ARCHITECTURE.md)
 - [Blur Filter & Quality Gate Guide](docs/anpr/BLUR_FILTER_GUIDE.md)
 - [ANPR Pipeline Setup Reference](docs/anpr/PIPELINE_SETUP.md)
+
+---
+
+## License
+Copyright (c) 2026 Parth Santoki. **All Rights Reserved.**  
+This repository and its source code are proprietary. Unauthorized copying, modification, distribution, or commercial use is prohibited without prior written permission. See [LICENSE](LICENSE) for full terms.
 
 ---
 
