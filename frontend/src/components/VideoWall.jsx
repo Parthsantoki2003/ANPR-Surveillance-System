@@ -1465,7 +1465,7 @@ function VideoWall({ cameras = [], watchlist = [], onSelectVehicle, onRefreshCam
   const [sentinelEmail, setSentinelEmail] = useState('parthsantoki5834@gmail.com')
   const [sentinelPassword, setSentinelPassword] = useState('9D4P-2WNN-ZFG2')
   const [customRtspUrl, setCustomRtspUrl] = useState('')
-  const [groqApiKey, setGroqApiKey] = useState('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')
+  const [groqApiKey, setGroqApiKey] = useState(import.meta.env.VITE_GROQ_API_KEY || '')
   const [geminiApiKey, setGeminiApiKey] = useState('')
   const [geminiModel, setGeminiModel] = useState('gemini-2.5-pro')
   const [openaiApiKey, setOpenaiApiKey] = useState('')
