@@ -171,6 +171,7 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs`. 
 ---
 
 ## Documentation
+- [**Full Project Documentation**](docs/PROJECT_DOCUMENTATION.md) — Complete system architecture, database schema, API reference, ANPR pipeline, UI guide, and deployment reference
 - [High-Level Design (HLD)](docs/HLD_Architecture.md)
 - [ANPR Pipeline Architecture](docs/anpr/ARCHITECTURE.md)
 - [Blur Filter & Quality Gate Guide](docs/anpr/BLUR_FILTER_GUIDE.md)
