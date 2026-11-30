@@ -213,7 +213,15 @@ async def lifespan(app: FastAPI):
     # Wire video streamer with persistent database and live alert queue
     set_streamer_dependencies(db, alert_queue)
 
-    # REMOVED: run_grid_inference_loop background task — function was a no-op stub sleeping 3600s
+    # Default to custom video feed on startup if available (live RTSP server is offline)
+    try:
+        custom_videos = scan_project_custom_videos()
+        if custom_videos:
+            default_rel = custom_videos[0]["rel_path"]
+            set_custom_video_mode(enabled=True, default_video=default_rel)
+            logger.info(f"🎬 Defaulted to custom video feed: {default_rel}")
+    except Exception as e:
+        logger.warning(f"Notice initializing default custom feed: {e}")
 
     logger.info("✅ Sentinel ANPR Backend started successfully.")
     yield
